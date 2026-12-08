@@ -3154,6 +3154,28 @@ uint32_t o2n_nvn_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t s
     return gpu_commit(h, slot, addr, size);
 }
 
+/* Gives back the all-zero chunks of lazy memory wholly inside [addr, addr +
+   size), which nothing may map for the GPU: a later CPU touch maps a fresh,
+   zero chunk. Returns the bytes given back. Service thread. */
+uint64_t o2n_nvn_drop_zero(uint64_t addr, uint64_t size)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (!o2n_commit_inside(c, addr)) {
+        return 0;
+    }
+    uint64_t chunk = 1ull << c->shift, got = 0;
+    for (uint64_t a = (addr + chunk - 1) & ~(chunk - 1); a + chunk <= addr + size; a += chunk) {
+        if (!o2n_commit_inside(c, a) || !o2n_commit_mapped(c, a) ||
+            o2n_safe_all_zero((const void *)(uintptr_t)a, chunk) != 1) {
+            continue;
+        }
+        if (o2n_commit_drop(c, a, o2n_commit_svc_unmap) == 0) {
+            got += chunk;
+        }
+    }
+    return got;
+}
+
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size)
 {
     if (o2n_commit_inside(&g_o2n_commit, addr)) {

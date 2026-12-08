@@ -1055,7 +1055,9 @@ def push_exefs(card, exefs, game, version):
     dest = "%s/games/%s/%s" % (ROOT, game, sub)
     print("ExeFS -> %s" % dest)
     for m in files:
-        card.put(os.path.join(exefs, m), dest + "/" + m, full=True)
+        sys.path.insert(0, os.path.join(REPO, "tools", "host"))
+        from o2n_zbic import prepared_path
+        card.put(prepared_path(os.path.join(exefs, m)), dest + "/" + m, full=True)
 
 
 def cmd_push_exefs(card, args):

@@ -254,3 +254,33 @@ python3 -I scripts/sdftp.py pull-logs --game <profile>
 
 Each game keeps its logs in `games/<folder>/logs/` on the SD card.
 `last.log` is the latest start, `prev.log` the one before.
+
+## ZBIC executables and shader dictionaries
+
+The shader extractor reads ZBIC-compressed NSO segments. On first use it
+builds the vendored host decoder with `cc` (Linux or WSL; `build-essential`).
+`sdftp.py` prepares a standard uncompressed NSO copy under
+`build/prepared-exefs/` before sending it to the console. Segment sizes and
+hashes are checked, and the original dump is never changed.
+
+Games with Zstandard shader dictionaries need their original
+`romfs/Pack/ZsDic.pack.zs` alongside the rest of RomFS. The extractor loads
+those dictionaries and selects the one named by each frame's dictionary ID.
+
+## Games with very many RomFS files
+
+A game whose RomFS has more files than the runtime lists at boot, or more
+than one FAT32 folder holds (about 65536 slots; a long name takes three or
+more), can be served from one image built on the PC instead of the loose
+`romfs` folder:
+
+```bash
+cc -O2 -Iinclude -o build/o2n_romfs_image tools/host/o2n_romfs_image.c src/common/romfs.c \
+  src/common/util.c
+cd <dump> && find romfs -mindepth 1 \( -type f -printf 'f %s %P\n' \) -o \
+  \( -type d -empty -printf 'd 0 %P\n' \) | <repo>/build/o2n_romfs_image romfs romfs.o2n-image
+```
+
+Copy the `romfs.o2n-image` folder (parts `0`, `1`, ... below 4 GiB each) next
+to the game's `romfs` folder on the SD card. The runtime serves the image as
+it is; `romfs_hide` does not apply to it, `movies.pack` does.

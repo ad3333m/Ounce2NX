@@ -13,3 +13,6 @@
 *.nsp binary
 *.nup binary
 *.bin binary
+
+# Unified-diff context blank lines contain a space by design.
+*.patch whitespace=-blank-at-eol

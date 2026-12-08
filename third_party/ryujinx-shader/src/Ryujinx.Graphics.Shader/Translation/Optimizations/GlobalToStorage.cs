@@ -417,7 +417,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     operation.StorageKind == StorageKind.GlobalMemory &&
                     operation.GlobalVectorCount > 1 &&
                     operation.GlobalVectorWord == 0 &&
-                    TryGetRawVectorFunction(gtsContext, resourceManager, gpuAccessor, operation, out int vectorFunctionId))
+                    TryGetRawVectorFunction(gtsContext, resourceManager, gpuAccessor, targetLanguage, operation, out int vectorFunctionId))
                 {
                     return GenerateRawVectorLoad(resourceManager, node, operation, vectorFunctionId);
                 }
@@ -490,6 +490,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             GtsContext gtsContext,
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
+            TargetLanguage targetLanguage,
             Operation operation,
             out int functionId)
         {
@@ -500,7 +501,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return true;
             }
 
-            return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, count);
+            return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, targetLanguage, operation, out functionId, count);
         }
 
         private static bool CanUseInlineStorageOp(Operation operation, TargetLanguage targetLanguage)
@@ -785,7 +786,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (untraced && targetCbs.Count != 0 &&
                 (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, [], out rawFallback) ||
-                 TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out rawFallback)))
+                 TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, targetLanguage, operation, out rawFallback)))
             {
                 gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to a storage buffer on some paths only: the others go through the memory pool table.");
                 targetCbs.Add(RawFallbackTag);
@@ -809,7 +810,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (targetCbs.Count == 0)
             {
-                return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId);
+                return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, targetLanguage, operation, out functionId);
             }
 
             int inArgumentsCount = 2;
@@ -988,6 +989,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             GtsContext gtsContext,
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
+            TargetLanguage targetLanguage,
             Operation operation,
             out int functionId,
             int vectorCount = 1)
@@ -1052,6 +1054,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     context.BitwiseAnd(context.ICompareEqual(addrHigh, high), context.ICompareLessUnsigned(addrLow, low)));
             }
 
+            Operand tableLast = Const((1 << GmemMapLog2) - 1);
+            if (targetLanguage == TargetLanguage.Glsl)
+            {
+                // Compact Switch 1 tables store their row count in row 0 word 7.
+                // Every speculative lookup is clamped to row 0 before it loads.
+                Operand count = MapWord(Const(0), 7);
+                tableLast = context.ConditionalSelect(context.ICompareNotEqual(count, Const(0)),
+                    context.ISubtract(count, Const(1)), Const(0));
+                tableLast = context.ConditionalSelect(context.ICompareLessUnsigned(tableLast, Const(1 << GmemMapLog2)), tableLast, Const((1 << GmemMapLog2) - 1));
+            }
             Operand selected = Local();
             Operand lblFound = Label();
             Operand lblChosen = Label();
@@ -1069,11 +1081,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             // The hint of the address's 2 MiB chunk names an entry holding the whole chunk (dmsh_abi.h DMSH_GMEM_HINT_SHIFT). An address too high for the tag searches
             Operand chunk = context.BitwiseOr(context.ShiftLeft(addrHigh, Const(32 - GmemHintShift)), context.ShiftRightU32(addrLow, Const(GmemHintShift)));
             Operand indexMask = Const((1 << GmemMapLog2) - 1);
-            Operand hint = MapWord(context.IMultiply(context.BitwiseAnd(chunk, indexMask), Const(GmemMapEntryWords)), 6);
+            Operand hintSlot = context.BitwiseAnd(chunk, indexMask);
+            if (targetLanguage == TargetLanguage.Glsl)
+            {
+                hintSlot = context.ConditionalSelect(context.ICompareLessOrEqualUnsigned(hintSlot, tableLast), hintSlot, Const(0));
+            }
+            Operand hint = MapWord(context.IMultiply(hintSlot, Const(GmemMapEntryWords)), 6);
             Operand hintIndex = context.BitwiseAnd(hint, indexMask);
             Operand hintFits = context.BitwiseAnd(
                 context.BitwiseAnd(context.ICompareNotEqual(hintIndex, Const(0)), context.ICompareEqual(context.ShiftRightU32(hint, Const(GmemMapLog2)), chunk)),
                 context.ICompareLessUnsigned(addrHigh, Const(1 << (GmemHintShift - GmemMapLog2))));
+            if (targetLanguage == TargetLanguage.Glsl)
+            {
+                hintFits = context.BitwiseAnd(hintFits, context.ICompareLessOrEqualUnsigned(hintIndex, tableLast));
+            }
             context.Copy(selected, hintIndex);
             context.BranchIfTrue(lblFound, hintFits);
 
@@ -1083,8 +1104,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             for (int step = 1 << (GmemMapLog2 - 1); step != 0; step >>= 1)
             {
                 Operand candidate = context.IAdd(index, Const(step));
-                Operand entry = context.IMultiply(candidate, Const(GmemMapEntryWords));
-                index = context.ConditionalSelect(AtOrBelow(MapWord(entry, 1), MapWord(entry, 0)), candidate, index);
+                Operand valid = context.ICompareLessOrEqualUnsigned(candidate, tableLast);
+                Operand safe = targetLanguage == TargetLanguage.Glsl ? context.ConditionalSelect(valid, candidate, Const(0)) : candidate;
+                Operand entry = context.IMultiply(safe, Const(GmemMapEntryWords));
+                Operand below = AtOrBelow(MapWord(entry, 1), MapWord(entry, 0));
+                if (targetLanguage == TargetLanguage.Glsl)
+                {
+                    below = context.BitwiseAnd(valid, below);
+                }
+                index = context.ConditionalSelect(below, candidate, index);
             }
 
             context.Copy(selected, index);

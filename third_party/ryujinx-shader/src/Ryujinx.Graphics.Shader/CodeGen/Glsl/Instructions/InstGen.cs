@@ -75,6 +75,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
 
             InstInfo info = GetInstructionInfo(inst);
 
+            if (operation.StorageKind == StorageKind.GlobalMemory && inst.IsAtomic())
+            {
+                return GenerateRawGlobalAtomic(context, operation);
+            }
+
+
             // Ounce2NX: isnan(x) as x != x where the host's != is unordered (QueryHostNegatedFloatCompareIsUnordered): Mesa's GLSL
             // front end (uam) makes a branch of each || whose right side calls a function, and isnan is one there
             if ((inst & Instruction.Mask) == Instruction.IsNan && context.HostCapabilities.NegatedFloatCompareIsUnordered)

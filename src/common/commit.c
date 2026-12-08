@@ -76,6 +76,12 @@ bool o2n_commit_mapped(const O2nCommit *c, uint64_t addr)
     return o2n_commit_inside(c, addr) && bit_set(c, (addr - c->base) >> c->shift);
 }
 
+static bool packed_set(const O2nCommit *c, uint64_t idx)
+{
+    const uint64_t *b = c->packed ? __atomic_load_n(c->packed, __ATOMIC_ACQUIRE) : NULL;
+    return b && ((__atomic_load_n(&b[idx / 64], __ATOMIC_ACQUIRE) >> (idx % 64)) & 1);
+}
+
 static bool hole_set(const O2nCommit *c, uint64_t idx)
 {
     return c->holes && ((__atomic_load_n(&c->holes[idx / 64], __ATOMIC_ACQUIRE) >> (idx % 64)) & 1);
@@ -155,6 +161,16 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
                 *failed = chunk;
                 return rc;
             }
+            continue;
+        }
+        if (packed_set(c, idx) && c->restore) {
+            /* Packed: its data comes back (marked mapped there). */
+            uint32_t rc = c->restore(chunk);
+            if (rc) {
+                *failed = chunk;
+                return rc;
+            }
+            __atomic_fetch_add(&c->pre, 1, __ATOMIC_RELAXED);
             continue;
         }
         uint32_t rc = c->map(chunk, 1ULL << c->shift);
@@ -388,7 +404,21 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
     uint64_t run = 0, skipped = 0;
     bool in_run = false;
     for (uint64_t p = lo; p < hi; p += chunk) {
-        if (bit_set(c, (p - c->base) >> c->shift)) {
+        uint64_t idx = (p - c->base) >> c->shift;
+        /* Packed (o2n/pack.h): filled like a mapped chunk. The touch brings
+           it back through the exception entry, which keeps the game's
+           registers; dropping it from here ran the pack code on the game's
+           thread inside its memset, where FP/SIMD registers may be live
+           (runs 45 to 48: the game's logic froze in the menu right after
+           such drops, frames and sound going on). */
+        if (!bit_set(c, idx) && packed_set(c, idx)) {
+            if (!in_run) {
+                run = p;
+                in_run = true;
+            }
+            continue;
+        }
+        if (bit_set(c, idx)) {
             if (!in_run) {
                 run = p;
                 in_run = true;
@@ -559,4 +589,12 @@ uint32_t o2n_commit_window_pcs(O2nCommit *c, O2nCommitPc *out, uint32_t n, uint6
     }
     c->other_seen = po;
     return got;
+}
+
+void o2n_commit_set_pack(O2nCommit *c, uint64_t **packed, uint32_t (*restore)(uint64_t chunk),
+                         void (*discard)(uint64_t chunk))
+{
+    c->restore = restore;
+    c->discard = discard;
+    __atomic_store_n(&c->packed, packed, __ATOMIC_RELEASE);
 }

@@ -205,6 +205,12 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
     if (!ops || !span(g, addr, size, true, &a, &b)) {
         return 0;
     }
+    if (ops->restore) {
+        uint32_t rrc = ops->restore(addr, size);
+        if (rrc) {
+            return rrc;
+        }
+    }
     uint64_t run = 0, n = 0;
     for (uint64_t i = a; i <= b; i++) {
         if (i < b && bit(g, i)) {

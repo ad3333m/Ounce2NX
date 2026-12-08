@@ -45,6 +45,11 @@
  */
 
 #define F_LR  0x48
+#define F_SP  0x50
+#define F_PSTATE 0x60
+/* A pinned thread's state while it lets itself go (see the entry). */
+#define UNPIN_SLOTS 32
+#define UNPIN_SLOT  0xc0               /* tls, x0..x8, lr, sp, pc, pstate, x9..x17 */
 #define F_PC  0x58
 #define F_ESR 0x6c
 #define F_FAR 0x70
@@ -101,16 +106,117 @@
     .balign 4
 __wrap___libnx_exception_entry:
     cbz     x1, 90f
+    /* The SDK's preemption-free sections: a thread with a nonzero disable
+       count (TLS + 0x100) that an interrupt reaches is pinned (interrupt
+       flag at TLS + 0x102 set), and then may call no SVC but GetInfo,
+       SynchronizePreemptionState and ReturnFromException; any other is an
+       undefined SVC and the process dies (runs 39, 40). Letting it go
+       here would drop its right to ReturnFromException (run 43), so a data
+       abort on a pinned thread first resumes at o2n_unpin_tramp, which
+       calls SynchronizePreemptionState outside the exception and traps
+       back here at o2n_unpin_trap; that resumes the thread where it
+       faulted, with every register as it was, to fault again unpinned.
+       Each thread's state waits in a slot of g_o2n_unpin_slots (its TLS
+       address names it). */
+    ldr     x5, [x1, #F_PC]
+    adr     x6, o2n_unpin_trap
+    cmp     x5, x6
+    b.ne    60f
+    mrs     x6, tpidrro_el0
+    adrp    x4, g_o2n_unpin_slots
+    add     x4, x4, :lo12:g_o2n_unpin_slots
+    mov     w5, #UNPIN_SLOTS
+65: ldr     x7, [x4]
+    cmp     x7, x6
+    b.eq    66f
+    add     x4, x4, #UNPIN_SLOT
+    subs    w5, w5, #1
+    b.ne    65b
+    b       99f
+66: ldp     x2, x3, [x4, #0x08]     /* x0..x8, lr, sp, pc back into the frame */
+    stp     x2, x3, [x1, #0x00]
+    ldp     x2, x3, [x4, #0x18]
+    stp     x2, x3, [x1, #0x10]
+    ldp     x2, x3, [x4, #0x28]
+    stp     x2, x3, [x1, #0x20]
+    ldp     x2, x3, [x4, #0x38]
+    stp     x2, x3, [x1, #0x30]
+    ldp     x2, x3, [x4, #0x48]
+    stp     x2, x3, [x1, #0x40]
+    ldp     x2, x3, [x4, #0x58]
+    stp     x2, x3, [x1, #0x50]
+    ldr     w2, [x4, #0x68]
+    str     w2, [x1, #F_PSTATE]
+    ldp     x9, x10, [x4, #0x70]    /* the kernel keeps x9..x17 as they are now */
+    ldp     x11, x12, [x4, #0x80]
+    ldp     x13, x14, [x4, #0x90]
+    ldp     x15, x16, [x4, #0xa0]
+    ldr     x17, [x4, #0xb0]
+    stlr    xzr, [x4]
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0) */
+    brk     #0
+60: mrs     x6, tpidrro_el0
+    ldrh    w7, [x6, #0x102]
+    cbz     w7, 61f
     ldr     w2, [x1, #F_ESR]
+    lsr     w3, w2, #26
+    cmp     w3, #0x24               /* data abort from EL0 */
+    b.ne    61f
+    adrp    x4, g_o2n_unpin_slots
+    add     x4, x4, :lo12:g_o2n_unpin_slots
+    mov     w5, #UNPIN_SLOTS
+62: ldaxr   x7, [x4]
+    cbnz    x7, 63f
+    stlxr   w8, x6, [x4]
+    cbnz    w8, 62b
+    b       64f
+63: clrex
+    add     x4, x4, #UNPIN_SLOT
+    subs    w5, w5, #1
+    b.ne    62b
+    b       61f                     /* no slot: as before */
+64: ldp     x2, x3, [x1, #0x00]
+    stp     x2, x3, [x4, #0x08]
+    ldp     x2, x3, [x1, #0x10]
+    stp     x2, x3, [x4, #0x18]
+    ldp     x2, x3, [x1, #0x20]
+    stp     x2, x3, [x4, #0x28]
+    ldp     x2, x3, [x1, #0x30]
+    stp     x2, x3, [x4, #0x38]
+    ldp     x2, x3, [x1, #0x40]
+    stp     x2, x3, [x4, #0x48]
+    ldp     x2, x3, [x1, #0x50]
+    stp     x2, x3, [x4, #0x58]
+    ldr     w2, [x1, #F_PSTATE]
+    str     w2, [x4, #0x68]
+    adrp    x5, g_o2n_unpin_count
+    add     x5, x5, :lo12:g_o2n_unpin_count
+    atomic_inc x5
+    str     x4, [x1, #0x00]         /* x0: the slot */
+    adr     x6, o2n_unpin_tramp
+    str     x6, [x1, #F_PC]
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0) */
+    brk     #0
+61: ldr     w2, [x1, #F_ESR]
     lsr     w3, w2, #26
     cmp     w3, #0x24               /* data abort from EL0 */
     b.ne    90f
     ldr     x5, [x1, #F_PC]
     adr     x6, o2n_safe_all_zero_load
     cmp     x5, x6
-    b.ne    2f
+    b.ne    5f
     adr     x6, o2n_safe_all_zero_fix
     str     x6, [x1, #F_PC]         /* the kernel takes the frame's pc back */
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0) */
+    brk     #0
+5:  adr     x6, o2n_safe_copy_load
+    cmp     x5, x6
+    b.ne    2f
+    adr     x6, o2n_safe_copy_fix
+    str     x6, [x1, #F_PC]
     mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0) */
     brk     #0
@@ -272,7 +378,50 @@ __wrap___libnx_exception_entry:
     str     w5, [x4, #C_GAVE_UP]
     b       99f                     /* given up (the give-back path below retries here too) */
 
-10: lsl     x6, x8, x7
+    /* Not mapped. Packed (o2n/pack.h): o2n_pack_fault brings its data back,
+       in C on its own stack (one thread at a time is in a user exception),
+       with x0, x1, x9..x18, x29 and x30 saved; the C code uses general
+       registers only. Then resume, or the crash path if it could not. */
+10: adrp    x5, g_o2n_pack_bits
+    ldr     x5, [x5, :lo12:g_o2n_pack_bits]
+    cbz     x5, 50f
+    lsr     x6, x8, #6
+    ldr     x6, [x5, x6, lsl #3]
+    lsr     x6, x6, x8
+    tbz     x6, #0, 50f
+    lsl     x6, x8, x7
+    add     x2, x3, x6              /* chunk address */
+    mov     x5, sp
+    adrp    x6, g_o2n_pack_stack + 16384
+    add     x6, x6, :lo12:g_o2n_pack_stack + 16384
+    mov     sp, x6
+    sub     sp, sp, #0x80
+    stp     x0, x1, [sp, #0x00]
+    stp     x9, x10, [sp, #0x10]
+    stp     x11, x12, [sp, #0x20]
+    stp     x13, x14, [sp, #0x30]
+    stp     x15, x16, [sp, #0x40]
+    stp     x17, x18, [sp, #0x50]
+    stp     x29, x30, [sp, #0x60]
+    str     x5, [sp, #0x70]
+    mov     x0, x2
+    bl      o2n_pack_fault
+    mov     w6, w0
+    ldp     x0, x1, [sp, #0x00]
+    ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldp     x17, x18, [sp, #0x50]
+    ldp     x29, x30, [sp, #0x60]
+    ldr     x5, [sp, #0x70]
+    mov     sp, x5
+    cbnz    w6, 99f
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0): resume */
+    brk     #0
+
+50: lsl     x6, x8, x7
     add     x2, x3, x6              /* chunk address */
     mov     x3, #1
     lsl     x3, x3, x7              /* chunk size */
@@ -434,7 +583,46 @@ __wrap___libnx_exception_entry:
     cbz     w6, 99f
     load_state x4
     b       4b
-92: and     x2, x2, #0xffffffffffff0000
+    /* Given back with its data packed (o2n/pack.h, own memory):
+       o2n_pack_own_fault brings it back, as at 10 above. */
+92: adrp    x5, g_o2n_pack_own_bits
+    ldr     x5, [x5, :lo12:g_o2n_pack_own_bits]
+    cbz     x5, 97f
+    lsr     x6, x8, #6
+    ldr     x6, [x5, x6, lsl #3]
+    lsr     x6, x6, x8
+    tbz     x6, #0, 97f
+    and     x2, x2, #0xffffffffffff0000
+    mov     x5, sp
+    adrp    x6, g_o2n_pack_stack + 16384
+    add     x6, x6, :lo12:g_o2n_pack_stack + 16384
+    mov     sp, x6
+    sub     sp, sp, #0x80
+    stp     x0, x1, [sp, #0x00]
+    stp     x9, x10, [sp, #0x10]
+    stp     x11, x12, [sp, #0x20]
+    stp     x13, x14, [sp, #0x30]
+    stp     x15, x16, [sp, #0x40]
+    stp     x17, x18, [sp, #0x50]
+    stp     x29, x30, [sp, #0x60]
+    str     x5, [sp, #0x70]
+    mov     x0, x2
+    bl      o2n_pack_own_fault
+    mov     w6, w0
+    ldp     x0, x1, [sp, #0x00]
+    ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldp     x17, x18, [sp, #0x50]
+    ldp     x29, x30, [sp, #0x60]
+    ldr     x5, [sp, #0x70]
+    mov     sp, x5
+    cbnz    w6, 99f
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0): resume */
+    brk     #0
+97: and     x2, x2, #0xffffffffffff0000
     sub     sp, sp, #0x70           /* x0, x1, x9..x17, the chunk index, the chunk, waits */
     stp     x0, x1, [sp, #0x00]
     stp     x9, x10, [sp, #0x10]
@@ -513,6 +701,33 @@ __wrap___libnx_exception_entry:
 99: b       __real___libnx_exception_entry
     .size   __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
 
+    /* A pinned thread, out of its exception: x0 is its slot. The SVC
+       clears x8..x17 (x0..x8 come back from the slot at the trap). */
+    .global o2n_unpin_tramp
+    .type   o2n_unpin_tramp, %function
+    .balign 4
+o2n_unpin_tramp:
+    stp     x9, x10, [x0, #0x70]
+    stp     x11, x12, [x0, #0x80]
+    stp     x13, x14, [x0, #0x90]
+    stp     x15, x16, [x0, #0xa0]
+    str     x17, [x0, #0xb0]
+    svc     #0x36                   /* SynchronizePreemptionState: unpinned */
+o2n_unpin_trap:
+    .inst   0x00000000              /* udf: back to the entry */
+    .size   o2n_unpin_tramp, . - o2n_unpin_tramp
+
+    .bss
+    .balign 16
+    .global g_o2n_unpin_slots
+g_o2n_unpin_slots:
+    .space  UNPIN_SLOTS * UNPIN_SLOT
+    .global g_o2n_unpin_count
+    .balign 8
+g_o2n_unpin_count:
+    .space  8
+    .section .text.o2n_commit_entry, "ax", %progbits
+
     /* int o2n_safe_all_zero(const void *p, size_t n): 1 if the n bytes at p
        (8-byte aligned, n a multiple of 8) are all zero, 0 if not, -1 if a
        read faulted (the entry above resumes at the fix-up). */
@@ -534,6 +749,27 @@ o2n_safe_all_zero_fix:
     mov     w0, #-1
     ret
     .size   o2n_safe_all_zero, . - o2n_safe_all_zero
+
+    /* int o2n_safe_copy(void *dst, const void *src, size_t n): copies n bytes
+       (both 16-byte aligned, n a multiple of 16); 0, or -1 if a read faulted
+       (the entry above resumes at the fix-up). */
+    .global o2n_safe_copy
+    .type   o2n_safe_copy, %function
+    .balign 4
+o2n_safe_copy:
+    add     x3, x1, x2
+1:  cmp     x1, x3
+    b.hs    3f
+o2n_safe_copy_load:
+    ldp     x4, x5, [x1], #16
+    stp     x4, x5, [x0], #16
+    b       1b
+3:  mov     w0, #0
+    ret
+o2n_safe_copy_fix:
+    mov     w0, #-1
+    ret
+    .size   o2n_safe_copy, . - o2n_safe_copy
 
 /* uint32_t o2n_commit_svc_map(uint64_t addr, uint64_t size) and the unmap:
    raw SVCs, safe on game threads. */

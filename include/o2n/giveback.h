@@ -76,6 +76,9 @@ typedef struct {
     uint32_t (*map)(uint64_t addr, uint64_t size);   /* svcMapPhysicalMemory */
     /* 1 all zero, 0 not, -1 unreadable (o2n_safe_all_zero). */
     int (*all_zero)(const void *p, size_t n);
+    /* Optional: brings back the data of chunks packed in [addr, addr + size)
+       (o2n/pack.h) before o2n_gb_back maps the rest as zero. 0 or a result. */
+    uint32_t (*restore)(uint64_t addr, uint64_t size);
 } O2nGbOps;
 
 /* Words of bitmap for size bytes. */

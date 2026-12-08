@@ -52,3 +52,5 @@ void o2n_reclaim_log_status(bool final);
    the stall report), so one never resumes a thread the other paused. */
 void o2n_pause_lock(void);
 void o2n_pause_unlock(void);
+/* Whether the pause lock is taken (the supervisor watchdog's report). */
+bool o2n_pause_lock_taken(void);

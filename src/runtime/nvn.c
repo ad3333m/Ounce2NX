@@ -33,6 +33,7 @@
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_state.h"
 #include "o2n/nvn_vmap.h"
+#include "o2n/pack.h"
 #include "o2n/gate.h"
 #include "o2n/livesize.h"
 #include "o2n/pgate.h"
@@ -2660,6 +2661,11 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     h->flags = b->flags;
     h->cpu = b->mem;
     h->size = b->size;
+    /* Packed memory under the new pool gets its data back first (passes
+       pack nothing a pool covers from here on). */
+    if (b->mem && b->size) {
+        o2n_pack_restore_range((uint64_t)(uintptr_t)b->mem, b->size);
+    }
     h->mb = 0;
     h->gpu = 0;
     h->warned = false;
@@ -3176,6 +3182,31 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     nocpu_pend_bind(pend, rec.slot);
     rec.storage_size = c.a[1];
     rec.gpu = c.a[2];
+    if (rec.storage_size >= (32ull << 20)) {
+        /* Which of the game's functions asked for a texture this large: its
+           frame records, up from this call (the frame pointer chain). */
+        static uint32_t big_logged;
+        if (__atomic_fetch_add(&big_logged, 1, __ATOMIC_RELAXED) < 24) {
+            char line[512];
+            int n = o2n_snprintf(line, sizeof(line),
+                             "NVN: a %lu MiB texture (%dx%dx%d, %d level(s), format 0x%x) made from",
+                             (unsigned long)(rec.storage_size >> 20), rec.width, rec.height,
+                             rec.depth, rec.levels, rec.format);
+            const uint64_t *fp = (const uint64_t *)__builtin_frame_address(0);
+            for (int i = 0; i < 10 && fp && n > 0 && (size_t)n < sizeof(line) - 64; i++) {
+                uint64_t next = fp[0], lr = fp[1];
+                char w[48];
+                o2n_gate_describe(lr, w, sizeof(w));
+                n += o2n_snprintf(line + n, sizeof(line) - (size_t)n, " %s", w);
+                if (next <= (uint64_t)(uintptr_t)fp || next - (uint64_t)(uintptr_t)fp > (1u << 20) ||
+                    (next & 15)) {
+                    break;
+                }
+                fp = (const uint64_t *)(uintptr_t)next;
+            }
+            O2N_INFO("%s", line);
+        }
+    }
     o2n_memcpy(t, &rec, sizeof(rec));
     /* Converted first, so the watch keeps the converted bytes as its
        reference. */

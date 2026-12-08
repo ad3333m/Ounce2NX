@@ -300,6 +300,21 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
                      (unsigned long)side, (unsigned long)O2N_SIDE_SIZE);
         }
     }
+    /* Packed memory's store, below the side range: the game's alias region
+       ends below it. */
+    if (g_o2n_gate.lazy_side) {
+        uint64_t st = g_o2n_gate.lazy_side - O2N_PACK_STORE_SIZE;
+        if (st > alias && query(st, &mi) && mi.type == MemType_Unmapped &&
+            mi.addr + mi.size >= g_o2n_gate.lazy_side) {
+            virtmemLock();
+            VirtmemReservation *pv = virtmemAddReservation((void *)(uintptr_t)st,
+                                                           O2N_PACK_STORE_SIZE);
+            virtmemUnlock();
+            if (pv) {
+                g_o2n_gate.pack_store = st;
+            }
+        }
+    }
     /* Reclaims give back pages that read zero, so a page mapped again must
        read zero too. */
     if (g_fresh_zero && o2n_reclaim_init()) {

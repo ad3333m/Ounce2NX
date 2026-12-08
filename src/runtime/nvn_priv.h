@@ -927,6 +927,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
 uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
 /* Bytes of [addr, addr + size) of a pool's memory not committed now: lazy
    memory never mapped, or given back (o2n/giveback.h). */
+uint64_t o2n_nvn_drop_zero(uint64_t addr, uint64_t size);
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);
 /* The deko3d device is closed. */
 void o2n_nvn_vpool_device_reset(void);

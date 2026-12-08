@@ -24,6 +24,8 @@ bool o2n_commit_safe_reads(void);
 
 /* The size of the side range below the lazy heap (o2n/gate.h lazy_side). */
 #define O2N_SIDE_SIZE (256ULL << 20)
+/* Packed memory's store, below the side range (o2n/pack.h). */
+#define O2N_PACK_STORE_SIZE (1024ULL << 20)
 
 /* svcMapPhysicalMemory / svcUnmapPhysicalMemory (commit_asm.s). */
 uint32_t o2n_commit_svc_map(uint64_t addr, uint64_t size);

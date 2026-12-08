@@ -37,6 +37,7 @@
 #include "o2n/cpuload.h"
 #include "o2n/gate.h"
 #include "o2n/giveback.h"
+#include "o2n/pack.h"
 #include "o2n/bisect.h"
 #include "o2n/dither.h"
 #include "o2n/gfx.h"
@@ -2581,7 +2582,8 @@ static uint64_t g_gb_lost_bits[(GB_MAX_ALIAS >> O2N_GB_SHIFT) / 64]; /* O2nGbKee
 static bool g_gb_up, g_gb_tried;
 uint8_t g_nvn_gb_test, g_nvn_force_noimage;
 static uint32_t g_gb_pools, g_gb_take_fail;
-static const O2nGbOps k_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
+static const O2nGbOps k_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero,
+                                  o2n_pack_restore_range};
 
 bool o2n_nvn_own_images(void)
 {
@@ -2968,6 +2970,8 @@ bool o2n_nvn_code_gone(uint64_t addr, uint64_t size)
     if (!size) {
         return false;
     }
+    /* Packed code is not gone: its data comes back first. */
+    (void)o2n_pack_restore_range(addr, size);
     if (o2n_commit_inside(c, addr)) {
         uint64_t ch = 1ull << c->shift;
         for (uint64_t a = addr & ~(ch - 1); a < addr + size; a += ch) {
@@ -3135,6 +3139,28 @@ uint32_t o2n_nvn_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t s
     return gpu_commit(h, slot, addr, size);
 }
 
+/* Gives back the all-zero chunks of lazy memory wholly inside [addr, addr +
+   size), which nothing may map for the GPU: a later CPU touch maps a fresh,
+   zero chunk. Returns the bytes given back. Service thread. */
+uint64_t o2n_nvn_drop_zero(uint64_t addr, uint64_t size)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (!o2n_commit_inside(c, addr)) {
+        return 0;
+    }
+    uint64_t chunk = 1ull << c->shift, got = 0;
+    for (uint64_t a = (addr + chunk - 1) & ~(chunk - 1); a + chunk <= addr + size; a += chunk) {
+        if (!o2n_commit_inside(c, a) || !o2n_commit_mapped(c, a) ||
+            o2n_safe_all_zero((const void *)(uintptr_t)a, chunk) != 1) {
+            continue;
+        }
+        if (o2n_commit_drop(c, a, o2n_commit_svc_unmap) == 0) {
+            got += chunk;
+        }
+    }
+    return got;
+}
+
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size)
 {
     if (o2n_commit_inside(&g_o2n_commit, addr)) {
@@ -3148,7 +3174,11 @@ static uint64_t g_nvn_blocks_made;
 
 /* The partial block of pool `slot` that covers [off, off + size), made if no
    block covers it yet. Service thread. */
-static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
+#define NVN_FINE 0x10000ull
+static uint64_t g_fine_bytes;
+static uint32_t g_fine_blocks;
+
+static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fine)
 {
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
     if (!size) {
@@ -3181,6 +3211,15 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
         return NULL;
     }
     uint64_t lo = w0 << NVN_RANGE_SHIFT, hi = (w1 + 1) << NVN_RANGE_SHIFT;
+    if (fine) {
+        /* A texture's own block, over the 64 KiB chunks of its storage only:
+           a window would keep the memory around it mapped for the GPU (the
+           levels it and its neighbours leave out, gaps between them). Not
+           in the window index: buffers and the game's addresses keep the
+           windows. */
+        lo = off & ~(NVN_FINE - 1);
+        hi = (off + size + NVN_FINE - 1) & ~(NVN_FINE - 1);
+    }
     if (hi > h->size) {
         hi = h->size;
     }
@@ -3231,6 +3270,21 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
     o2n_nvn_gpu_span_add(slot, e->gpu, hi - lo);
     e->next = h->ranges;
     h->ranges = e;
+    if (fine) {
+        g_nvn_blocks_made++;
+        g_fine_blocks++;
+        g_fine_bytes += hi - lo;
+        g_blk_ticks += armGetSystemTick() - t0;
+        g_nvn.pool_bytes += hi - lo;
+        if (g_fine_blocks <= 4 || !(g_fine_blocks & (g_fine_blocks - 1))) {
+            O2N_INFO("NVN: memory pool %u: texture block %u over pool offsets 0x%lx..0x%lx; %lu "
+                     "MiB in texture blocks, %lu MiB of lazy memory mapped",
+                     slot, g_fine_blocks, (unsigned long)lo, (unsigned long)hi,
+                     (unsigned long)(g_fine_bytes >> 20),
+                     (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
+        }
+        return e;
+    }
     for (uint64_t w = w0; w <= w1; w++) {
         NvnRange *old = h->win[w];
         if (!old) {
@@ -3255,6 +3309,28 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
                  (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
     }
     return e;
+}
+
+static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
+{
+    return range_make(slot, off, size, false);
+}
+
+/* A texture's block: its own over its chunks in a pool of lazy or the game's
+   own memory once levels may be left out (texture_size), so those levels'
+   chunks can go (cut_drop); a window otherwise. */
+static NvnRange *range_get_tex(uint32_t slot, uint64_t off, uint64_t size)
+{
+    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    /* Only pools of lazy memory the CPU fills (the game's texture data): a
+       pool the CPU cannot touch holds render targets and UI images whose
+       memory is mapped whole anyway, and one block per texture there (over
+       600 in one frame, pool 2043 of run 39) froze the console for good. */
+    bool fine = o2n_nvn_texture_size() &&
+                !(h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_COMPRESSIBLE | NVN_POOL_VIRTUAL |
+                              NVN_POOL_PHYSICAL | NVN_POOL_CPU_NO_ACCESS)) &&
+                o2n_commit_inside(&g_o2n_commit, (uint64_t)(uintptr_t)h->cpu);
+    return range_make(slot, off, size, fine);
 }
 
 /* GPU ranges that went, the newest last: blocks that went with their
@@ -4052,8 +4128,12 @@ static void shader_seen(uint64_t addr, uint64_t size)
         for (uint64_t u = cu; u < cu + n && full; u++) {
             full = (h->seen[u / 64] >> (u % 64)) & 1;
         }
-        bool gone = full && (lazy ? o2n_commit_drop(&g_o2n_commit, ca, o2n_commit_svc_unmap) == 0
-                                  : o2n_gb_drop(&g_o2n_gb, ca, chunk, &k_gb_ops) == chunk);
+        bool gone = false;
+        if (full && o2n_pack_drop_enter()) {
+            gone = lazy ? o2n_commit_drop(&g_o2n_commit, ca, o2n_commit_svc_unmap) == 0
+                        : o2n_gb_drop(&g_o2n_gb, ca, chunk, &k_gb_ops) == chunk;
+            o2n_pack_drop_leave();
+        }
         if (gone) {
             h->dropped += chunk;
             if (!lazy) {
@@ -4373,11 +4453,13 @@ static void cut_log(void)
     last = n;
     O2N_INFO("memory: %lu textures drawn at most %u pixels on a side (texture_size): %lu MiB "
              "of larger levels left out, %lu MiB of that given back; %u copies or targets of "
-             "such levels skipped, %u textures over them",
+             "such levels skipped, %u textures over them; %u texture blocks of their own (%lu "
+             "MiB)",
              (unsigned long)n, o2n_nvn_texture_size(),
              (unsigned long)(__atomic_load_n(&g_cut_bytes, __ATOMIC_RELAXED) >> 20),
              (unsigned long)(__atomic_load_n(&g_cut_given, __ATOMIC_RELAXED) >> 20),
-             __atomic_load_n(&g_cut_refused, __ATOMIC_RELAXED), g_cut_over);
+             __atomic_load_n(&g_cut_refused, __ATOMIC_RELAXED), g_cut_over, g_fine_blocks,
+             (unsigned long)(g_fine_bytes >> 20));
 }
 
 static void top_log(void)
@@ -4811,7 +4893,7 @@ static uint32_t tex_init(NvnCall *c)
     } else {
         /* Partial blocks, also in a shader code pool (its whole-pool
            address only names shaders). */
-        NvnRange *e = range_get(h->pool, ioff, isize);
+        NvnRange *e = range_get_tex(h->pool, ioff, isize);
         if (e) {
             mb = e->mb;
             moff = ioff - e->lo;
@@ -17369,6 +17451,21 @@ static uint32_t service_call(NvnCall *c)
 #define ZERO_SAMPLE_STRIDE 61 /* chunks; not a power of two, so not always a window's first */
 #define ZERO_SAMPLE_PAGE 0x1000u
 
+void o2n_nvn_pool_spans_pack(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
+{
+    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
+        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+        if (!h->used || !h->cpu || !h->size) {
+            continue;
+        }
+        if ((h->flags & NVN_POOL_SHADER_CODE) && !h->mb &&
+            !__atomic_load_n(&h->ranges, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        fn(ctx, (uint64_t)(uintptr_t)h->cpu, h->size);
+    }
+}
+
 void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
 {
     for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
@@ -17398,6 +17495,372 @@ static void census_print(const char *name, const NvnCensus *k)
                  "%lu (MiB)",
                  name, (unsigned long)(k->buf - k->buf_freed), (unsigned long)k->buf,
                  MIB(k->buf_bytes), MIB(k->buf_freed_bytes), MIB(k->buf_high));
+    }
+}
+
+/* The game's heap tree (Zelda OoT, Switch 2 build e0f3ccfa only: checked by the
+   heap base's function in slot 29 of every heap's vtable), with what is mapped
+   in each heap's range and in no child's. Read without the game's locks, every
+   read checked against a mapped, readable region first: a heap changing under
+   the walk skews a line, never faults. Supervisor thread. */
+typedef struct {
+    uint64_t lo, hi;
+} HwOk;
+static HwOk g_hw_ok;
+static bool hw_readable(uint64_t a, uint64_t n)
+{
+    if (a >= g_hw_ok.lo && a + n <= g_hw_ok.hi) {
+        return true;
+    }
+    MemoryInfo mi;
+    u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || mi.type == MemType_Unmapped ||
+        !(mi.perm & Perm_R) || (mi.attr & MemAttr_IsBorrowed)) {
+        return false;
+    }
+    g_hw_ok.lo = mi.addr;
+    g_hw_ok.hi = mi.addr + mi.size;
+    return a + n <= g_hw_ok.hi;
+}
+static bool hw_rd64(uint64_t a, uint64_t *v)
+{
+    if ((a & 7) || !hw_readable(a, 8)) {
+        return false;
+    }
+    *v = *(const volatile uint64_t *)(uintptr_t)a;
+    return true;
+}
+static uint64_t hw_mapped(uint64_t lo, uint64_t hi)
+{
+    uint64_t got = 0;
+    for (uint32_t k = 0; lo < hi && k < 200000; k++) {
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, lo)) || mi.size == 0) {
+            break;
+        }
+        uint64_t e = mi.addr + mi.size < hi ? mi.addr + mi.size : hi;
+        if (mi.type != MemType_Unmapped && mi.type != MemType_Reserved) {
+            got += e - lo;
+        }
+        lo = e;
+    }
+    return got;
+}
+enum { HW_MAX = 512 };
+typedef struct {
+    uint64_t obj, start, size, mapped;
+    int parent, depth;
+    char name[40];
+} HwHeap;
+static HwHeap g_hw[HW_MAX];
+static int g_hwn;
+static uint64_t g_hw_main, g_hw_slot29;
+static int hw_add(uint64_t obj, int parent, int depth)
+{
+    uint64_t vt, slot, start, size, namep;
+    if (g_hwn >= HW_MAX || depth > 8 || !hw_rd64(obj, &vt) || !hw_rd64(vt + 232, &slot) ||
+        slot != g_hw_slot29 || !hw_rd64(obj + 40, &start) || !hw_rd64(obj + 48, &size)) {
+        return -1;
+    }
+    if (vt == g_hw_main + 0x4bf7628) { /* the address-region heap: its range at +224/+232 */
+        uint64_t lo, hi;
+        if (hw_rd64(obj + 224, &lo) && hw_rd64(obj + 232, &hi) && lo < hi) {
+            start = lo;
+            size = hi - lo;
+        }
+    }
+    for (int i = 0; i < g_hwn; i++) {
+        if (g_hw[i].obj == obj) {
+            return -1;
+        }
+    }
+    int idx = g_hwn++;
+    HwHeap *h = &g_hw[idx];
+    o2n_memset(h, 0, sizeof(*h));
+    h->obj = obj;
+    h->start = start;
+    h->size = size;
+    h->parent = parent;
+    h->depth = depth;
+    if (hw_rd64(obj + 32, &namep) && namep && hw_readable(namep, 1)) {
+        for (int i = 0; i < (int)sizeof(h->name) - 1 && hw_readable(namep + i, 1); i++) {
+            char ch = *(const volatile char *)(uintptr_t)(namep + i);
+            if (!ch) {
+                break;
+            }
+            h->name[i] = ch >= 0x20 && ch < 0x7f ? ch : '?';
+        }
+    }
+    uint64_t sentinel = obj + 64, node, off = 0, w;
+    if (hw_rd64(obj + 80, &w)) {
+        off = w >> 32; /* +84: the node's offset in a child heap */
+    }
+    if (off > 4096 || !hw_rd64(sentinel + 8, &node)) {
+        return idx;
+    }
+    for (uint32_t k = 0; node != sentinel && node && k < 4096; k++) {
+        uint64_t next;
+        if (!hw_rd64(node + 8, &next)) {
+            break;
+        }
+        hw_add(node - off, idx, depth + 1);
+        node = next;
+    }
+    return idx;
+}
+static void heap_walk_log(void)
+{
+    uint64_t main_start = 0;
+    for (uint32_t k = 0; k < g_o2n_gate.module_count; k++) {
+        if (!o2n_strcmp(g_o2n_gate.modules[k].name, "main")) {
+            main_start = g_o2n_gate.modules[k].start;
+        }
+    }
+    if (!main_start) {
+        return;
+    }
+    g_hw_main = main_start;
+    g_hw_slot29 = main_start + 0x9bfe30;
+    g_hw_ok.lo = g_hw_ok.hi = 0;
+    g_hwn = 0;
+    static const uint32_t roots[2] = {0x4e7f400, 0x4e7f430};
+    for (int r = 0; r < 2; r++) {
+        uint64_t w0, arr;
+        if (!hw_rd64(main_start + roots[r], &w0) || !hw_rd64(main_start + roots[r] + 8, &arr)) {
+            continue;
+        }
+        uint32_t n = (uint32_t)w0;
+        for (uint32_t i = 0; i < n && i < 256; i++) {
+            uint64_t hp;
+            if (hw_rd64(arr + 8ull * i, &hp) && hp) {
+                hw_add(hp, -1, 0);
+            }
+        }
+    }
+    uint64_t vah;
+    if (hw_rd64(main_start + 0x4e7f460, &vah) && vah) {
+        hw_add(vah, -1, 0);
+    }
+    for (int i = 0; i < g_hwn; i++) {
+        g_hw[i].mapped = hw_mapped(g_hw[i].start, g_hw[i].start + g_hw[i].size);
+    }
+    /* Own: minus each child's range mapped. */
+    uint64_t own[HW_MAX];
+    for (int i = 0; i < g_hwn; i++) {
+        own[i] = g_hw[i].mapped;
+    }
+    for (int i = 0; i < g_hwn; i++) {
+        int p = g_hw[i].parent;
+        if (p >= 0) {
+            own[p] = own[p] > g_hw[i].mapped ? own[p] - g_hw[i].mapped : 0;
+        }
+    }
+    O2N_INFO("memory: game heaps: %d found (name, range size, mapped in its range, of that in "
+             "no child heap; MiB)",
+             g_hwn);
+    for (int i = 0; i < g_hwn; i++) {
+        const HwHeap *h = &g_hw[i];
+        if (h->size < (8ull << 20) && h->mapped < (4ull << 20)) {
+            continue;
+        }
+        O2N_INFO("memory:   %*s%s: size %lu, mapped %lu, own %lu (at 0x%lx)", h->depth * 2, "",
+                 h->name[0] ? h->name : "(no name)", MIB(h->size), MIB(h->mapped), MIB(own[i]),
+                 (unsigned long)h->start);
+    }
+}
+
+/* What the memory outside the GPU pools holds: for the game's own memory and
+   the lazy heap, outside every live pool, the 4-byte values most often at the
+   start of a 4 KiB page (file magics), the all-zero pages, and how well a
+   sample of 64 KiB chunks compresses (a greedy LZ4-style match count: the
+   size an LZ4 block would take, roughly); the shader code pools (flags 0x64)
+   apart. Supervisor thread, as the reclaim passes, so nothing of the runtime
+   unmaps these pages meanwhile. */
+typedef struct {
+    uint64_t lo, hi;
+    uint32_t flags;
+} PcRange;
+enum { PC_MAXP = 4096, PC_TOP = 64 };
+static PcRange g_pc[PC_MAXP];
+static uint32_t g_pcn;
+static uint16_t g_lzh[4096];
+static uint32_t lz_estimate(const uint8_t *p, uint32_t n)
+{
+    o2n_memset(g_lzh, 0xff, sizeof(g_lzh));
+    uint32_t out = 0, lit = 0, i = 0;
+    while (i + 4 <= n) {
+        uint32_t v;
+        o2n_memcpy(&v, p + i, 4);
+        uint32_t h = (v * 2654435761u) >> 20;
+        uint32_t c = g_lzh[h];
+        g_lzh[h] = (uint16_t)i;
+        if (c != 0xffff && c < i) {
+            uint32_t w;
+            o2n_memcpy(&w, p + c, 4);
+            if (w == v) {
+                uint32_t m = 4;
+                while (i + m < n && p[c + m] == p[i + m]) {
+                    m++;
+                }
+                out += lit + 3 + (lit >= 15 ? lit / 255 + 1 : 0) + (m >= 19 ? (m - 19) / 255 + 1 : 0);
+                lit = 0;
+                i += m;
+                continue;
+            }
+        }
+        lit++;
+        i++;
+    }
+    lit += n - i;
+    return out + lit + 1;
+}
+typedef struct {
+    uint64_t pages, zero, raw, packed;
+    uint32_t key[PC_TOP], cnt[PC_TOP];
+} PcStat;
+static PcStat g_pcs[3];
+static int pc_pool(uint64_t a)
+{
+    uint32_t lo = 0, hi = g_pcn;
+    while (lo < hi) {
+        uint32_t m = (lo + hi) / 2;
+        if (g_pc[m].hi <= a) {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
+    }
+    if (lo < g_pcn && a >= g_pc[lo].lo && a < g_pc[lo].hi) {
+        return (g_pc[lo].flags & 0x40) ? 2 : 3;
+    }
+    return 0;
+}
+static void pc_magic(PcStat *st, uint32_t v)
+{
+    uint32_t mi = 0;
+    for (uint32_t i = 0; i < PC_TOP; i++) {
+        if (st->cnt[i] && st->key[i] == v) {
+            st->cnt[i]++;
+            return;
+        }
+        if (st->cnt[i] < st->cnt[mi]) {
+            mi = i;
+        }
+    }
+    if (st->cnt[mi] <= 1) { /* replace a rare one (space-saving count) */
+        st->key[mi] = v;
+        st->cnt[mi] = 1;
+    } else {
+        st->cnt[mi]--;
+    }
+}
+static void pc_chunk(PcStat *st, uint64_t a, bool sample)
+{
+    const uint8_t *p = (const uint8_t *)(uintptr_t)a;
+    for (uint32_t o = 0; o < 0x10000; o += 0x1000) {
+        int z = o2n_safe_all_zero(p + o, 0x1000);
+        if (z < 0) {
+            return;
+        }
+        st->pages++;
+        if (z == 1) {
+            st->zero++;
+            continue;
+        }
+        uint32_t v;
+        o2n_memcpy(&v, p + o, 4);
+        pc_magic(st, v);
+    }
+    if (sample) {
+        st->raw += 0x10000;
+        st->packed += lz_estimate(p, 0x10000);
+    }
+}
+static void page_census_log(void)
+{
+    g_pcn = 0;
+    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop && g_pcn < PC_MAXP; s++) {
+        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+        uint64_t lo = (uint64_t)(uintptr_t)h->cpu;
+        if (!h->used || !lo || !h->size) {
+            continue;
+        }
+        PcRange r = {lo & ~0xffffull, (lo + h->size + 0xffff) & ~0xffffull, h->flags};
+        uint32_t i = g_pcn++;
+        while (i > 0 && g_pc[i - 1].lo > r.lo) {
+            g_pc[i] = g_pc[i - 1];
+            i--;
+        }
+        g_pc[i] = r;
+    }
+    o2n_memset(g_pcs, 0, sizeof(g_pcs));
+    uint32_t nchunk = 0;
+    /* The game's own memory: mapped regions of the covered range. */
+    const O2nGiveback *g = &g_o2n_gb;
+    for (uint64_t a = g->base, end = g->base + g->size; g->size && a < end;) {
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !mi.size) {
+            break;
+        }
+        uint64_t e = mi.addr + mi.size < end ? mi.addr + mi.size : end;
+        if (mi.type != MemType_Unmapped && mi.type != MemType_Reserved && (mi.perm & Perm_R) &&
+            !(mi.attr & MemAttr_IsBorrowed)) {
+            for (uint64_t c = (a + 0xffff) & ~0xffffull; c + 0x10000 <= e; c += 0x10000) {
+                int k = pc_pool(c);
+                pc_chunk(&g_pcs[k ? k : 0], c, (nchunk++ % 8) == 0);
+            }
+        }
+        a = e;
+    }
+    /* The lazy heap: its mapped chunks. */
+    const O2nCommit *c = &g_o2n_commit;
+    uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
+    for (uint64_t idx = 0; limit && idx < (limit >> c->shift); idx++) {
+        uint64_t a = c->base + (idx << c->shift);
+        if (!o2n_commit_mapped(c, a)) {
+            continue;
+        }
+        int k = pc_pool(a);
+        for (uint64_t o = 0; o < (1ull << c->shift); o += 0x10000) {
+            pc_chunk(&g_pcs[k ? k : 1], a + o, (nchunk++ % 8) == 0);
+        }
+    }
+    static const char *const what[3] = {"game's own memory outside pools",
+                                        "lazy heap outside pools", "shader code pools"};
+    for (int k = 0; k < 3; k++) {
+        const PcStat *st = &g_pcs[k];
+        O2N_INFO("memory: page census, %s: %lu MiB read, %lu MiB of all-zero pages; a sample of "
+                 "%lu MiB packs to about %lu%% (LZ4-style)",
+                 what[k], (unsigned long)(st->pages >> 8), (unsigned long)(st->zero >> 8),
+                 MIB(st->raw), (unsigned long)(st->raw ? st->packed * 100 / st->raw : 0));
+        /* The 12 most common page starts. */
+        uint32_t used[PC_TOP] = {0};
+        char line[400];
+        int n = o2n_snprintf(line, sizeof(line), "memory:   page starts:");
+        for (int t = 0; t < 12; t++) {
+            int best = -1;
+            for (int i = 0; i < PC_TOP; i++) {
+                if (!used[i] && st->cnt[i] && (best < 0 || st->cnt[i] > st->cnt[best])) {
+                    best = i;
+                }
+            }
+            if (best < 0) {
+                break;
+            }
+            used[best] = 1;
+            uint32_t v = st->key[best];
+            char m[5];
+            for (int b = 0; b < 4; b++) {
+                uint8_t ch = (uint8_t)(v >> (8 * b));
+                m[b] = ch >= 0x20 && ch < 0x7f ? (char)ch : '.';
+            }
+            m[4] = 0;
+            n += o2n_snprintf(line + n, sizeof(line) - (size_t)n, " %08x(%s)x%u", v, m,
+                              st->cnt[best]);
+        }
+        O2N_INFO("%s", line);
     }
 }
 
@@ -17486,6 +17949,59 @@ void o2n_nvn_mem_status(bool final)
                  (unsigned long)(g_discarded_bytes >> 20));
     }
     top_log();
+    {
+        if (final) {
+            heap_walk_log();
+            page_census_log();
+        }
+    }
+    /* Every live pool, not only the first MAXR: lazy memory mapped inside
+       pools against outside them, and the largest pools by what they hold. */
+    {
+        enum { TOPN = 12 };
+        uint64_t in_lazy = 0, own = 0;
+        uint64_t tb[TOPN] = {0};
+        uint32_t ts[TOPN] = {0};
+        bool tl[TOPN] = {0};
+        for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
+            const NvnPoolHost *h = &g_nvn.pools[s - 1];
+            uint64_t lo = (uint64_t)(uintptr_t)h->cpu;
+            if (!h->used || !lo || !h->size) {
+                continue;
+            }
+            bool lz = o2n_commit_inside(c, lo);
+            uint64_t b = lz ? o2n_commit_mapped_bytes(c, lo, h->size) : h->size;
+            if (lz) {
+                in_lazy += b;
+            } else {
+                own += b;
+            }
+            for (uint32_t i = 0; i < TOPN; i++) {
+                if (b > tb[i]) {
+                    for (uint32_t j = TOPN - 1; j > i; j--) {
+                        tb[j] = tb[j - 1];
+                        ts[j] = ts[j - 1];
+                        tl[j] = tl[j - 1];
+                    }
+                    tb[i] = b;
+                    ts[i] = s;
+                    tl[i] = lz;
+                    break;
+                }
+            }
+        }
+        uint64_t allm = o2n_commit_bytes(c);
+        O2N_INFO("memory: all pools: %lu MiB of lazy memory mapped in pools, %lu MiB of lazy "
+                 "memory outside every pool; %lu MiB of pools in other memory (the game's own "
+                 "maps, whole sizes)",
+                 MIB(in_lazy), MIB(allm > in_lazy ? allm - in_lazy : 0), MIB(own));
+        for (uint32_t i = 0; i < TOPN && tb[i]; i++) {
+            const NvnPoolHost *h = &g_nvn.pools[ts[i] - 1];
+            O2N_INFO("memory:   pool %u: %lu MiB %s (size %lu MiB, flags 0x%x)", ts[i],
+                     MIB(tb[i]), tl[i] ? "mapped in lazy memory" : "in other memory",
+                     MIB(h->size), h->flags);
+        }
+    }
     uint64_t all = o2n_commit_bytes(c);
     O2N_INFO("memory: outside the pools %lu MiB mapped, zero pages %lu%% (sampled 1 chunk in "
              "%u)%s",

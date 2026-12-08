@@ -28,6 +28,7 @@
 #include "o2n/npdm.h"
 #include "o2n/nso.h"
 #include "o2n/rewrite.h"
+#include "o2n/pack.h"
 #include "o2n/pacga.h"
 #include "o2n/s2only.h"
 #include "o2n/nro.h"
@@ -790,6 +791,181 @@ static void log_header(const O2nConfig *cfg, const char *game)
     log_limits("at start");
 }
 
+/* A supervisor step that held the loop for long (run 32: no status line
+   for half a minute while the intro played, memory reclaim included). */
+#define SUP_SLOW_NS 1000000000ULL
+static uint32_t g_sup_slow_told;
+static void sup_step_done(const char *what, u64 t0)
+{
+    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    if (ns >= SUP_SLOW_NS && g_sup_slow_told < 64) {
+        g_sup_slow_told++;
+        O2N_INFO("supervisor: %s took %lu ms (frame %u)", what, (unsigned long)(ns / 1000000ULL),
+                 __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
+    }
+}
+static const char *volatile g_sup_step = "start";
+static uint64_t g_sup_beat;
+#define SUP_STEP(what, call)                                                                   \
+    do {                                                                                       \
+        g_sup_step = what;                                                                     \
+        u64 sup_t0_ = armGetSystemTick();                                                      \
+        call;                                                                                  \
+        sup_step_done(what, sup_t0_);                                                          \
+    } while (0)
+
+/* --- supervisor watchdog ------------------------------------------------------
+ * The supervisor logs a status line every 5 s and writes the log file; when
+ * it stops (runs 35, 36 and 39 froze with no trace of where), this thread
+ * says where it, the graphics service thread and every game thread are, and
+ * writes the log file itself. */
+#define SUP_WD_AFTER_S 15u
+static Thread g_sup_wd;
+
+static void sup_wd_thread(Handle h, const char *who, bool chain)
+{
+    char pc[48], lr[48];
+    ThreadContext ctx;
+    u64 tid = 0;
+    svcGetThreadId(&tid, h);
+    Result prc = svcSetThreadActivity(h, ThreadActivity_Paused);
+    Result rc = svcGetThreadContext3(&ctx, h);
+    if (R_SUCCEEDED(rc)) {
+        o2n_gate_describe(ctx.pc.x, pc, sizeof(pc));
+        o2n_gate_describe(ctx.lr, lr, sizeof(lr));
+        /* In o2n_svc_invoke x19 points at the game's SVC registers, and the
+           game's x30 sits above the trampoline's frame (stall.c snap). */
+        char args[128] = "";
+        uint64_t inv = (uint64_t)(uintptr_t)&o2n_svc_invoke;
+        uint64_t x19 = ctx.cpu_gprs[19].x;
+        if (ctx.pc.x >= inv && ctx.pc.x < inv + 0x40 + 0x80 * 8 && o2n_gate_readable(x19, 32)) {
+            const volatile uint64_t *a = (const volatile uint64_t *)(uintptr_t)x19;
+            char glr[48] = "?";
+            if (o2n_gate_readable(x19 + sizeof(O2nGateFrame) + 8, 8)) {
+                o2n_gate_describe(*(const volatile uint64_t *)(uintptr_t)(x19 + sizeof(O2nGateFrame) + 8),
+                                  glr, sizeof(glr));
+            }
+            snprintf(args, sizeof(args), "; svc args 0x%lx 0x%lx 0x%lx 0x%lx, game lr %s",
+                     (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2],
+                     (unsigned long)a[3], glr);
+        }
+        O2N_ERR("watchdog:   %s thread %lu: pc %s, lr %s, sp 0x%lx%s%s", who, (unsigned long)tid,
+                pc, lr, (unsigned long)ctx.sp,
+                R_SUCCEEDED(prc) ? "" : " (it was paused already)", args);
+        if (chain || !strncmp(pc, "o2n", 3) || !strncmp(lr, "o2n", 3)) {
+            o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
+        }
+    } else {
+        O2N_ERR("watchdog:   %s thread %lu: registers not read (pause 0x%x, context 0x%x)", who,
+                (unsigned long)tid, prc, rc);
+    }
+    if (R_SUCCEEDED(prc)) {
+        svcSetThreadActivity(h, ThreadActivity_Runnable);
+    }
+}
+
+static void sup_wd_main(void *arg)
+{
+    (void)arg;
+    uint64_t seen = ~0ull;
+    uint32_t still = 0, told = 0, census = 0;
+    while (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) == O2N_STOP_NONE) {
+        svcSleepThread(1000000000ull);
+        /* Every 10 s, where every game thread is (run 45: the game's logic
+           stopped in the menu while frames and sound went on, with nothing
+           in the log to say which thread waited on what). */
+        if (++census >= 30 && __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED) &&
+            !o2n_pause_lock_taken()) {
+            census = 0;
+            o2n_pause_lock();
+            uint32_t handles[O2N_GATE_MAX_THREADS];
+            uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+            O2N_INFO("census: %u game threads at frame %u:", n,
+                     __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
+            for (uint32_t i = 0; i < n; i++) {
+                sup_wd_thread(handles[i], "census", false);
+            }
+            o2n_pause_unlock();
+        }
+        uint64_t b = __atomic_load_n(&g_sup_beat, __ATOMIC_ACQUIRE);
+        if (b != seen) {
+            seen = b;
+            still = 0;
+            continue;
+        }
+        still++;
+        /* At 15 s, 45 s and 105 s of one stop. */
+        static const uint32_t at[3] = {SUP_WD_AFTER_S, 3 * SUP_WD_AFTER_S, 7 * SUP_WD_AFTER_S};
+        if (told >= 3 || still != at[told]) {
+            continue;
+        }
+        told++;
+        uint32_t pl, pausing, droppers;
+        o2n_pack_locks(&pl, &pausing, &droppers);
+        const char *step = g_sup_step;
+        O2N_ERR("watchdog: the supervisor has not come round for %u s (in \"%s\", frame %u); "
+                "pause lock %s, pack lock %u, pack pausing %u, shader drops %u; threads:",
+                still, step, __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED),
+                o2n_pause_lock_taken() ? "taken" : "free", pl, pausing, droppers);
+        sup_wd_thread(envGetMainThreadHandle(), "supervisor", true);
+        uint32_t svc = o2n_gfx_service_handle();
+        if (svc) {
+            sup_wd_thread(svc, "graphics service", true);
+        }
+        uint32_t handles[O2N_GATE_MAX_THREADS];
+        uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+        for (uint32_t i = 0; i < n; i++) {
+            sup_wd_thread(handles[i], "game", false);
+        }
+        if (strcmp(step, "log file") != 0) {
+            o2n_logfile_pump();
+        }
+    }
+}
+
+/* Every 30 s, where every game thread is (run 45: the game's logic stopped
+   in the menu while frames and sound went on). From the supervisor: the
+   process has 96 threads and the game uses them all (run 47: a watchdog
+   thread of the runtime's own left the video decoder's worker none). */
+static void sup_census(void)
+{
+    static u64 last;
+    u64 now = armGetSystemTick();
+    if ((last && armTicksToNs(now - last) < 10000000000ull) ||
+        !__atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED)) {
+        return;
+    }
+    last = now;
+    o2n_pause_lock();
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+    O2N_INFO("census: %u game threads at frame %u:", n,
+             __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
+    uint32_t svc = o2n_gfx_service_handle();
+    if (svc) {
+        sup_wd_thread(svc, "census graphics service", false);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        sup_wd_thread(handles[i], "census", false);
+    }
+    o2n_pause_unlock();
+}
+
+static void __attribute__((unused)) sup_wd_start(void)
+{
+    /* The supervisor's priority: the game's NPDM may refuse a higher one (run
+       45's watchdog never ran at 0x10). */
+    Result rc = threadCreate(&g_sup_wd, sup_wd_main, NULL, NULL, 0x4000, SUPERVISOR_PRIORITY, -2);
+    if (R_SUCCEEDED(rc)) {
+        rc = threadStart(&g_sup_wd);
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("watchdog: its thread could not start (0x%x)", rc);
+    } else {
+        O2N_INFO("watchdog: on (census of game threads every 30 s)");
+    }
+}
+
 static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
@@ -799,6 +975,8 @@ static void supervise(Handle game_thread)
     bool main_alive = true;
     u64 last = armGetSystemTick();
     for (;;) {
+        __atomic_add_fetch(&g_sup_beat, 1, __ATOMIC_RELEASE);
+        g_sup_step = "wait";
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
             break;
         }
@@ -812,10 +990,11 @@ static void supervise(Handle game_thread)
         } else {
             svcSleepThread(o2n_stall_wait_ns());
         }
-        o2n_reclaim_tick();
-        o2n_vdec_tick();
-        o2n_stall_gap_tick();
-        o2n_diagfile_tick(); /* one write of a diagnostic file, if one is queued */
+        SUP_STEP("memory reclaim", o2n_reclaim_tick());
+        SUP_STEP("vdec", o2n_vdec_tick());
+        SUP_STEP("stall gap", o2n_stall_gap_tick());
+        /* one write of a diagnostic file, if one is queued */
+        SUP_STEP("diagnostic file", o2n_diagfile_tick());
         if (armTicksToNs(armGetSystemTick() - last) >= STATUS_EVERY_NS) {
             last = armGetSystemTick();
             uint32_t keys;
@@ -871,12 +1050,13 @@ static void supervise(Handle game_thread)
                 last_bytes = bytes;
                 last_ticks = ticks;
             }
-            o2n_commit_log_status(false);
-            o2n_gate_phys_status(false);
-            o2n_reclaim_log_status(false);
-            o2n_nvn_mem_status(false);
-            o2n_nvn_pkg_status(false);
-            o2n_stall_tick();
+            SUP_STEP("commit status", o2n_commit_log_status(false));
+            SUP_STEP("phys status", o2n_gate_phys_status(false));
+            SUP_STEP("reclaim status", o2n_reclaim_log_status(false));
+            SUP_STEP("memory status", o2n_nvn_mem_status(false));
+            SUP_STEP("package status", o2n_nvn_pkg_status(false));
+            SUP_STEP("stall tick", o2n_stall_tick());
+            SUP_STEP("thread census", sup_census());
             /* In case the game's start-up cleared module BSS after boot set
                the flag. */
             if (g_vib_flag && !*(volatile uint8_t *)(uintptr_t)g_vib_flag) {
@@ -889,7 +1069,7 @@ static void supervise(Handle game_thread)
                 }
             }
         }
-        o2n_logfile_pump();
+        SUP_STEP("log file", o2n_logfile_pump());
     }
 
     /* Let the stopping thread finish its log lines. */
@@ -1246,7 +1426,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->nvn_discard_bad_line);
     }
     if (gi->texture_size_bad_line) {
-        FAIL("%s line %u: texture_size must be full, 2048, 1024 or 512", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: texture_size must be full, 2048, 1024, 512 or 256", O2N_GAME_INFO_NAME,
              gi->texture_size_bad_line);
     }
     if (gi->render_bad_line) {

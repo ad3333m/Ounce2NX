@@ -17,6 +17,7 @@
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/giveback.h"
+#include "o2n/pack.h"
 #include "o2n/util.h"
 
 #define RC_NOT_IMPLEMENTED 0x4201u /* kernel NotImplemented */
@@ -655,7 +656,8 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
     uint64_t v;
     switch (id) {
     case 3: /* AliasRegionSize */
-        v = (g->lazy_side ? g->lazy_side : g->lazy_base) - g->lazy_alias;
+        v = (g->pack_store ? g->pack_store : g->lazy_side ? g->lazy_side : g->lazy_base) -
+            g->lazy_alias;
         break;
     case 4: /* HeapRegionAddress */
         v = g->lazy_base;
@@ -808,7 +810,7 @@ static uint32_t g_lazy_fail_logged, g_lazy_missed_logged[0x80];
    answers unmapped memory there with an error, not a fault. Raw SVCs and
    atomics only. Returns the last map's result. */
 static const O2nGbOps k_gate_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map,
-                                       o2n_safe_all_zero};
+                                       o2n_safe_all_zero, o2n_pack_restore_range};
 static uint32_t g_gb_fail_logged;
 
 static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
@@ -1187,6 +1189,14 @@ static void phys_free_mib(uint64_t *free_mib)
 static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site)
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
+    /* Packed own memory (o2n/pack.h) in the range: its data comes back
+       before a map (the kernel would map zero pages there), and an unmap
+       drops what it covers whole. */
+    if (n == 0x2C) {
+        (void)o2n_pack_restore_range(in[0], in[1]);
+    } else {
+        (void)o2n_pack_unmap_ahead(in[0], in[1]);
+    }
     uint64_t before = mapped_in(in[0], in[1]);
     o2n_svc_invoke(r, n);
     uint32_t rc = (uint32_t)r[0];

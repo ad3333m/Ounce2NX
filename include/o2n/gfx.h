@@ -161,6 +161,10 @@ void o2n_nvn_mem_status(bool final);
    fn is called at most O2N_NVN_MAX_POOLS times. */
 #define O2N_NVN_MAX_POOLS 8192 /* NVN memory pools alive at once */
 void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
+/* The same for packing (o2n/pack.h): a shader code pool without any GPU block
+   is left out (the GPU never reads it; the CPU reads it to key a shader,
+   which brings packed chunks back). */
+void o2n_nvn_pool_spans_pack(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
 
 /* present_gate (o2n/pgate.h, o2n/config.h). Setup: boot, before the game,
    with the fps_limit setting, the line's max<k> (0: none) and the

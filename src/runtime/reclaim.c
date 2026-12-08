@@ -16,6 +16,7 @@
 #include "o2n/gfx.h"
 #include "o2n/giveback.h"
 #include "o2n/loader.h"
+#include "o2n/pack.h"
 #include "o2n/reclaim.h"
 
 /* A pass runs when less than this is free in the process. The NVN service
@@ -111,6 +112,7 @@ static struct {
     /* Of those given back, runs the game had made a pool over again (only
        for a map that failed), and runs left because of that. */
     uint64_t kept_reused_runs, kept_reused_left;
+    uint64_t pack_bytes; /* packed by passes, in all */
 } g_stat;
 
 void o2n_pause_lock(void)
@@ -123,6 +125,11 @@ void o2n_pause_lock(void)
 void o2n_pause_unlock(void)
 {
     __atomic_store_n(&g_pause_lock, 0, __ATOMIC_RELEASE);
+}
+
+bool o2n_pause_lock_taken(void)
+{
+    return __atomic_load_n(&g_pause_lock, __ATOMIC_ACQUIRE) != 0;
 }
 
 static uint64_t free_bytes(void)
@@ -275,7 +282,9 @@ static void own_range(void)
     }
     uint64_t hi = alias + size;
     if (g_o2n_gate.lazy) {
-        hi = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_base;
+        hi = g_o2n_gate.pack_store ? g_o2n_gate.pack_store
+             : g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side
+                                    : g_o2n_gate.lazy_base;
     }
     g_own_lo = (alias + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
     g_own_hi = hi & ~(OWN_CHUNK - 1);
@@ -303,11 +312,17 @@ static int span_cmp(const void *a, const void *b)
 }
 
 /* The pools' spans, sorted and merged. False if there are too many. */
+static bool g_spans_for_pack; /* own_spans lists what packing leaves out */
+
 static bool own_spans(void)
 {
     g_nspans = 0;
     g_spans_full = false;
-    o2n_nvn_pool_spans(add_span, NULL);
+    if (g_spans_for_pack) {
+        o2n_nvn_pool_spans_pack(add_span, NULL);
+    } else {
+        o2n_nvn_pool_spans(add_span, NULL);
+    }
     if (g_spans_full) {
         return false;
     }
@@ -781,6 +796,272 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     return ok;
 }
 
+/* Packing (o2n/pack.h): chunks are read (and the cold ones compressed) while
+   the game runs, at a low priority, then packed in one pause (each checked
+   unchanged, outside every pool and every SVC in flight). PACK_BATCH chunks
+   at most a pause, PACK_PREP_NS of reading before it; a stage packs at most
+   PACK_MAX_PASS and stops after PACK_STAGE_NS (run 31: a stage with no
+   bound ran 25 s, the game slowed down and the status lines stopped). */
+#define PACK_BATCH 48
+#define PACK_PREP_NS (6ull * 1000000ull)
+#define PACK_STAGE_NS (300ull * 1000000ull)
+#define PACK_MAX_PASS (96ull << 20)
+static uint64_t g_pack_cursor;
+static uint64_t g_pack_own_cursor;
+static uint64_t g_pack_read;
+static bool g_pack_full;
+static bool g_pack_own; /* the game's own memory is packed too */
+static uint32_t g_pack_turn; /* lazy and own batches take turns */
+static struct {
+    uint64_t addr, hash;
+} g_pack_cand[PACK_BATCH];
+
+static uint32_t pack_pick(uint64_t *scanned, uint64_t total)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    uint32_t n = 0;
+    u64 t0 = armGetSystemTick();
+    while (n < PACK_BATCH && *scanned < total) {
+        uint64_t idx = g_pack_cursor < total ? g_pack_cursor : 0;
+        g_pack_cursor = idx + 1;
+        (*scanned)++;
+        uint64_t a = c->base + (idx << c->shift);
+        if (!o2n_commit_mapped(c, a) || o2n_commit_has_holes(c, a) || skipped(a) ||
+            !o2n_pack_candidate(a)) {
+            continue;
+        }
+        uint64_t h;
+        g_pack_read++;
+        int r = o2n_pack_prepare(a, &h);
+        if (r > 0) {
+            g_pack_cand[n].addr = a;
+            g_pack_cand[n].hash = h;
+            n++;
+        } else if (r < 0) {
+            g_pack_full = true;
+            break;
+        }
+        if (armTicksToNs(armGetSystemTick() - t0) >= PACK_PREP_NS) {
+            break;
+        }
+    }
+    return n;
+}
+
+/* The same over the memory the game maps itself: plain blocks found by
+   QueryMemory, outside every NVN pool (own_spans, made by the stage), not
+   given back, not data a finalized pool left (O2nGbKeep). */
+static uint32_t pack_pick_own(uint64_t *scanned, uint64_t total)
+{
+    uint32_t n = 0;
+    u64 t0 = armGetSystemTick();
+    uint64_t at = g_pack_own_cursor >= g_own_lo && g_pack_own_cursor < g_own_hi
+                      ? g_pack_own_cursor
+                      : g_own_lo;
+    uint64_t wraps = 0;
+    while (n < PACK_BATCH && *scanned < total && wraps < 2 && !g_pack_full) {
+        if (at >= g_own_hi) {
+            at = g_own_lo;
+            wraps++;
+            continue;
+        }
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.addr + mi.size <= at) {
+            at = g_own_hi;
+            continue;
+        }
+        uint64_t bend = mi.addr + mi.size < g_own_hi ? mi.addr + mi.size : g_own_hi;
+        if (mi.type != 0x05 || mi.perm != Perm_Rw || mi.attr != 0) {
+            at = bend;
+            continue;
+        }
+        uint64_t c = (at + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
+        bool early = false;
+        for (; c + OWN_CHUNK <= bend; c += OWN_CHUNK) {
+            if (n >= PACK_BATCH || g_pack_full) {
+                early = true;
+                break;
+            }
+            (*scanned)++;
+            if (in_spans(c, OWN_CHUNK) || o2n_gb_is_out(&g_o2n_gb, c) ||
+                o2n_gb_kept_check(&g_o2n_gb_keep, &g_o2n_gb, c, OWN_CHUNK) ||
+                !o2n_pack_candidate(c)) {
+                continue;
+            }
+            uint64_t h;
+            g_pack_read++;
+            int r = o2n_pack_prepare(c, &h);
+            if (r > 0) {
+                g_pack_cand[n].addr = c;
+                g_pack_cand[n].hash = h;
+                n++;
+            } else if (r < 0) {
+                g_pack_full = true;
+                break;
+            }
+            if (armTicksToNs(armGetSystemTick() - t0) >= PACK_PREP_NS) {
+                c += OWN_CHUNK;
+                early = true;
+                break;
+            }
+        }
+        at = early && c < bend ? c : bend;
+        if (armTicksToNs(armGetSystemTick() - t0) >= PACK_PREP_NS) {
+            break;
+        }
+    }
+    g_pack_own_cursor = at;
+    return n;
+}
+
+/* One pause: packs the prepared chunks. False if the game could not be
+   paused safely. */
+static bool pack_batch(uint32_t n, uint64_t *got)
+{
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    bool paused[O2N_GATE_MAX_THREADS];
+    /* No shader code drop may unmap a chunk this pause reads (o2n/pack.h). */
+    if (!o2n_pack_pause_begin()) {
+        for (uint32_t i = 0; i < n; i++) {
+            o2n_pack_cancel(g_pack_cand[i].addr);
+        }
+        return true;
+    }
+    uint32_t nt = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+    bool ok = true;
+    u64 self = 0;
+    svcGetThreadId(&self, CUR_THREAD_HANDLE);
+    o2n_pause_lock();
+    u64 t0 = armGetSystemTick();
+    for (uint32_t i = 0; i < nt; i++) {
+        u64 tid = 0;
+        paused[i] = false;
+        if (R_SUCCEEDED(svcGetThreadId(&tid, handles[i])) && tid == self) {
+            ok = false;
+            continue;
+        }
+        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
+        paused[i] = R_SUCCEEDED(rc);
+        if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
+            continue;
+        }
+        s32 idx = -1;
+        if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
+            ok = false;
+        }
+    }
+    bool done[PACK_BATCH] = {0};
+    if (ok) {
+        memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
+        o2n_nvn_pool_spans_pack(skip_range, NULL);
+        g_nheld_own = 0;
+        g_held_full = false;
+        if (!o2n_gate_inflight(held_range, NULL)) {
+            g_stat.refused++;
+            ok = false;
+        }
+    }
+    if (ok) {
+        g_stat.pauses++;
+        g_spans_for_pack = true;
+        bool own_ok = g_pack_own && own_spans() && !g_held_full;
+        g_spans_for_pack = false;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t a = g_pack_cand[i].addr;
+            if (o2n_commit_inside(&g_o2n_commit, a) ? skipped(a)
+                                                    : !own_ok || in_spans(a, OWN_CHUNK) ||
+                                                          held_by_svc(a, OWN_CHUNK)) {
+                continue;
+            }
+            done[i] = o2n_pack_commit(a, g_pack_cand[i].hash);
+            if (done[i]) {
+                *got += 1ull << g_o2n_commit.shift;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < nt; i++) {
+        if (paused[i]) {
+            svcSetThreadActivity(handles[i], ThreadActivity_Runnable);
+        }
+    }
+    o2n_pack_pause_end();
+    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    o2n_pause_unlock();
+    __atomic_add_fetch(&g_stat.pause_ns_total, ns, __ATOMIC_RELAXED);
+    if (ns > g_stat.pause_ns_max) {
+        g_stat.pause_ns_max = ns;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (!done[i]) {
+            o2n_pack_cancel(g_pack_cand[i].addr);
+        }
+    }
+    return ok;
+}
+
+#define PACK_OWN_BELOW (1024ull << 20)
+
+static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *stopped)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    uint64_t total = c->limit >> c->shift, scanned = 0, got = 0;
+    uint32_t ready = 0, pauses = 0;
+    if (want > PACK_MAX_PASS) {
+        want = PACK_MAX_PASS;
+    }
+    g_pack_read = 0;
+    g_pack_full = false;
+    /* What packing leaves out: the pools (but shader code pools without a
+       GPU block), lazy and own. Own chunks only with the pools' spans known
+       (not too many pools). */
+    memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
+    o2n_nvn_pool_spans_pack(skip_range, NULL);
+    g_spans_for_pack = true;
+    /* The game's own memory only below PACK_OWN_BELOW free (run 49 test:
+       with both packed from 2 GiB free the game's logic froze in the menu;
+       run 44, own memory only below 1 GiB, did not). */
+    bool own_stage = g_pack_own && free_bytes() < PACK_OWN_BELOW && own_spans();
+    g_spans_for_pack = false;
+    /* Reading and compressing at a low priority on any application core
+       (prescan_low); the pauses at the supervisor's. */
+    s32 prio = -1, ideal = 0;
+    u64 mask = 0;
+    bool have_prio = low_prio && R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE));
+    bool have_mask = low_prio &&
+                     R_SUCCEEDED(svcGetThreadCoreMask(&ideal, &mask, CUR_THREAD_HANDLE));
+    u64 t0 = armGetSystemTick();
+    while (got < want && scanned < total && !g_pack_full &&
+           resource_left() > RECLAIM_RESOURCE_SPARE &&
+           armTicksToNs(armGetSystemTick() - t0) < PACK_STAGE_NS) {
+        bool low = have_prio &&
+                   R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_SCAN_PRIORITY));
+        bool wide = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3,
+                                                                  RECLAIM_SCAN_CORES));
+        bool own = own_stage && (g_pack_turn++ & 1);
+        uint32_t n = own ? pack_pick_own(&scanned, total) : pack_pick(&scanned, total);
+        if (wide) {
+            svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, mask);
+        }
+        if (low) {
+            svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)prio);
+        }
+        if (!n) {
+            continue;
+        }
+        ready += n;
+        pauses++;
+        if (!pack_batch(n, &got)) {
+            *stopped = true;
+            break;
+        }
+        svcSleepThread(gap_ns);
+    }
+    o2n_pack_log_stage(armTicksToNs(armGetSystemTick() - t0), scanned, g_pack_read, ready, got,
+                       pauses, g_pack_full);
+    return got;
+}
+
 /* The prescan of a background pass: at a low priority on any application
    core, then the thread's priority and cores as they were. */
 static void prescan_low(uint64_t want)
@@ -844,6 +1125,12 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
         }
         svcSleepThread(gap_ns); /* let the game run between pauses */
     }
+    /* Then packing: unused chunks kept compressed (o2n/pack.h). */
+    if (!stopped && got < want && o2n_pack_on()) {
+        uint64_t packed = pack_stage(want - got, gap_ns, !failed, &stopped);
+        got += packed;
+        g_stat.pack_bytes += packed;
+    }
     /* Then the data finalized pools left (o2n/giveback.h O2nGbKeep): only
        when memory must be found (below RECLAIM_URGENT, a failed map, the
        runtime's own map), never in a background pass. A game may make a pool
@@ -877,6 +1164,38 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
     return got;
 }
 
+/* Packing ahead of need: below PACK_EARLY free, a packing-only stage every
+   PACK_EARLY_EVERY_NS, in the background, so the cold chunks are packed
+   before a burst of maps (run 32: 840 MiB free for half a minute, then
+   900 MiB mapped in a few seconds, faster than passes could find it).
+   Runs 45 to 50 packed from 2 GiB free, every second: the menu froze in
+   ways that changed with what got packed (lazy and own memory alike), so
+   packing stays an emergency brake near the limit, as in run 44, the last
+   that reached the scene stable. */
+#define PACK_EARLY (1024ull << 20)
+#define PACK_EARLY_EVERY_NS (2000ull * 1000000ull)
+static u64 g_pack_early_last;
+
+static void pack_early(uint64_t left)
+{
+    if (!g_ready || !g_o2n_commit.enabled || !o2n_pack_on() || left >= PACK_EARLY) {
+        return;
+    }
+    u64 now = armGetSystemTick();
+    if (g_pack_early_last && armTicksToNs(now - g_pack_early_last) < PACK_EARLY_EVERY_NS) {
+        return;
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    g_pack_early_last = now;
+    bool stopped = false;
+    uint64_t got = pack_stage(PACK_MAX_PASS, RECLAIM_BG_GAP_NS, true, &stopped);
+    g_stat.pack_bytes += got;
+    g_stat.bytes += got;
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+}
+
 void o2n_reclaim_tick(void)
 {
     u64 t = armGetSystemTick();
@@ -901,6 +1220,9 @@ void o2n_reclaim_tick(void)
        pass now, whatever the free memory reads (the kernel's limit is what
        failed). */
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
+    if (!oom && left >= RECLAIM_BELOW) {
+        pack_early(left);
+    }
     if (!g_ready || (left >= RECLAIM_BELOW && !oom)) {
         if (oom) {
             __atomic_add_fetch(&g_o2n_commit.oom_empty, 1, __ATOMIC_RELEASE);
@@ -1006,6 +1328,7 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
 
 void o2n_reclaim_log_status(bool final)
 {
+    o2n_pack_log(final);
     if (g_low_win != UINT64_MAX && (g_low_win < RECLAIM_BELOW || final)) {
         O2N_INFO("memory: least free %lu MiB since the last status line (at %u frames "
                  "presented); least in the run %lu MiB (at %u frames)",
@@ -1205,6 +1528,7 @@ void o2n_reclaim_own(void)
         return;
     }
     g_own_on = true;
+    g_pack_own = o2n_pack_own_init();
     O2N_INFO("memory reclaim: own memory: passes also give back all-zero 64 KiB chunks of the "
              "memory the game maps itself (0x%lx..0x%lx) outside the NVN pools, in runs of at "
              "most %lu KiB",
@@ -1238,5 +1562,9 @@ bool o2n_reclaim_init(void)
         return false;
     }
     g_ready = true;
+    if (g_o2n_gate.pack_store) {
+        o2n_pack_init(g_o2n_gate.pack_store, O2N_PACK_STORE_SIZE);
+        o2n_commit_set_pack(c, &g_o2n_pack_bits, o2n_pack_restore_one, o2n_pack_discard);
+    }
     return true;
 }

@@ -95,6 +95,12 @@ typedef struct {
        (no pass possible, or a pass that gave back nothing); the game's own
        failed maps stop waiting after two (gate.c phys_call). */
     uint32_t oom_empty;
+    /* Packed chunks (o2n/pack.h): one bit per chunk, or NULL; restore maps
+       a packed chunk with its data again, discard drops its data (a zero
+       fill covers it whole). */
+    uint64_t **packed;
+    uint32_t (*restore)(uint64_t chunk);
+    void (*discard)(uint64_t chunk);
 } O2nCommit;
 
 _Static_assert(offsetof(O2nCommit, base) == 0x00, "commit_asm.s");
@@ -171,6 +177,9 @@ typedef int (*O2nAllZeroFn)(const void *p, size_t n);
 /* The runtime's reader (commit_asm.s): a fault in it returns -1 instead of
    reaching the crash path. Only where the lazy memory entry is linked in. */
 int o2n_safe_all_zero(const void *p, size_t n);
+/* Copies n bytes (16-byte aligned, n a multiple of 16): 0, or -1 if a read
+   faulted (commit_asm.s). Only where the lazy memory entry is linked in. */
+int o2n_safe_copy(void *dst, const void *src, size_t n);
 
 /* All-zero pages (of page bytes, a power of two dividing the chunk) in the
    chunk at addr, read through all_zero; -1 if that chunk is not mapped (it
@@ -205,6 +214,9 @@ void o2n_commit_set_holes(O2nCommit *c, uint64_t *holes);
 
 /* True if the chunk at addr is marked as having pages a reclaim unmapped. */
 bool o2n_commit_has_holes(const O2nCommit *c, uint64_t addr);
+/* Packed chunks (o2n/pack.h): the bitmap pointer's address and the hooks. */
+void o2n_commit_set_pack(O2nCommit *c, uint64_t **packed, uint32_t (*restore)(uint64_t chunk),
+                         void (*discard)(uint64_t chunk));
 
 /* Runs of at least min_pages all-zero pages in the mapped chunk at addr (any
    address in it), in order: cb(ctx, run address, run bytes). A page that

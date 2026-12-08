@@ -92,6 +92,7 @@ typedef struct {
     bool lazy;
     uint64_t lazy_base, lazy_cap;
     uint64_t lazy_side;   /* 0: no side range */
+    uint64_t pack_store;  /* below lazy_side: packed memory's store (o2n/pack.h); 0: none */
     uint64_t lazy_alias;  /* alias region start */
     uint64_t lazy_heap;   /* heap size the reported memory totals allow */
     uint64_t lazy_used7;  /* UsedMemorySize when lazy memory started, + headroom */

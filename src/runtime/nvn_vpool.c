@@ -1174,3 +1174,27 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
     }
     return carrier_place(img, gpu, kind);
 }
+
+/* Only mapped runs are readable. Pending runs and holes must not become
+ * raw physical pointers, even when the virtual pool reserves their address. */
+bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemMap *map)
+{
+    if (!slot || slot > NVN_MAX_POOLS) {
+        return false;
+    }
+    const NvnPoolHost *host = &g_nvn.pools[slot - 1];
+    const struct NvnVPool *pool = host->vp;
+    if (!pool) {
+        return true;
+    }
+    for (uint32_t i = 0; i < pool->n; i++) {
+        const VpRun *run = &pool->run[i];
+        if (!run->pending) {
+            uint64_t start = host->gpu + run->r.voff;
+            if (!o2n_gmem_add(map, start, run->r.size, start)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}

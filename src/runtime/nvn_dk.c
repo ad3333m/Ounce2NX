@@ -24,6 +24,7 @@
 #include <malloc.h>
 #include <setjmp.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -57,6 +58,14 @@
 #include "o2n/textdraw.h"
 #include "o2n/texkeep.h"
 #include "o2n/util.h"
+#include "o2n/gmem_cache.h"
+
+static void gmem_drop(DkCmdBuf cb);
+static void gmem_cmd_destroy(DkCmdBuf cb)
+{
+    gmem_drop(cb);
+    dkCmdBufDestroy(cb);
+}
 
 #define SC_WIDTH O2N_OUTPUT_WIDTH
 #define SC_HEIGHT O2N_OUTPUT_HEIGHT
@@ -384,7 +393,7 @@ static void dk_clear_check(DkDevice dev)
         dkCmdBufClear(cb);
     }
     uint64_t more = __atomic_load_n(&g_dk_allocs, __ATOMIC_RELAXED) - first;
-    dkCmdBufDestroy(cb);
+    gmem_cmd_destroy(cb);
     if (more) {
         O2N_ERR("NVN: command buffer clear check FAILED: %lu control memory chunks allocated "
                 "again after a clear (deko3d's clear without the third_party/deko3d fix; the "
@@ -959,6 +968,70 @@ static void note_missing(uint64_t key)
     if ((g_missing_n & 31) == 1) {
         fflush(g_missing_file);
     }
+}
+
+/* A shader the pack lacks, kept for the next offline build: its control
+   section and code area as the game gave them, one file per key,
+   logs/shader-dumps/<key>.bin (control first, its length at control +0x30;
+   the code area's at +0x44). The program notes where they are when the
+   game sets it (no file calls on game threads: libnx's need the runtime's
+   own); the service thread writes the file when it first loads the program
+   and the pack lacks the key (prog_load). The first DUMP_MAX keys of a run. */
+#define DUMP_MAX 64
+static uint64_t g_dump[DUMP_MAX];
+static uint32_t g_ndump;
+
+bool o2n_nvn_pack_lacks(uint64_t key)
+{
+    PackPart *part;
+    return key && g_npacks && !pack_find(key, &part) && !pack_find(swap_key(key), &part);
+}
+
+/* Service thread: shader i of program p, which the pack lacks, to its file
+   (once a key). Its code is kept for this (o2n_nvn_pack_lacks). */
+static void dump_write(const NvnProgHost *p, uint32_t i)
+{
+    uint64_t key = p->key[i];
+    const uint8_t *ctl = p->dctl[i], *code = p->dcode[i];
+    uint32_t ncode = p->dncode[i];
+    if (o2n_log_get_level() == O2N_LOG_OFF || g_ndump >= DUMP_MAX) {
+        return;
+    }
+    for (uint32_t k = 0; k < g_ndump; k++) {
+        if (g_dump[k] == key) {
+            return;
+        }
+    }
+    g_dump[g_ndump++] = key;
+    uint32_t nctl = 0;
+    if (ctl) {
+        o2n_memcpy(&nctl, ctl + 0x30, 4);
+    }
+    if (ctl && (nctl < 0x48 || nctl > 0x1000)) {
+        /* A control section the game made itself can leave its length 0:
+           write 0x200 bytes (the largest of one game's packs is 0x158), not
+           past the page it starts in. */
+        uint32_t room = 0x1000 - (uint32_t)((uintptr_t)ctl & 0xfff);
+        nctl = room < 0x200 ? (room < 0x48 ? 0x48 : room) : 0x200;
+    }
+    if (!ctl || !code || !ncode || o2n_nvn_code_gone((uint64_t)(uintptr_t)code, ncode)) {
+        O2N_INFO("NVN: shader %016lx (not in the pack): not written (control %s, length 0x%x; "
+                 "code %s, 0x%x bytes)",
+                 (unsigned long)key, ctl ? "kept" : "none", nctl, code ? "kept" : "none", ncode);
+        return;
+    }
+    mkdir(O2N_LOG_DIR "/shader-dumps", 0777);
+    char path[96];
+    snprintf(path, sizeof(path), O2N_LOG_DIR "/shader-dumps/%016lx.bin", (unsigned long)key);
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return;
+    }
+    bool ok = fwrite(ctl, 1, nctl, f) == nctl && fwrite(code, 1, ncode, f) == ncode;
+    fclose(f);
+    O2N_INFO("NVN: shader %016lx (not in the pack): control 0x%x and code 0x%x bytes written to "
+             "%s%s",
+             (unsigned long)key, nctl, ncode, path, ok ? "" : " (the write failed)");
 }
 
 /* Every distinct key loaded goes to logs/shaders-loaded.txt with the file it
@@ -2048,6 +2121,7 @@ static bool prog_load(NvnProgHost *p)
         g_ld_ticks += armGetSystemTick() - t0;
         g_ld_n++;
         if (!s) {
+            dump_write(p, i);
             g_nvn.programs_missing++;
             return false;
         }
@@ -5433,7 +5507,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     if (!q->q) {
         O2N_ERR("NVN: deko3d queue %u: failed", slot);
         if (q->cb) {
-            dkCmdBufDestroy(q->cb);
+            gmem_cmd_destroy(q->cb);
         }
         if (r->ring) {
             dkMemBlockDestroy(r->ring);
@@ -5480,7 +5554,7 @@ static uint32_t queue_fini(uint32_t slot)
         dkQueueDestroy(q->q);
     }
     if (q->cb) {
-        dkCmdBufDestroy(q->cb);
+        gmem_cmd_destroy(q->cb);
     }
     if (r->ring) {
         dkMemBlockDestroy(r->ring);
@@ -6093,8 +6167,203 @@ static void bind_tex(DkCmdBuf cb, StageBinds *want, DkStage st, uint32_t b, DkRe
     g_bc_calls++;
 }
 
-static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
+/* Immutable compact global-memory tables. A retired snapshot is freed only
+ * after its command buffer's fence has completed. The same path serves game
+ * queues and the separate large-scratch compute queues. */
+typedef struct GmemSnapshot {
+    O2nGmemSnapshot snapshot;
+    DkMemBlock mem;
+    DkBufExtents map, log;
+    DkFence done;
+} GmemSnapshot;
+
+typedef struct GmemContext {
+    DkCmdBuf cb;
+    O2nGmemCache cache;
+    struct GmemContext *next;
+} GmemContext;
+
+static GmemContext *g_gmem_contexts;
+static O2nGmemRange *g_gmem_ranges;
+static uint32_t *g_gmem_words;
+
+static bool gmem_add_pool(O2nGmemMap *map, const NvnPoolHost *h, uint32_t slot)
 {
+    if (!h->used) {
+        return true;
+    }
+    if (h->vp) {
+        if (!o2n_nvn_vpool_gmem(slot, map)) {
+            return false;
+        }
+    } else if (h->mb && h->gpu && h->size) {
+        if (!o2n_gmem_add(map, h->gpu, h->size, h->gpu)) {
+            return false;
+        }
+        if (h->cpu && !o2n_gmem_add(map, (uint64_t)(uintptr_t)h->cpu, h->size, h->gpu)) {
+            return false;
+        }
+    }
+    for (const NvnRange *r = h->ranges; r; r = r->next) {
+        uint64_t size = r->hi - r->lo;
+        if (!r->mb || !r->gpu || !size) {
+            continue;
+        }
+        if (!o2n_gmem_add(map, r->gpu, size, r->gpu)) {
+            return false;
+        }
+        if (h->cpu && !o2n_gmem_add(map, (uint64_t)(uintptr_t)h->cpu + r->lo, size, r->gpu)) {
+            return false;
+        }
+        if ((h->flags & NVN_POOL_SHADER_CODE) &&
+            !o2n_gmem_add(map, NVN_SHADER_POOL_GPU(slot) + r->lo, size, r->gpu)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void gmem_snapshot_free(void *ctx, O2nGmemSnapshot *node)
+{
+    (void)ctx;
+    GmemSnapshot *snapshot = (GmemSnapshot *)node;
+    dkMemBlockDestroy(snapshot->mem);
+    free(snapshot);
+}
+
+static bool gmem_snapshot_done(void *ctx, O2nGmemSnapshot *node)
+{
+    (void)ctx;
+    return dkFenceWait(&((GmemSnapshot *)node)->done, 0) == DkResult_Success;
+}
+
+static void gmem_snapshot_retire(void *ctx, O2nGmemSnapshot *node)
+{
+    GmemContext *context = ctx;
+    dkCmdBufSignalFence(context->cb, &((GmemSnapshot *)node)->done, true);
+}
+
+static O2nGmemSnapshot *gmem_snapshot_create(void *ctx, const void *data, uint32_t bytes)
+{
+    GmemContext *context = ctx;
+    const uint32_t *words = data;
+    uint32_t log_offset = O2N_ALIGN_UP(bytes, 0x100);
+    uint32_t log_bytes = ((words[7] + 31) / 32) * 4;
+    DkMemBlockMaker maker;
+    dkMemBlockMakerDefaults(&maker, g_nvn.dev, O2N_ALIGN_UP(log_offset + log_bytes, DK_MEMBLOCK_ALIGNMENT));
+    maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    GmemSnapshot *snapshot = calloc(1, sizeof(*snapshot));
+    if (!snapshot) {
+        return NULL;
+    }
+    snapshot->mem = memblock_create(&maker);
+    if (!snapshot->mem) {
+        free(snapshot);
+        ONCE("NVN: no GPU memory for a global-address snapshot; raw-memory draws are skipped");
+        return NULL;
+    }
+    uint8_t *cpu = dkMemBlockGetCpuAddr(snapshot->mem);
+    memcpy(cpu, data, bytes);
+    memset(cpu + log_offset, 0, log_bytes);
+    snapshot->snapshot.data = cpu;
+    snapshot->snapshot.bytes = bytes;
+    snapshot->map = (DkBufExtents){dkMemBlockGetGpuAddr(snapshot->mem), bytes};
+    snapshot->log = (DkBufExtents){snapshot->map.addr + log_offset, log_bytes};
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    dkCmdBufBarrier(context->cb, DkBarrier_None, DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
+    return &snapshot->snapshot;
+}
+
+static const O2nGmemCacheOps g_gmem_ops = {
+    .create = gmem_snapshot_create,
+    .retire = gmem_snapshot_retire,
+    .done = gmem_snapshot_done,
+    .destroy = gmem_snapshot_free,
+};
+
+static void gmem_drop(DkCmdBuf cb)
+{
+    GmemContext **link = &g_gmem_contexts;
+    while (*link && (*link)->cb != cb) {
+        link = &(*link)->next;
+    }
+    if (!*link) {
+        return;
+    }
+    /* Callers wait for their queue before destroying its command buffer. */
+    GmemContext *ctx = *link;
+    *link = ctx->next;
+    o2n_gmem_cache_drop(&ctx->cache, &g_gmem_ops, ctx);
+    free(ctx);
+}
+
+static GmemSnapshot *gmem_table(DkCmdBuf cb)
+{
+    if (!g_gmem_ranges) {
+        g_gmem_ranges = calloc(O2N_GMEM_MAX_ENTRIES - 1, sizeof(*g_gmem_ranges));
+    }
+    if (!g_gmem_words) {
+        g_gmem_words = calloc(O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS, sizeof(*g_gmem_words));
+    }
+    if (!g_gmem_ranges || !g_gmem_words) {
+        ONCE("NVN: no memory for the global-address table; raw-memory draws are skipped");
+        return NULL;
+    }
+    O2nGmemMap map = {g_gmem_ranges, 0, O2N_GMEM_MAX_ENTRIES - 1};
+    for (uint32_t slot = 1, top = nvn_pools_top(); slot <= top; slot++) {
+        if (!gmem_add_pool(&map, &g_nvn.pools[slot - 1], slot)) {
+            ONCE("NVN: more than %u disjoint global-address spans; raw-memory draws are skipped",
+                 O2N_GMEM_MAX_ENTRIES - 1);
+            return NULL;
+        }
+    }
+    size_t words = o2n_gmem_words(&map);
+    if (!o2n_gmem_write(&map, g_gmem_words, O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS)) {
+        return NULL;
+    }
+    GmemContext *ctx = g_gmem_contexts;
+    for (; ctx && ctx->cb != cb; ctx = ctx->next) {
+    }
+    if (!ctx) {
+        ctx = calloc(1, sizeof(*ctx));
+        if (!ctx) {
+            return NULL;
+        }
+        ctx->cb = cb;
+        ctx->next = g_gmem_contexts;
+        g_gmem_contexts = ctx;
+    }
+    return (GmemSnapshot *)o2n_gmem_cache_get(&ctx->cache, g_gmem_words,
+                                            (uint32_t)(words * 4), &g_gmem_ops, ctx);
+}
+
+static bool shader_raw(const NvnShader *shader)
+{
+    for (uint32_t i = 0; i < shader->nsbuf; i++) {
+        if (shader->sbuf[i].slot == O2N_PACK_SBUF_GLOBAL_MAP ||
+            shader->sbuf[i].slot == O2N_PACK_SBUF_GLOBAL_LOG) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool program_raw(const NvnProgHost *program)
+{
+    if (program && program->state == 1) {
+        for (uint32_t i = 0; i < program->n; i++) {
+            if (shader_raw(program->sh[i])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
+{
+    GmemSnapshot *raw = NULL;
+    bool raw_tried = false;
     /* Each stage's shader from the program bound at that stage. */
     uint32_t st0 = compute ? DkStage_Compute : 0;
     uint32_t st1 = compute ? DkStage_Compute + 1u : DkStage_MaxGraphics;
@@ -6157,6 +6426,18 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
         }
         for (uint32_t k = 0; k < s->nsbuf; k++) {
             uint32_t slot = s->sbuf[k].slot;
+            if (slot == O2N_PACK_SBUF_GLOBAL_MAP || slot == O2N_PACK_SBUF_GLOBAL_LOG) {
+                if (!raw_tried) {
+                    raw = gmem_table(cb);
+                    raw_tried = true;
+                }
+                if (!raw) {
+                    return false;
+                }
+                bind_sbuf(cb, want, st, s->sbuf[k].binding,
+                          slot == O2N_PACK_SBUF_GLOBAL_MAP ? raw->map : raw->log);
+                continue;
+            }
             /* A uniform buffer read through global memory (nvn_pack.h
                O2N_PACK_SBUF_FROM_UBO), bound as a storage buffer. */
             bool from_ubo = slot != O2N_SBUF_NONE && (slot & ~15u) == O2N_PACK_SBUF_FROM_UBO;
@@ -6227,12 +6508,16 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                     DK_NUM_IMAGE_BINDINGS, sizeof(DkResHandle));
         }
     }
+    return true;
 }
 
-static void flush_bindings(NvnQueueHost *q, bool compute)
+static bool flush_bindings(NvnQueueHost *q, bool compute)
 {
+    if (!emit_bindings(q->cb, &q->rs, compute, (uint32_t)(q - g_nvn.queues))) {
+        return false;
+    }
     q->rs.dirty &= compute ? ~NVN_DIRTY_COMPUTE : ~NVN_DIRTY_GFX;
-    emit_bindings(q->cb, &q->rs, compute, (uint32_t)(q - g_nvn.queues));
+    return true;
 }
 
 /* --- the big-scratch queue --------------------------------------------------------------- */
@@ -6315,7 +6600,7 @@ static bool big_release(BigQueue *b)
     }
     dkQueueWaitIdle(b->q);
     dkQueueDestroy(b->q);
-    dkCmdBufDestroy(b->cb);
+    gmem_cmd_destroy(b->cb);
     dkMemBlockDestroy(b->mem);
     GUARD_END(&g);
     b->q = NULL;
@@ -6353,7 +6638,7 @@ static void big_fini(void)
             dkQueueDestroy(b->q);
         }
         if (b->cb) {
-            dkCmdBufDestroy(b->cb);
+            gmem_cmd_destroy(b->cb);
         }
         if (b->mem) {
             dkMemBlockDestroy(b->mem);
@@ -6490,7 +6775,10 @@ static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const uint32_t gr
     }
     const DkShader *sh = &cs->shader;
     dkCmdBufBindShaders(cb, DkStageFlag_Compute, &sh, 1);
-    emit_bindings(cb, rs, true, NVN_MAX_QUEUES); /* compute: no cache */
+    if (!emit_bindings(cb, rs, true, NVN_MAX_QUEUES)) { /* compute: no cache */
+        ring_begin(q);
+        return false;
+    }
     dkCmdBufDispatchCompute(cb, groups[0], groups[1], groups[2]);
     dkCmdBufSignalFence(cb, &b->done[qi], true);
     dkCmdBufSignalFence(cb, &b->slice_done[si], false);
@@ -6602,7 +6890,7 @@ static void gs_check(const NvnReplayState *rs)
 static bool draw_ready(NvnQueueHost *q)
 {
     /* A vertex shader, and every bound graphics stage's program loaded. */
-    bool over = false;
+    bool over = false, raw = false;
     for (uint32_t st = 0; st < DkStage_MaxGraphics; st++) {
         uint32_t slot = q->rs.gprog[st];
         if (!slot) {
@@ -6619,6 +6907,7 @@ static bool draw_ready(NvnQueueHost *q)
             return false;
         }
         over |= q->rs.gover[st] != 0;
+        raw |= program_raw(p);
     }
     if (over) {
         ONCE("NVN: queue %u: a draw needs more shader scratch than the queue's 0x%x per warp "
@@ -6635,8 +6924,11 @@ static bool draw_ready(NvnQueueHost *q)
         g_bisect_left_out++;
         return false;
     }
-    if (q->rs.dirty & NVN_DIRTY_GFX) {
-        flush_bindings(q, false);
+    if ((q->rs.dirty & NVN_DIRTY_GFX) || raw) {
+        if (!flush_bindings(q, false)) {
+            q->skipped_draws++;
+            return false;
+        }
     }
     compute_order(q);
     q->draws++;
@@ -6661,6 +6953,23 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
     /* Graphics and compute programs have separate bind points: binding one
        leaves the other bound. */
     uint32_t mask = nvn_stage_mask_to_dk(r->stages);
+    NvnProgHost *p = nvn_prog_host(r->prog);
+    bool loaded = p && prog_load(p);
+    if (loaded && (mask & DkStageFlag_Compute) && (mask & DkStageFlag_GraphicsMask)) {
+        /* A program bound for every stage (one game passes all the bits): it
+           takes the stages of its own kind only. deko3d binds the first
+           shader as a compute one, and nothing else, whenever the mask
+           holds the compute bit: a graphics program bound so left its
+           draws with no shaders (a GPU exception at the first draw). */
+        bool has_cs = false;
+        for (uint32_t i = 0; i < p->n; i++) {
+            has_cs |= p->sh[i]->dk_stage == DkStage_Compute;
+        }
+        mask &= has_cs ? (uint32_t)DkStageFlag_Compute : (uint32_t)DkStageFlag_GraphicsMask;
+        ONCE("NVN: a %s program is bound with both compute and graphics stage bits: it takes "
+             "its own kind's stages only",
+             has_cs ? "compute" : "graphics");
+    }
     if (mask & DkStageFlag_Compute) {
         rs->cprog = r->prog;
         rs->dirty |= NVN_DIRTY_COMPUTE;
@@ -6675,8 +6984,7 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
         rs->dirty |= NVN_DIRTY_GFX;
         rs->gs_check = 1;
     }
-    NvnProgHost *p = nvn_prog_host(r->prog);
-    if (!p || !prog_load(p)) {
+    if (!loaded) {
         return;
     }
     const DkShader *sh[NVN_STAGES];
@@ -10164,9 +10472,18 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
     DkVariable v;
     dkVariableInitialize(&v, mb, off);
     if (r->wait) {
-        /* NVNeventWaitMode: 0 equal, 1 greater or equal (with wrap). */
-        dkCmdBufWaitVariable(q->cb, &v, r->mode ? DkVarCompareOp_Sequential : DkVarCompareOp_Equal,
-                             r->value);
+        /* NVNeventWaitMode: 0 equal, 1 greater or equal (with wrap). An
+           equal wait is run as greater or equal: on the Switch 1 the queues
+           take turns on one GPU, and the queue that signals can move the
+           value past the one waited for (a frame counter: the next frame's
+           signal) before the waiting queue reads it; an equal wait then
+           never ends and the whole GPU stops (seen in one game: two compute
+           queues waiting each frame for the frame number). */
+        if (!r->mode) {
+            ONCE("NVN: an event wait for an equal value runs as greater or equal (value 0x%x)",
+                 r->value);
+        }
+        dkCmdBufWaitVariable(q->cb, &v, DkVarCompareOp_Sequential, r->value);
     } else {
         /* NVNeventSignalMode: 0 write, 1 add; NVNeventSignalLocation: top,
            vertex pipe, bottom. */
@@ -11698,8 +12015,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
             break;
         }
-        if (rs->dirty & NVN_DIRTY_COMPUTE) {
-            flush_bindings(q, true);
+        if ((rs->dirty & NVN_DIRTY_COMPUTE) || (cs && shader_raw(cs))) {
+            if (!flush_bindings(q, true)) {
+                q->skipped_draws++;
+                break;
+            }
         }
         compute_order_cs(q, cs ? cs->key : 0);
         fp_dispatch(q, cs ? cs->key : 0, r->words);
@@ -12022,8 +12342,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (c0_cs_groups(cs, NULL)) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
-        if (rs->dirty & NVN_DIRTY_COMPUTE) {
-            flush_bindings(q, true);
+        if ((rs->dirty & NVN_DIRTY_COMPUTE) || (cs && shader_raw(cs))) {
+            if (!flush_bindings(q, true)) {
+                q->skipped_draws++;
+                break;
+            }
         }
         compute_order_cs(q, cs ? cs->key : 0);
         if (cs && reads_bank(cs, 0)) {
@@ -16406,7 +16729,7 @@ static void texel_fini(void)
         g_texel_q = NULL;
     }
     if (g_texel_cb) {
-        dkCmdBufDestroy(g_texel_cb);
+        gmem_cmd_destroy(g_texel_cb);
         g_texel_cb = NULL;
     }
     if (g_texel_cmd) {
@@ -16482,17 +16805,32 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     DkCopyBuf b = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0}; /* packed rows */
     DkImageRect r = rect(rg);
     r.z += view_slice(&t);
-    if (read && texel_queue()) {
+    /* Writes too: on the Switch 2 a texel write is a CPU write that waits
+       for no queue. Waiting here for the first game queue to go idle hung
+       one game for good: that queue waited for an event the game signals
+       only after its texel write returns. */
+    if (texel_queue()) {
         dkCmdBufClear(g_texel_cb); /* back to the start of its memory */
-        dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
+        if (read) {
+            dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
+        } else {
+            dkCmdBufCopyBufferToImage(g_texel_cb, &b, &v, &r, 0);
+            /* Later sampling must not hit texture cache lines from before. */
+            dkCmdBufBarrier(g_texel_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+            ONCE("NVN: texel writes on block-linear textures go on the texel queue (they wait "
+                 "for no game queue)");
+        }
         dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
         dkQueueWaitIdle(g_texel_q);
         if (dkQueueIsInErrorState(g_texel_q)) {
             g_texel_q_bad = true;
-            O2N_ERR("NVN: the texel read queue failed (a GPU fault) copying texture %u: this "
-                    "read fails, later ones go on the first game queue",
-                    slot);
+            O2N_ERR("NVN: the texel queue failed (a GPU fault) copying %s texture %u: this "
+                    "copy fails, later ones go on the first game queue",
+                    read ? "from" : "into", slot);
             return k_fail;
+        }
+        if (!read) {
+            return 0;
         }
         memcpy(dst, stg, total);
         if (raw && raw_src && raw_len) {

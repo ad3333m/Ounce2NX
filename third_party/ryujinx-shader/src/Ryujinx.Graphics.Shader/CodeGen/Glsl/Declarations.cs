@@ -78,6 +78,26 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             context.AppendLine($"const int {DefaultNames.UndefinedName} = 0;");
             context.AppendLine();
 
+            if (context.Properties.UsesPhysicalPointers)
+            {
+                // The uam builtins lower to 64-bit Maxwell global memory operations.
+                // Retain every word of a vector load before the caller reads gmem_vec.
+                for (int count = 2; count <= 4; count++)
+                {
+                    string outs = string.Join("", Enumerable.Range(1, count - 1).Select(i => $", out uint w{i}"));
+                    context.AppendLine($"uint o2nGlobalVector{count}(uvec2 address{outs})");
+                    context.AppendLine("{");
+                    context.AppendLine($"    uvec{count} value = o2nGlobalLoad{count}(address);");
+                    for (int i = 1; i < count; i++)
+                    {
+                        context.AppendLine($"    w{i} = value.{"xyzw"[i]};");
+                    }
+                    context.AppendLine("    return value.x;");
+                    context.AppendLine("}");
+                }
+                context.AppendLine();
+            }
+
             DeclareConstantBuffers(context, context.Properties.ConstantBuffers.Values);
             DeclareStorageBuffers(context, context.Properties.StorageBuffers.Values);
             DeclareMemories(context, context.Properties.LocalMemories.Values, isShared: false);

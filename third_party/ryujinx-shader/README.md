@@ -163,6 +163,16 @@ Marked `Ounce2NX:` in the code.
   shaders with known offsets only, which are right at any address, and is
   gone.
 
+- `CodeGen/Glsl/Declarations.cs`, `Instructions/InstGenMemory.cs` and
+  `Instructions/InstGen.cs`: raw global loads, stores and atomics use the
+  patched uam's `o2nGlobal*` intrinsics, passing both 32-bit address words.
+  Vector loads keep all their result words through explicit out parameters.
+- `Translation/Optimizations/GlobalToStorage.cs`: the GLSL back end uses a
+  compact memory-pool table, with its row count in row 0 word 7. Hint and
+  binary-search reads are clamped to an allocated row before loading it.
+  The runtime serializes this table in `src/common/gmem.c`; the SPIR-V
+  back end keeps its existing table layout.
+
 ## How it is used
 
 The shader translator front end, `tools/shaders/xlate/`, builds against

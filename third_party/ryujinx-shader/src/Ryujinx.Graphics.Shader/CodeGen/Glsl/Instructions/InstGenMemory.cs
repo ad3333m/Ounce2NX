@@ -482,8 +482,56 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
             }
         }
 
+        public static string GenerateRawGlobalAtomic(CodeGenContext context, AstOperation operation)
+        {
+            string name = operation.Inst switch
+            {
+                Instruction.AtomicAdd => "Add",
+                Instruction.AtomicAnd => "And",
+                Instruction.AtomicOr => "Or",
+                Instruction.AtomicXor => "Xor",
+                Instruction.AtomicMaxS32 => "MaxS",
+                Instruction.AtomicMaxU32 => "MaxU",
+                Instruction.AtomicMinS32 => "MinS",
+                Instruction.AtomicMinU32 => "MinU",
+                Instruction.AtomicSwap => "Exchange",
+                Instruction.AtomicCompareAndSwap => "CompSwap",
+                _ => throw new InvalidOperationException($"Unsupported raw global atomic {operation.Inst}"),
+            };
+            AggregateType type = operation.Inst is Instruction.AtomicMaxS32 or Instruction.AtomicMinS32 ? AggregateType.S32 : AggregateType.U32;
+            string low = GetSourceExpr(context, operation.GetSource(0), AggregateType.U32);
+            string high = GetSourceExpr(context, operation.GetSource(1), AggregateType.U32);
+            string args = string.Join(", ", System.Linq.Enumerable.Select(System.Linq.Enumerable.Range(2, operation.SourcesCount - 2),
+                    i => GetSourceExpr(context, operation.GetSource(i), type)));
+            return $"o2nGlobalAtomic{name}(uvec2({low}, {high}), {args})";
+        }
+
         public static string GenerateLoadOrStore(CodeGenContext context, AstOperation operation, bool isStore)
         {
+            if (operation.StorageKind is StorageKind.GlobalMemory or StorageKind.GlobalMemoryVector)
+            {
+                string low = GetSourceExpr(context, operation.GetSource(0), AggregateType.U32);
+                string high = GetSourceExpr(context, operation.GetSource(1), AggregateType.U32);
+                string address = $"uvec2({low}, {high})";
+                if (isStore)
+                {
+                    return $"o2nGlobalStore({address}, {GetSourceExpr(context, operation.GetSource(2), AggregateType.U32)})";
+                }
+                if (operation.StorageKind == StorageKind.GlobalMemoryVector)
+                {
+                    if (operation.GetSource(2) is not AstOperand { Type: OperandType.Constant } countOperand ||
+                        operation.GetSource(3) is not AstOperand { Type: OperandType.Constant } memoryOperand ||
+                        countOperand.Value < 2 || countOperand.Value > 4)
+                    {
+                        throw new InvalidOperationException("Invalid raw global vector load");
+                    }
+                    string memory = context.Properties.LocalMemories[memoryOperand.Value].Name;
+                    string outputs = string.Join("", System.Linq.Enumerable.Select(System.Linq.Enumerable.Range(0, countOperand.Value - 1), i => $", {memory}[{i}]"));
+                    return $"o2nGlobalVector{countOperand.Value}({address}{outputs})";
+                }
+                return $"o2nGlobalLoad({address})";
+            }
+
             StorageKind storageKind = operation.StorageKind;
 
             string varName;

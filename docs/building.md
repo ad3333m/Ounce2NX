@@ -85,3 +85,33 @@ AppImage records it as the repository its source comes from.
 | `hacbrewpack not found` | run `scripts/build-hacbrewpack.sh` |
 | The install stays at "checking" | the console lacks signature patches |
 | "No game files for this title" | copy the game (`sdftp.py push-game`) |
+
+## Host compatibility tests
+
+With Unicorn in a Python environment, `python3 -m unittest discover -s tests`
+executes generated CASP and PACGA stubs over register aliases, SP and NZCV.
+The Python tests also cover ZBIC preparation, shader dictionaries, the
+compact global-memory table, pack bindings and buffer lifetime. The lifetime
+test needs a host C compiler with AddressSanitizer and UndefinedBehaviorSanitizer.
+When `external/bin/o2n-uam` exists, compiler integration tests check that raw
+global operations survive optimization and retain both address words.
+
+For ARMv8.0 execution and atomic contention tests, install an AArch64 Linux
+cross compiler and qemu-user, then run:
+
+```bash
+aarch64-linux-gnu-gcc -O2 -march=armv8-a -static -pthread -I include \
+  tests/rewrite_casp_aarch64.c src/runtime/rewrite.c src/common/util.c -o /tmp/o2n-casp
+qemu-aarch64 -cpu cortex-a57 /tmp/o2n-casp
+aarch64-linux-gnu-gcc -O2 -march=armv8-a -mgeneral-regs-only -static -I include \
+  tests/rewrite_pacga_aarch64.c src/runtime/rewrite.c src/runtime/pacga.c \
+  src/common/util.c -o /tmp/o2n-pacga
+qemu-aarch64 -cpu cortex-a57 /tmp/o2n-pacga
+```
+
+PACGA uses an implementation-defined generic authenticator (SipHash-2-4,
+upper 32 bits) with a per-process key installed before game threads start.
+This preserves the SDK's context-integrity comparisons across threads and
+fibres; it does not reproduce the Switch 2 hardware key or its signatures.
+The helper is built with `-mgeneral-regs-only` so a rewritten instruction
+does not clobber the game's SIMD/FP state.

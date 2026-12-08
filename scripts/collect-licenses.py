@@ -113,6 +113,11 @@ PARTS = [
      ("runtime", "tools"), {"nxnative.txt": RYU + "LICENSE-nxnative.txt"}, ""),
 
     # --- the prebuilt tools
+    ("ZBIC host decoder", "vendored source (third_party/zbic/PROVENANCE.md)", "GPL-2.0",
+     "https://github.com/kinnay/zbic", ("tools",),
+     {"zbic.txt": "third_party/zbic/LICENSE"},
+     "Built on demand by the host tools. Complete source and the build command are in "
+     "third_party/zbic and tools/host/o2n_zbic.py; not linked into the Switch runtime."),
     ("hacBrewPack", "git:external/hacBrewPack-src", "GPL-2.0", "https://github.com/gayhearts/hacBrewPack",
      ("tools",),
      {"hacBrewPack.txt": HBP + "LICENSE", "hacBrewPack-hactool.txt": HBP + "LICENSES/hactool.LICENSE",

@@ -238,3 +238,15 @@ python3 -I scripts/sdftp.py pull-logs
 ```
 
 `last.log` is the latest start, `prev.log` the one before.
+
+## ZBIC executables and shader dictionaries
+
+The shader extractor reads ZBIC-compressed NSO segments. On first use it
+builds the vendored host decoder with `cc` (Linux or WSL; `build-essential`).
+`sdftp.py` prepares a standard uncompressed NSO copy under
+`build/prepared-exefs/` before sending it to the console. Segment sizes and
+hashes are checked, and the original dump is never changed.
+
+Games with Zstandard shader dictionaries need their original
+`romfs/Pack/ZsDic.pack.zs` alongside the rest of RomFS. The extractor loads
+those dictionaries and selects the one named by each frame's dictionary ID.

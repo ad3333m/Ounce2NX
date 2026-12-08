@@ -872,3 +872,65 @@ void o2n_nvn_bench(DkDevice dev)
     O2N_INFO("gfx bench: done in %lu ms",
              (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ULL));
 }
+
+#include "upscale_vsh_dksh.h"
+
+/* drawfix 8192 (nvn_dk.c): the upscaler's full-screen triangle (no inputs)
+   and the bench's constant-colour pixel shader, loaded once on device dev:
+   known-good shaders for a game draw under test. */
+bool o2n_nvn_debug_shaders(DkDevice dev, const DkShader **vs, const DkShader **fs)
+{
+    static DkShader sh[2];
+    static int state; /* 0 not tried, 1 loaded, 2 failed */
+    if (state == 0) {
+        state = 2;
+        static const struct {
+            const uint8_t *data;
+            uint32_t size;
+        } mods[2] = {{upscale_vsh_dksh, upscale_vsh_dksh_size},
+                     {benchconst_fsh_dksh, benchconst_fsh_dksh_size}};
+        uint32_t ctl[2], csz[2], off[2], total = 0;
+        for (unsigned i = 0; i < 2; i++) {
+            uint32_t h[4] = {0};
+            memcpy(h, mods[i].data, sizeof(h));
+            if (h[0] != 0x48534B44u || (uint64_t)h[2] + h[3] > mods[i].size || !h[3]) {
+                O2N_ERR("drawfix: built-in shader %u is not a DKSH module", i);
+                return false;
+            }
+            ctl[i] = h[2];
+            csz[i] = h[3];
+            off[i] = total;
+            total = up(total + h[3], DK_SHADER_CODE_ALIGNMENT);
+        }
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, dev,
+                                up(total + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT));
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
+        DkMemBlock code = o2n_nvn_memblock(&mm);
+        if (!code) {
+            O2N_ERR("drawfix: no code memory for the built-in shaders");
+            return false;
+        }
+        uint32_t e0 = o2n_nvn_dk_errors();
+        for (unsigned i = 0; i < 2; i++) {
+            memcpy((uint8_t *)dkMemBlockGetCpuAddr(code) + off[i], mods[i].data + ctl[i], csz[i]);
+            DkShaderMaker sm;
+            dkShaderMakerDefaults(&sm, code, off[i]);
+            sm.control = mods[i].data;
+            dkShaderInitialize(&sh[i], &sm);
+            if (o2n_nvn_dk_errors() != e0 || !dkShaderIsValid(&sh[i])) {
+                O2N_ERR("drawfix: built-in shader %u refused", i);
+                return false;
+            }
+        }
+        state = 1;
+        O2N_INFO("drawfix: built-in shaders loaded (code block at GPU 0x%lx)",
+                 (unsigned long)dkMemBlockGetGpuAddr(code));
+    }
+    if (state != 1) {
+        return false;
+    }
+    *vs = &sh[0];
+    *fs = &sh[1];
+    return true;
+}

@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "o2n/gfx.h"
+#include "o2n/gmem.h"
 #include "o2n/nvn_abi.h"
 #include "o2n/nvn_cmd.h" /* IWYU pragma: export */
 #include "o2n/pgate.h"
@@ -27,7 +28,7 @@
 
 /* One title had more than 2048 pools alive at once in a 4-player match. */
 #define NVN_MAX_POOLS O2N_NVN_MAX_POOLS
-#define NVN_MAX_QUEUES 4
+#define NVN_MAX_QUEUES 8 /* Some NVN2 renderers create more than four queues. */
 #define NVN_MAX_SYNCS 4096
 #define NVN_MAX_WINDOWS 2
 #define NVN_TEX_BLOCK 1024
@@ -559,6 +560,10 @@ typedef struct {
        back) is used first. */
     uint64_t c1[NVN_STAGES];
     uint32_t c1n[NVN_STAGES];
+    /* Where each shader's control section and code were when the program was set (a
+       shader the pack lacks is written to logs/shader-dumps from them). */
+    const uint8_t *dctl[NVN_STAGES], *dcode[NVN_STAGES];
+    uint32_t dncode[NVN_STAGES];
     /* With present_gate_keep (nvn_dk.c keep_draw): 0 not looked up since
        the load, 1 a shader of it is listed, 2 none is. Service thread. */
     uint8_t pg_keep;
@@ -589,6 +594,7 @@ typedef struct {
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
     uint64_t samp_pool[2];   /* a dispatch on the big-scratch queue) */
+    uint64_t vbuf_addr;      /* vertex buffer 0 (diagnostics) */
     DkViewport vp[16];
     DkRasterizerState rast;
     uint32_t rast_discard;
@@ -988,6 +994,8 @@ void o2n_up_failed(void);
    of img (w x h) that viewport rectangle vr drew to all of img, and
    signals *done; false: nothing was submitted. */
 bool o2n_up_scene_ready(uint32_t mode, uint32_t nvn_format, uint32_t w, uint32_t h);
+/* drawfix 8192: built-in known-good shaders (nvn_bench.c). */
+bool o2n_nvn_debug_shaders(DkDevice dev, const DkShader **vs, const DkShader **fs);
 bool o2n_up_scene(uint32_t mode, const DkFence *before, const DkImage *img, uint32_t w,
                   uint32_t h, O2nUpRect vr, DkFence *done);
 /* The DLSS stand-in's upscale (scene_upscale, nvn_dk.c dlss_upscale),
@@ -1040,6 +1048,7 @@ bool o2n_nvn_gb_out(uint64_t addr);
 /* The CPU address of a GPU address inside a pool that has a memory block, or
    NULL (nvn.c; any thread). */
 const uint8_t *o2n_nvn_gpu_to_cpu(uint64_t gpu, uint64_t size);
+const uint8_t *o2n_nvn_gpu_to_cpu_any(uint64_t gpu, uint64_t size);
 /* The data finalized pools left (nvn_dk.c, o2n/giveback.h O2nGbKeep) and
    memory given back with its data (keyed shader code, and kept data a
    reclaim needed). Whether the service thread notes a pool's data when the
@@ -1057,6 +1066,9 @@ uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size);
    written since, and whether memory at addr may be given back with its data
    later (shader code, the levels a texture leaves out; game threads). */
 bool o2n_nvn_code_gone(uint64_t addr, uint64_t size);
+
+/* Whether the shader pack lacks key (and its shader_swap replacement). */
+bool o2n_nvn_pack_lacks(uint64_t key);
 bool o2n_nvn_may_drop(uint64_t addr);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */
@@ -1064,3 +1076,6 @@ void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);
 /* An image view from a texture slot and an NVN view (NULL: whole texture). */
 bool o2n_nvn_view(uint32_t tex, const NvnView *v, DkImageView *out);
 
+
+/* Mapped virtual-pool runs, for the raw-address table (service thread). */
+bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemMap *map);

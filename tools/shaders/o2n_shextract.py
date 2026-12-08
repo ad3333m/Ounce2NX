@@ -138,8 +138,67 @@ except ImportError:
         _zstd = None
 
 
+_ZSTD_DICTS = {}
+
+
+def set_zstd_dictionaries(contents):
+    """Worker initializer: dictionary objects cannot be sent through a process pool."""
+    global _ZSTD_DICTS
+    _ZSTD_DICTS = {}
+    if _zstd is not None:
+        for raw in contents:
+            dictionary = _zstd.ZstdDict(raw)
+            previous = _ZSTD_DICTS.get(dictionary.dict_id)
+            if previous is not None and previous.dict_content != raw:
+                raise ValueError("conflicting Zstandard dictionary ID %d" % dictionary.dict_id)
+            _ZSTD_DICTS[dictionary.dict_id] = dictionary
+
+
+def load_zstd_dictionaries(romfs):
+    """Read the game's dictionaries, never external dictionaries or game-specific IDs."""
+    path = os.path.join(romfs, "Pack", "ZsDic.pack.zs")
+    if not os.path.isfile(path):
+        set_zstd_dictionaries([])
+        return []
+    if _zstd is None:
+        raise RuntimeError("%s needs Python's zstd module" % path)
+    with open(path, "rb") as f:
+        data = _zstd.decompress(f.read())  # the dictionary archive needs no dictionary
+    if len(data) < 0x20 or data[:4] != b"SARC":
+        raise ValueError("%s is not a SARC dictionary archive" % path)
+    endian = {b"\xff\xfe": "<", b"\xfe\xff": ">"}.get(data[6:8])
+    if endian is None:
+        raise ValueError("%s has an invalid SARC byte order" % path)
+    header_size = struct.unpack_from(endian + "H", data, 4)[0]
+    start = struct.unpack_from(endian + "I", data, 12)[0]
+    if header_size + 12 > len(data) or data[header_size:header_size + 4] != b"SFAT":
+        raise ValueError("%s has no valid SFAT" % path)
+    fat_size, count = struct.unpack_from(endian + "HH", data, header_size + 4)
+    table = header_size + fat_size
+    if fat_size < 12 or table + count * 16 > start or start > len(data):
+        raise ValueError("%s has an invalid SARC file table" % path)
+    contents = []
+    for i in range(count):
+        a, b = struct.unpack_from(endian + "II", data, table + i * 16 + 8)
+        if a > b or start + b > len(data):
+            raise ValueError("%s has a dictionary outside its archive" % path)
+        raw = data[start + a:start + b]
+        if raw[:4] == b"\x37\xa4\x30\xec":
+            contents.append(raw)
+    set_zstd_dictionaries(contents)
+    return contents
+
+
 def zstd_decompress(d):
-    return None if _zstd is None else _zstd.decompress(bytes(d))
+    if _zstd is None:
+        return None
+    d = bytes(d)
+    dictionary_id = _zstd.get_frame_info(d).dictionary_id
+    dictionary = _ZSTD_DICTS.get(dictionary_id)
+    if dictionary_id and dictionary is None:
+        raise RuntimeError("Zstandard dictionary %d is missing; keep Pack/ZsDic.pack.zs "
+                           "in the dump's romfs folder" % dictionary_id)
+    return _zstd.decompress(d, zstd_dict=dictionary)
 
 
 # --- control sections and keys ------------------------------------------------
@@ -457,7 +516,12 @@ def nso_image(path):
         raw = d[foff:foff + csize]
         if flags & (1 << i):
             try:
-                seg = lz4_block(raw, size)
+                if flags & 0x80:
+                    sys.path.insert(0, os.path.join(HERE, "..", "host"))
+                    from o2n_zbic import decompress as zbic_decompress
+                    seg = zbic_decompress(bytes(raw), size)
+                else:
+                    seg = lz4_block(raw, size)
             except Exception as e:
                 raise ValueError("%s is damaged: its %s does not decompress (%s). Copy the dump "
                                  "again." % (path, name, e)) from None
@@ -676,6 +740,7 @@ def main():
     if len(args) != 3:
         sys.exit(__doc__)
     exefs, romfs, out = args
+    dictionaries = load_zstd_dictionaries(romfs)
     main_nso = os.path.join(exefs, "main")
     if not os.path.isfile(main_nso):
         sys.exit("o2n_shextract: no main in %s" % exefs)
@@ -714,7 +779,8 @@ def main():
     conflicts = []
     results = {}
     programs = set()
-    with cf.ProcessPoolExecutor(jobs_n) as ex:
+    with cf.ProcessPoolExecutor(jobs_n, initializer=set_zstd_dictionaries,
+                                initargs=(dictionaries,)) as ex:
         futures = [ex.submit(scan_file, (n, p, label, cra, out))
                    for n, (p, label, cra, _size) in enumerate(jobs)]
         for done, fu in enumerate(cf.as_completed(futures), 1):

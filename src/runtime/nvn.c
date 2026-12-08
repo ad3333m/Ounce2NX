@@ -359,6 +359,19 @@ bool o2n_nvn_view(uint32_t tex, const NvnView *v, DkImageView *out)
 
 uint64_t g_nvn_wait_ticks[2], g_nvn_wait_max;
 
+/* Between the slices of a GPU wait (sync wait, queue finish). The mailbox
+   lock is not fair: unlock wakes one waiter, but the waiting thread loops
+   and takes the lock again before the woken one runs on its core. OoT's
+   main thread (priority 43) waiting on a sync kept the lock that way while
+   a loader thread (priority 50, NC_SHADER_SEEN calls) waited 0.6-3.4 s per
+   call, and the game never got past ~166 frames. A short sleep hands the
+   lock over. */
+#define NVN_SLICE_YIELD_NS 200000ull
+static void slice_yield(void)
+{
+    svcSleepThread((s64)NVN_SLICE_YIELD_NS);
+}
+
 static uint32_t rpc(NvnCall *c)
 {
     uint64_t t0 = armGetSystemTick();
@@ -2518,6 +2531,7 @@ static void nvnQueueFinish(NvnQueue *q)
         if (rpc(&c) != 1) {
             return;
         }
+        slice_yield();
     }
 }
 
@@ -2611,6 +2625,9 @@ static int nvnSyncWait(const NvnSync *s, uint64_t timeout)
         }
         if (first && !timeout) {
             return NVN_SYNC_TIMEOUT_EXPIRED;
+        }
+        if (!first) {
+            slice_yield();
         }
         first = false;
     }

@@ -4749,6 +4749,11 @@ static void nvnCommandBufferFinalize(O2nNvnCmd *c)
     if (c->drops) {
         O2N_ERR("NVN: a command buffer dropped %u record(s) for lack of memory", c->drops);
     }
+    if (c->cb_skipped) {
+        O2N_INFO("NVN: a command buffer did not call its memory callback %u time(s): the game "
+                 "had turned it off",
+                 c->cb_skipped);
+    }
     c->magic = 0;
 }
 
@@ -6075,21 +6080,26 @@ static bool nvnCommandBufferIsRecording(const O2nNvnCmd *c)
     return c->recording != 0;
 }
 
-/* NVN2 (no prototypes known): the recorder always calls the memory
-   callback when memory runs out, as without these. */
+/* NVN2 (cmdbuf, bool): with a callback off the game keeps the memory topped
+   up itself, and the recorder no longer calls that callback for this command
+   buffer (a record that does not fit is dropped). Up to EVT62 it still
+   called it, and every run that reached the scene where the game turns it
+   off crashed in the game's draw-list code soon after. */
 static void nvnCommandBufferSetCommandMemoryCallbackEnabled(O2nNvnCmd *c, uint32_t e)
 {
-    (void)c;
+    o2n_nvn_cmd_set_callback_enabled(c, O2N_NVN_OUT_OF_COMMAND_MEMORY, NB(e));
     if (!NB(e)) {
-        NOTE_ONCE("NVN: the command memory callback was turned off; the recorder still calls it");
+        NOTE_ONCE("NVN: the command memory callback was turned off; the recorder no longer calls "
+                  "it for that command buffer");
     }
 }
 
 static void nvnCommandBufferSetControlMemoryCallbackEnabled(O2nNvnCmd *c, uint32_t e)
 {
-    (void)c;
+    o2n_nvn_cmd_set_callback_enabled(c, O2N_NVN_OUT_OF_CONTROL_MEMORY, NB(e));
     if (!NB(e)) {
-        NOTE_ONCE("NVN: the control memory callback was turned off; the recorder still calls it");
+        NOTE_ONCE("NVN: the control memory callback was turned off; the recorder no longer calls "
+                  "it for that command buffer");
     }
 }
 

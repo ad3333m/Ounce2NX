@@ -16182,6 +16182,12 @@ static void fp_window_log(void)
     O2N_INFO("frame pacing: RomFS reads %lu.%lu ms, reclaim pauses %lu.%lu ms, fps_limit sleep "
              "%lu.%lu ms a frame",
              X10(rf), X10(pz), X10(lm));
+    extern uint32_t g_o2n_nvn_cb_skipped;
+    uint32_t cbs = __atomic_load_n(&g_o2n_nvn_cb_skipped, __ATOMIC_RELAXED);
+    if (cbs) {
+        O2N_INFO("NVN: %u memory callback(s) not called so far: the game had turned them off",
+                 cbs);
+    }
     O2N_INFO("frame pacing: the presenting game thread ran %lu.%lu ms a frame on the CPU, from "
              "present to present (without its waits and the fps_limit sleep)",
              X10(pc));

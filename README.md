@@ -25,8 +25,9 @@ commits are named after it. The latest is EVT106, version `0.1.56-evt106`.
 ### Where it stands (2026-12-09)
 
 - The game boots to its title menu, and its movies play.
-- For a new save, the intro movie plays. The game then gets well past the
-  point where save loading used to stop. That run is still being tested.
+- For a new save, the intro movie plays in full, with HD Rumble. The game
+  gets well past the point where save loading used to stop. That run is
+  still being tested.
 - Loading an existing save stops on a GPU write fault on the game's compute
   queue, at an address the runtime never handed out. EVT106 runs that
   queue's compute work one dispatch at a time between GPU timestamps, so the

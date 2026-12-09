@@ -977,8 +977,9 @@ static void note_missing(uint64_t key)
    the code area's at +0x44). The program notes where they are when the
    game sets it (no file calls on game threads: libnx's need the runtime's
    own); the service thread writes the file when it first loads the program
-   and the pack lacks the key (prog_load). The first DUMP_MAX keys of a run. */
-#define DUMP_MAX 64
+   and the pack lacks the key (prog_load). The first DUMP_MAX keys of a run
+   (64 kept 64 of the 144 one scene of Zelda: Ocarina of Time lacked). */
+#define DUMP_MAX 1024
 static uint64_t g_dump[DUMP_MAX];
 static uint32_t g_ndump;
 

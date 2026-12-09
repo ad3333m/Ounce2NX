@@ -978,6 +978,11 @@ static void sup_census(void)
         sup_wd_thread(handles[i], "census", false);
     }
     o2n_pause_unlock();
+    /* The Switch 2 NVN calls that do nothing here, with their counts so far:
+       the frame pacing report that also lists them comes too seldom to show
+       a scene's (EVT67: once, at frame 164). */
+    extern void o2n_nvn_s2_report(void);
+    o2n_nvn_s2_report();
 }
 
 static void __attribute__((unused)) sup_wd_start(void)

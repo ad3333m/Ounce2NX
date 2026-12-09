@@ -1103,6 +1103,7 @@ bool o2n_nvn_pack_lacks(uint64_t key);
 extern const char *g_o2n_nvn_s2_name[O2N_NVN_S2_SEEN_MAX];
 extern uint32_t g_o2n_nvn_s2_calls[O2N_NVN_S2_SEEN_MAX];
 extern uint32_t g_o2n_nvn_s2_seen;
+void o2n_nvn_s2_report(void); /* logs them (nvn_dk.c) */
 bool o2n_nvn_may_drop(uint64_t addr);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */

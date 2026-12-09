@@ -984,12 +984,14 @@ static uint64_t g_dump[DUMP_MAX];
 static uint32_t g_ndump;
 
 /* nvn.c's Switch 2 stubs (S2): the calls each got so far. From the frame
-   pacing report and the supervisor's census (boot.c, every 30 s): it only
-   reads the counters. */
+   pacing report and the supervisor's census (boot.c, every 10 s): it only
+   reads the counters. Runtime threads only (o2n_log_long's stack buffer);
+   a long list is split into several lines (EVT68's one line was cut at
+   O2N_LOG_LINE_MAX). */
 void o2n_nvn_s2_report(void)
 {
     uint32_t n = __atomic_load_n(&g_o2n_nvn_s2_seen, __ATOMIC_RELAXED);
-    char line[512];
+    char line[O2N_LOG_LONG_MAX - 80];
     size_t at = 0;
     for (uint32_t i = 0; i < n && i < O2N_NVN_S2_SEEN_MAX && at < sizeof(line); i++) {
         const char *name = __atomic_load_n(&g_o2n_nvn_s2_name[i], __ATOMIC_ACQUIRE);
@@ -1001,7 +1003,8 @@ void o2n_nvn_s2_report(void)
         }
     }
     if (at) {
-        O2N_INFO("NVN: Switch 2 calls that do nothing here, calls so far: %s", line);
+        o2n_log_long(O2N_LOG_INFO, "NVN: Switch 2 calls that do nothing here, calls so far: %s",
+                     line);
     }
 }
 

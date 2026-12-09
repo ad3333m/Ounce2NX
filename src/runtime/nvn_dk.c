@@ -7707,12 +7707,73 @@ static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t
     }
 }
 
+/* The GPU addresses the read-back words hold (64-bit pairs, high word 1 to
+   0x1f, 16-byte aligned): whether the raw-memory table the shaders use maps
+   them (a raw access outside it reads 0 and its writes are lost). */
+static void csrb_ptrs(const uint8_t *base)
+{
+    uint64_t seen[64];
+    uint32_t ns = 0;
+    for (uint32_t i = 0; i < g_csrb_n; i++) {
+        for (uint32_t s = 0; s < 32; s++) {
+            if (!g_csrb_ent[i].addr[s]) {
+                continue;
+            }
+            const uint32_t *w = (const uint32_t *)(base + i * CSRB_ENT + s * 64u);
+            for (uint32_t k = 0; k + 1 < 16; k += 2) {
+                if (!w[k] || (w[k] & 0xF) || w[k + 1] < 1 || w[k + 1] > 0x1F) {
+                    continue;
+                }
+                uint64_t a = (uint64_t)w[k + 1] << 32 | w[k];
+                bool dup = false;
+                for (uint32_t j = 0; j < ns && !dup; j++) {
+                    dup = seen[j] == a;
+                }
+                if (dup || ns >= 64) {
+                    continue;
+                }
+                seen[ns++] = a;
+                const O2nGmemRange *hit = NULL;
+                for (uint32_t j = 0; j < g_gmem_prev.n && g_gmem_prev_valid; j++) {
+                    const O2nGmemRange *r = &g_gmem_prev.items[j];
+                    if (r->start <= a && a < r->end) {
+                        hit = r;
+                    }
+                }
+                uint32_t pool = 0;
+                int fine = -1;
+                for (uint32_t slot = 1, top = nvn_pools_top(); slot <= top && !pool; slot++) {
+                    const NvnPoolHost *h = &g_nvn.pools[slot - 1];
+                    if (!h->used) {
+                        continue;
+                    }
+                    for (const NvnRange *r = h->ranges; r; r = r->next) {
+                        if (r->gpu && r->gpu <= a && a < r->gpu + (r->hi - r->lo)) {
+                            pool = slot;
+                            fine = r->fine;
+                            break;
+                        }
+                    }
+                    if (!pool && h->gpu && h->gpu <= a && a < h->gpu + h->size) {
+                        pool = slot;
+                    }
+                }
+                O2N_INFO("NVN cs rb pointer 0x%lx (rb %u %s%u word %u): %s, pool %u%s", (unsigned long)a,
+                         i, s < 16 ? "sb" : "ub", s & 15, k,
+                         hit ? "in the raw-memory table" : "NOT in the raw-memory table", pool,
+                         fine > 0 ? " (in a texture's own block)" : fine == 0 ? " (in a range)" : "");
+            }
+        }
+    }
+}
+
 static void csrb_log(void)
 {
     if (!g_csrb) {
         return;
     }
     const uint8_t *base = dkMemBlockGetCpuAddr(g_csrb);
+    csrb_ptrs(base);
     for (uint32_t i = 0; i < g_csrb_n; i++) {
         const CsrbEnt *e = &g_csrb_ent[i];
         O2N_INFO("NVN cs rb %u: q%u shader %016lx, groups %s%u %u %u, %s", i, e->q,

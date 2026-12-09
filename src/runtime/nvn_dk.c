@@ -8740,6 +8740,97 @@ static void tt_mark(DkCmdBuf cb, uint32_t d, uint32_t step)
     }
 }
 
+/* Compute trail (EVT106, diagnostic). EVT103 and EVT105 stopped on a write
+   fault of queue 2, the game's compute queue, at about 46 GiB (0xb98b20000,
+   then 0xb89da0000). That is outside every GPU address the runtime gave out
+   (up to 0x5fa822000). A list's progress report does not wait for its compute
+   work, so the dispatch at fault could be anywhere after the last report the
+   GPU passed: 113 dispatches in EVT105.
+
+   So on every game queue but the first (which presents and draws), each
+   dispatch gets a GPU timestamp before it and, behind a barrier that waits
+   for it, one after it. The dispatches there then run one at a time. At a
+   channel failure, the one that started and did not end is the one at fault
+   (ct_log). The block is uncached on the GPU too, as the mesh trail's is. */
+#define CT_SLOTS 512u
+typedef struct {
+    uint64_t seq, rec, key, ind;
+    uint32_t groups[3], present;
+    uint8_t raw;
+} CtDispatch;
+static DkMemBlock g_ct_mb;
+static DkGpuAddr g_ct_gpu;
+static volatile TtMark *g_ct_cpu;
+static uint8_t g_ct_state; /* 0 not made yet, 1 ready, 2 failed */
+static uint64_t g_ct_n[NVN_MAX_QUEUES];
+static CtDispatch g_ct_d[NVN_MAX_QUEUES][CT_SLOTS];
+static bool g_ct_logged[NVN_MAX_QUEUES];
+#define CT_BYTES ((NVN_MAX_QUEUES * CT_SLOTS * 2 * sizeof(TtMark) + DK_MEMBLOCK_ALIGNMENT - 1) & \
+                  ~(size_t)(DK_MEMBLOCK_ALIGNMENT - 1))
+
+/* Before a dispatch of shader `key` on queue q (groups, or the GPU address
+   of its indirect grid size): its trail slot, CT_SLOTS when it is not
+   marked. Service thread. */
+static uint32_t ct_start(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t *groups,
+                         DkGpuAddr ind, bool raw)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qi == 0 || qi >= NVN_MAX_QUEUES) {
+        return CT_SLOTS;
+    }
+    if (!g_ct_state) {
+        g_ct_state = 2;
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, CT_BYTES);
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+        g_ct_mb = memblock_create(&mm);
+        if (!g_ct_mb) {
+            O2N_ERR("NVN: compute trail: no memory block for its timestamps; no trail");
+            return CT_SLOTS;
+        }
+        memset(dkMemBlockGetCpuAddr(g_ct_mb), 0, CT_BYTES);
+        g_ct_cpu = dkMemBlockGetCpuAddr(g_ct_mb);
+        g_ct_gpu = dkMemBlockGetGpuAddr(g_ct_mb);
+        g_ct_state = 1;
+        O2N_INFO("NVN: compute trail: on every queue but queue 1, each dispatch runs alone, with "
+                 "a GPU timestamp before it and after it (the last %u a queue), read if a GPU "
+                 "channel fails (block 0x%lx..0x%lx)",
+                 CT_SLOTS, (unsigned long)g_ct_gpu, (unsigned long)(g_ct_gpu + CT_BYTES));
+    }
+    if (g_ct_state != 1) {
+        return CT_SLOTS;
+    }
+    const uint32_t d = (uint32_t)(g_ct_n[qi] % CT_SLOTS);
+    volatile TtMark *m = g_ct_cpu + ((size_t)qi * CT_SLOTS + d) * 2;
+    m[0].value = m[0].ts = m[1].value = m[1].ts = 0;
+    CtDispatch *c = &g_ct_d[qi][d];
+    memset(c, 0, sizeof(*c));
+    c->seq = g_ct_n[qi]++;
+    c->rec = q->records;
+    c->key = key;
+    c->ind = ind;
+    if (groups) {
+        memcpy(c->groups, groups, sizeof(c->groups));
+    }
+    c->present = (uint32_t)g_presents_seen;
+    c->raw = raw;
+    dkCmdBufReportCounter(cb, DkCounter_Timestamp,
+                          g_ct_gpu + ((DkGpuAddr)qi * CT_SLOTS + d) * 2 * sizeof(TtMark));
+    return d;
+}
+
+/* After the dispatch ct_start marked as slot d. */
+static void ct_end(NvnQueueHost *q, DkCmdBuf cb, uint32_t d)
+{
+    if (d >= CT_SLOTS) {
+        return;
+    }
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    dkCmdBufBarrier(cb, DkBarrier_Primitives, 0); /* waits for the dispatch */
+    dkCmdBufReportCounter(cb, DkCounter_Timestamp,
+                          g_ct_gpu + (((DkGpuAddr)qi * CT_SLOTS + d) * 2 + 1) * sizeof(TtMark));
+}
+
 static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
 {
     NvnReplayState *rs = &q->rs;
@@ -14489,7 +14580,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         fp_dispatch(q, cs ? cs->key : 0, r->words);
         bool oq = oq_start(q, cs ? cs->key : 0);
         csrb_take(q, cb, cs ? cs->key : 0, r->words, 0, true);
+        const uint32_t ct = ct_start(q, cb, cs ? cs->key : 0, r->words, 0, cs && shader_raw(cs));
         dkCmdBufDispatchCompute(cb, r->words[0], r->words[1], r->words[2]);
+        ct_end(q, cb, ct);
         list_ents(q, LIST_ENTS_DISPATCH);
         if (oq) {
             oq_end(q);
@@ -14830,7 +14923,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             c0_cs_copy_groups(cb, r->addr);
         }
         bool oq = oq_start(q, cs ? cs->key : 0);
+        const uint32_t ct = ct_start(q, cb, cs ? cs->key : 0, NULL, r->addr, cs && shader_raw(cs));
         dkCmdBufDispatchComputeIndirect(cb, r->addr);
+        ct_end(q, cb, ct);
         list_ents(q, LIST_ENTS_INDIRECT);
         if (oq) {
             oq_end(q);
@@ -19154,6 +19249,92 @@ static void list_table_log(uint32_t qi, const QueueRing *r)
    submit, or when the game has stopped: o2n_nvn_gpu_stop_report). */
 static bool g_trail_logged;
 
+/* One dispatch of the compute trail of queue qi, numbered s. */
+static void ct_line(uint32_t qi, uint64_t s, const char *what)
+{
+    const uint32_t d = (uint32_t)(s % CT_SLOTS);
+    const CtDispatch *c = &g_ct_d[qi][d];
+    const volatile TtMark *m = g_ct_cpu + ((size_t)qi * CT_SLOTS + d) * 2;
+    const uint64_t t0 = m[0].ts, t1 = m[1].ts;
+    char grid[48];
+    if (c->ind) {
+        snprintf(grid, sizeof(grid), "groups indirect at 0x%lx", (unsigned long)c->ind);
+    } else {
+        snprintf(grid, sizeof(grid), "groups %u %u %u", c->groups[0], c->groups[1], c->groups[2]);
+    }
+    char took[40] = "";
+    if (t0 && t1 >= t0) {
+        snprintf(took, sizeof(took), ", %lu us", (unsigned long)((t1 - t0) / 1000u));
+    }
+    O2N_ERR("NVN: compute trail q%u:   #%lu (record %lu, present %u): shader %016lx%s, %s; "
+            "%s%s%s",
+            qi + 1, (unsigned long)c->seq, (unsigned long)c->rec, c->present,
+            (unsigned long)c->key, c->raw ? " (raw memory)" : "", grid,
+            t0 ? "started" : "not started", t1 ? ", ended" : (t0 ? ", NOT ended" : ""), took);
+    if (what) {
+        O2N_ERR("NVN: compute trail q%u:     %s", qi + 1, what);
+    }
+}
+
+/* Queue qi's channel has failed: the last dispatches its compute trail
+   holds, and the one the GPU started and did not end, with the records up to
+   it. Once a queue. */
+static void ct_log(uint32_t qi)
+{
+    if (qi >= NVN_MAX_QUEUES || g_ct_logged[qi]) {
+        return;
+    }
+    if (qi == 0 || g_ct_state != 1 || !g_ct_n[qi]) {
+        if (qi) {
+            g_ct_logged[qi] = true;
+            O2N_ERR("NVN: compute trail q%u: %s", qi + 1,
+                    g_ct_state == 2 ? "its block could not be made" : "no dispatch marked");
+        }
+        return;
+    }
+    g_ct_logged[qi] = true;
+    const uint64_t n = g_ct_n[qi], lo = n > CT_SLOTS ? n - CT_SLOTS : 0;
+    uint64_t first = lo; /* the first dispatch the GPU did not end */
+    bool ended = false;
+    for (uint64_t s = n; s-- > lo;) {
+        if (g_ct_cpu[((size_t)qi * CT_SLOTS + s % CT_SLOTS) * 2 + 1].ts) {
+            first = s + 1;
+            ended = true;
+            break;
+        }
+    }
+    if (ended) {
+        O2N_ERR("NVN: compute trail q%u: %lu dispatches marked; the GPU ended all of them up to "
+                "#%lu",
+                qi + 1, (unsigned long)n, (unsigned long)(first - 1));
+    } else {
+        O2N_ERR("NVN: compute trail q%u: %lu dispatches marked; the GPU ended none of the last "
+                "%lu",
+                qi + 1, (unsigned long)n, (unsigned long)(n - lo));
+    }
+    for (uint64_t s = first > lo + 4 ? first - 4 : lo; s < first; s++) {
+        ct_line(qi, s, NULL);
+    }
+    if (first >= n) {
+        O2N_ERR("NVN: compute trail q%u: the GPU ended every dispatch marked: the work at fault "
+                "is not a dispatch of this queue (or came after its last one)",
+                qi + 1);
+        return;
+    }
+    const uint32_t d = (uint32_t)(first % CT_SLOTS);
+    const bool started = g_ct_cpu[((size_t)qi * CT_SLOTS + d) * 2].ts != 0;
+    ct_line(qi, first,
+            started ? "this is the dispatch the GPU started and did not end: the one at fault"
+                    : "the GPU did not start it: the work at fault lies between the dispatch "
+                      "before it and this one");
+    for (uint64_t s = first + 1; s < n && s < first + 4; s++) {
+        ct_line(qi, s, NULL);
+    }
+    const uint64_t rec = g_ct_d[qi][d].rec;
+    fr_dump_range(qi, rec > 160 ? rec - 160 : 1, rec,
+                  "the records up to the first dispatch the GPU did not end", 161, true);
+}
+
 /* Queue i's channel has signalled its error, found before a submit of
    queue at: bracket the work that failed. At queue i's own submit its
    newest list is not sent yet; at another queue's, it is (EVT103: queue
@@ -19187,6 +19368,7 @@ static void gpu_fault_report(uint32_t i, uint32_t at)
         g_trail_logged = true;
         task_trail_log(0);
     }
+    ct_log(i);
     /* Only what was submitted can have failed: the records of the
        submits sent, not the ones a submit about to go would send.
        The newest list whose progress report is in brackets it from
@@ -20603,7 +20785,10 @@ void o2n_nvn_gpu_stop_report(bool last)
     char who[32];
     for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
         snprintf(who, sizeof(who), "queue %u", i + 1);
-        bad |= stop_channel(who, g_nvn.queues[i].q, &seen[i], first);
+        if (stop_channel(who, g_nvn.queues[i].q, &seen[i], first)) {
+            bad = true;
+            ct_log(i);
+        }
     }
     for (uint32_t b = 0; b < 2; b++) {
         snprintf(who, sizeof(who), "big-scratch queue %u", b + 1);

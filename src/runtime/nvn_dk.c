@@ -7650,6 +7650,10 @@ static uint32_t g_mrb_disp_n;
 #define CSRB_MAX 48u
 #define CSRB_PRE 4u
 #define CSRB_ENT 0x800u /* 16 storage buffers, then 16 uniform buffers, 64 bytes each */
+#define CSRB_UB0 0x800u
+#define CSRB_UB1 0x200u
+#define CSRB_UB_AT (CSRB_MAX * CSRB_ENT)
+#define CSRB_BYTES (CSRB_UB_AT + CSRB_UB0 + CSRB_UB1)
 typedef struct {
     uint64_t key;
     uint64_t addr[32], size[32];
@@ -7673,13 +7677,13 @@ static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t
     }
     if (!g_csrb) {
         DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, CSRB_MAX * CSRB_ENT);
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, O2N_ALIGN_UP(CSRB_BYTES, DK_MEMBLOCK_ALIGNMENT));
         g_csrb = memblock_create(&mm);
         if (!g_csrb) {
             g_csrb_failed = true;
             return;
         }
-        memset(dkMemBlockGetCpuAddr(g_csrb), 0xEE, CSRB_MAX * CSRB_ENT);
+        memset(dkMemBlockGetCpuAddr(g_csrb), 0xEE, CSRB_BYTES);
     }
     g_csrb_pre += pre;
     uint32_t i = g_csrb_n++;
@@ -7696,6 +7700,18 @@ static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t
         dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
     }
     DkGpuAddr at = dkMemBlockGetGpuAddr(g_csrb) + (DkGpuAddr)i * CSRB_ENT;
+    if (i == 0) {
+        /* The first entry: uniform buffers 0 and 1 whole (up to CSRB_UB0 and
+           CSRB_UB1 bytes), after the entries. */
+        for (uint32_t u = 0; u < 2; u++) {
+            const uint64_t *b = q->rs.ubo[5][u];
+            uint32_t cap = u ? CSRB_UB1 : CSRB_UB0;
+            if (b[0] && b[1]) {
+                dkCmdBufCopyBuffer(cb, b[0], dkMemBlockGetGpuAddr(g_csrb) + CSRB_UB_AT + u * CSRB_UB0,
+                                   b[1] < cap ? (uint32_t)b[1] : cap);
+            }
+        }
+    }
     for (uint32_t s = 0; s < 32; s++) {
         const uint64_t *b = s < 16 ? q->rs.ssbo[5][s] : q->rs.ubo[5][s - 16];
         if (!b[0] || !b[1]) {
@@ -7774,6 +7790,21 @@ static void csrb_log(void)
     }
     const uint8_t *base = dkMemBlockGetCpuAddr(g_csrb);
     csrb_ptrs(base);
+    if (g_csrb_n) {
+        const CsrbEnt *e = &g_csrb_ent[0];
+        for (uint32_t u = 0; u < 2; u++) {
+            uint64_t sz = e->size[16 + u];
+            uint32_t cap = u ? CSRB_UB1 : CSRB_UB0;
+            uint32_t n = sz < cap ? (uint32_t)sz : cap;
+            for (uint32_t off = 0; off + 64 <= n; off += 64) {
+                const uint32_t *w = (const uint32_t *)(base + CSRB_UB_AT + u * CSRB_UB0 + off);
+                O2N_INFO("NVN cs rb 0 ub%u whole +0x%03x: %08x %08x %08x %08x %08x %08x %08x %08x %08x "
+                         "%08x %08x %08x %08x %08x %08x %08x",
+                         u, off, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10],
+                         w[11], w[12], w[13], w[14], w[15]);
+            }
+        }
+    }
     for (uint32_t i = 0; i < g_csrb_n; i++) {
         const CsrbEnt *e = &g_csrb_ent[i];
         O2N_INFO("NVN cs rb %u: q%u shader %016lx, groups %s%u %u %u, %s", i, e->q,

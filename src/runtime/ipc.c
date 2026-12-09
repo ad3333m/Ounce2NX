@@ -223,7 +223,7 @@ typedef struct {
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_BSD };
+enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_BSD, SESS_HID };
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
@@ -2005,6 +2005,36 @@ static void pl_entry(uint8_t *e, uint32_t type, uint32_t offset, uint32_t size)
     o2n_wr32(e + 8, size);
 }
 
+/* hid command 220, which the Switch 2 SDK sends when Zelda plays the ocarina
+   (a vibration call, by the commands around it): a Switch 1's hid closed
+   the game's session at its first one, the next vibration command then got
+   "session closed" and the game aborted with 2011-0301 (EVT74). Answered
+   here with success and no output; the request's first argument bytes are
+   logged once, to tell what it was. */
+static bool hid_command(O2nIpcCall *c, void *msg, size_t cap)
+{
+    if (c->req.cmd != 220) {
+        return false;
+    }
+    if (!write_plain_reply(msg, cap, 0, NULL, 0, NULL, 0)) {
+        return false;
+    }
+    if (first_seen(O2N_IF_NONE, 220, 9)) {
+        char words[8 * 9 + 1];
+        size_t at = 0, n = c->req.payload ? c->req.payload_size : 0;
+        words[0] = 0;
+        for (size_t i = 0; i + 4 <= n && i < 32; i += 4) {
+            o2n_snprintf(words + at, sizeof(words) - at, " %08x", o2n_rd32(c->req.payload + i));
+            at += 9;
+        }
+        O2N_INFO("ipc %s command 220 (Switch 2 only; a Switch 1's hid closes the session at it): "
+                 "answered here with success, nothing sent; its arguments:%s",
+                 c->name, words[0] ? words : " none");
+    }
+    c->local = true;
+    return true;
+}
+
 static bool pl_command(O2nIpcCall *c, void *msg, size_t cap)
 {
     uint32_t cmd = c->req.cmd;
@@ -2503,6 +2533,9 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     if (kind == SESS_PL && !c->req.control && !c->req.domain && c->req.cmd >= 2000) {
         return pl_command(c, msg, cap);
     }
+    if (kind == SESS_HID && !c->req.control && !c->req.domain && c->req.cmd == 220) {
+        return hid_command(c, msg, cap);
+    }
     if (kind == SESS_AUD) {
         if (c->req.control) {
             if (c->req.cmd == 0 && first_seen(O2N_IF_NONE, 0, 6)) {
@@ -2730,6 +2763,8 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
             } else if (o2n_strcmp(c->sm_name, "bsd:s") == 0 ||
                        o2n_strcmp(c->sm_name, "bsd:u") == 0) {
                 sess_set_kind(h, SESS_BSD);
+            } else if (o2n_strcmp(c->sm_name, "hid") == 0) {
+                sess_set_kind(h, SESS_HID);
             }
         } else if (!resp.domain) {
             char sub[O2N_IPC_NAME_MAX];

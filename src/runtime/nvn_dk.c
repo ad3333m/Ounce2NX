@@ -7600,6 +7600,7 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
 
 static DkShader g_meshfix;
 static uint8_t g_meshfix_state; /* 0 not made yet, 1 ready, 2 failed */
+static uint64_t g_pass_first; /* the pass summaries' start (below, pass_frame) */
 static uint64_t g_mesh_draws, g_mesh_ind, g_mesh_skipped;
 static uint32_t g_mesh_logged, g_mesh_skip_logged;
 
@@ -7857,6 +7858,16 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     q->draws++;
     g_mesh_draws++;
     g_mesh_ind += r->ind != 0;
+    if (g_mesh_draws == 1 && !g_pass_first && g_o2n_gfx.diagnostics && g_presents_seen > 300) {
+        /* A game that never registers an image (Zelda) starts its 3D world
+           with its first mesh draw: the pass summary, readback and screen
+           dump that come 300 and 301 presents after the start run 30
+           presents (a second) after this draw. */
+        g_pass_first = g_presents_seen - 270;
+        O2N_INFO("NVN: no image registered yet: the first mesh draw (present %lu) starts the pass "
+                 "diagnostics; their readback is after present %lu",
+                 (unsigned long)g_presents_seen, (unsigned long)(g_pass_first + 300));
+    }
     if (g_mesh_logged < 8 || !(g_mesh_draws & (g_mesh_draws - 1))) {
         g_mesh_logged++;
         O2N_INFO("NVN: mesh draw %lu (%lu indirect, %lu skipped): mesh shader %016lx, %s 0x%lx, "

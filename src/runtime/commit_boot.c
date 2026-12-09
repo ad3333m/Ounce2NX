@@ -116,6 +116,12 @@ static bool query(uint64_t addr, MemoryInfo *mi)
    (0x400 bytes) fits the first chunk, which is at least 4 KiB. */
 /* Set by the self-test: a freshly mapped chunk read all zero (o2n/zerofill.h). */
 static bool g_fresh_zero;
+static bool g_pack_off;
+
+void o2n_commit_pack_off(void)
+{
+    g_pack_off = true;
+}
 /* Set by the self-test: o2n_safe_all_zero returns -1 for an unmapped page. */
 static bool g_safe_reads;
 
@@ -307,8 +313,10 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
         }
     }
     /* Packed memory's store, below the side range: the game's alias region
-       ends below it. */
-    if (g_o2n_gate.lazy_side) {
+       ends below it. None with memory_pack = off. */
+    if (g_pack_off) {
+        O2N_INFO("memory packing: off (memory_pack = off): cold memory is never packed");
+    } else if (g_o2n_gate.lazy_side) {
         uint64_t st = g_o2n_gate.lazy_side - O2N_PACK_STORE_SIZE;
         if (st > alias && query(st, &mi) && mi.type == MemType_Unmapped &&
             mi.addr + mi.size >= g_o2n_gate.lazy_side) {

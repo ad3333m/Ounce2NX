@@ -14,6 +14,10 @@
    then gets the real heap. */
 bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift);
 
+/* memory_pack = off (o2n/config.h): before o2n_commit_start, no store is
+   reserved for packed memory, so nothing is ever packed. */
+void o2n_commit_pack_off(void);
+
 /* One status line (and, if final, the faulting pcs). Nothing if lazy memory
    is off. */
 void o2n_commit_log_status(bool final);

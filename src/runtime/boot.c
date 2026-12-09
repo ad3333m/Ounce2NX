@@ -1469,6 +1469,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_pool_parts must be a size in MiB, 16 to 4096", O2N_GAME_INFO_NAME,
              gi->pool_parts_bad_line);
     }
+    if (gi->memory_pack_bad_line) {
+        FAIL("%s line %u: memory_pack must be on or off", O2N_GAME_INFO_NAME,
+             gi->memory_pack_bad_line);
+    }
     if (gi->shader_swap_bad_line) {
         FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
              "declared above, two different keys of 16 hex digits, at most %u lines)",
@@ -2299,6 +2303,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         uint32_t shift = 10;
         while ((1u << (shift - 10)) < gi->lazy_chunk_kib) {
             shift++;
+        }
+        if (gi->memory_pack_off) {
+            o2n_commit_pack_off();
         }
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");

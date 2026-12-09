@@ -11839,6 +11839,7 @@ static uint64_t g_split_lists_un; /* the part of them in submits of frames not s
    many, their replay's ticks and records (all queues). */
 static struct {
     uint64_t n, ticks, recs;
+    uint64_t ringwait; /* of the ticks, waits for a command ring slice */
 } g_rp[2];
 
 static bool fp_split_end(NvnQueueHost *q);
@@ -13236,11 +13237,28 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
 }
 
+/* Replay CPU time by record kind (all queues, service thread only), for the
+   frame pacing summary: a scene where each record took 8 to 14 us against
+   0.4 to 0.8 in menus, the service thread the bottleneck, and nothing said
+   which records. Two counter reads a record (about 50 ns each at 19.2 MHz,
+   so records shorter than a tick count as 0 or 1). [OP_COUNT]: kinds out of
+   range. */
+static uint64_t g_rk_ticks[OP_COUNT + 1], g_rk_n[OP_COUNT + 1];
+
+static void replay_rec_timed(void *ctx, uint32_t op, const void *pl, uint32_t size)
+{
+    const uint64_t t0 = armGetSystemTick();
+    replay_rec(ctx, op, pl, size);
+    const uint32_t k = op < OP_COUNT ? op : OP_COUNT;
+    g_rk_ticks[k] += armGetSystemTick() - t0;
+    g_rk_n[k]++;
+}
+
 /* The records of the list at handle, replayed on queue q. */
 static __attribute__((noinline)) void replay_list(NvnQueueHost *q, uint64_t handle,
                                                   O2nNvnWalk *w)
 {
-    o2n_nvn_cmd_walk_inline(handle, replay_rec, q, w);
+    o2n_nvn_cmd_walk_inline(handle, replay_rec_timed, q, w);
 }
 
 static bool fp_mark(NvnQueueHost *q, uint32_t kind);
@@ -13274,7 +13292,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     g_split[slot - 1].n = 0;
     g_split[slot - 1].on = true;
     g_split[slot - 1].timed = timed;
-    const uint64_t rp_t0 = armGetSystemTick(), rp_r0 = q->records;
+    const uint64_t rp_t0 = armGetSystemTick(), rp_r0 = q->records, rp_w0 = g_ringwait_ticks;
     for (uint32_t i = 0; i < n; i++) {
         O2nNvnWalk w;
         replay_list(q, handles[i], &w);
@@ -13288,6 +13306,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
         g_rp[un].n++;
         g_rp[un].ticks += armGetSystemTick() - rp_t0;
         g_rp[un].recs += q->records - rp_r0;
+        g_rp[un].ringwait += g_ringwait_ticks - rp_w0;
     }
     g_split[slot - 1].on = false;
     if (g_split[slot - 1].timed) {
@@ -16149,6 +16168,53 @@ static void fp_window_log(void)
                       (unsigned long)(rv[1][2] / nf),
                       (unsigned long)(rv[1][2] ? rv[1][1] * 625 / 12 / rv[1][2] : 0),
                       X10(ps * 10 / nf), X10(pw * 10 / nf));
+        /* The replay by record kind, most first, and its waits for ring
+           slices (replay_rec_timed). */
+        {
+            static uint64_t rk0[OP_COUNT + 1], rkn0[OP_COUNT + 1], rw0[2];
+            uint64_t dt[OP_COUNT + 1], dn[OP_COUNT + 1], all = 0;
+            for (uint32_t k = 0; k <= OP_COUNT; k++) {
+                dt[k] = g_rk_ticks[k] - rk0[k];
+                dn[k] = g_rk_n[k] - rkn0[k];
+                rk0[k] = g_rk_ticks[k];
+                rkn0[k] = g_rk_n[k];
+                all += dt[k];
+            }
+            uint64_t rw = (g_rp[0].ringwait - rw0[0]) + (g_rp[1].ringwait - rw0[1]);
+            rw0[0] = g_rp[0].ringwait;
+            rw0[1] = g_rp[1].ringwait;
+            char line[O2N_LOG_LONG_MAX - 120];
+            size_t at = 0;
+            line[0] = 0;
+            for (uint32_t i = 0; i < 10; i++) {
+                uint32_t best = OP_COUNT + 1;
+                for (uint32_t k = 0; k <= OP_COUNT; k++) {
+                    if (dt[k] && (best > OP_COUNT || dt[k] > dt[best])) {
+                        best = k;
+                    }
+                }
+                if (best > OP_COUNT) {
+                    break;
+                }
+                const char *name = best < OP_COUNT && k_op_name[best] ? k_op_name[best] : "?";
+                uint64_t ms10 = dt[best] / 1920 / nf, each = dn[best] ? dt[best] * 625 / 12 / dn[best] : 0;
+                int w = snprintf(line + at, sizeof(line) - at, "%s%s %lu.%lu ms (%lu a frame, %lu ns each)",
+                                 at ? "; " : "", name, (unsigned long)(ms10 / 10),
+                                 (unsigned long)(ms10 % 10), (unsigned long)(dn[best] / nf),
+                                 (unsigned long)each);
+                if (w < 0 || (size_t)w >= sizeof(line) - at) {
+                    line[at] = 0;
+                    break;
+                }
+                at += (size_t)w;
+                dt[best] = 0;
+            }
+            uint64_t all10 = all / 1920 / nf, rw10 = rw / 1920 / nf;
+            O2N_INFO_LONG("frame pacing: replay by record kind, ms a frame (%lu.%lu in all, %lu.%lu of "
+                          "it waiting for command ring slices), most first: %s",
+                          (unsigned long)(all10 / 10), (unsigned long)(all10 % 10),
+                          (unsigned long)(rw10 / 10), (unsigned long)(rw10 % 10), line);
+        }
 #undef X10
         uint64_t gs = g_fp.w.gap_n ? fp_gpu_x10(g_fp.w.gap_split / g_fp.w.gap_n) : 0;
         uint64_t gsu = g_fp.w.gap_n ? fp_gpu_x10(g_fp.w.gap_split_un / g_fp.w.gap_n) : 0;

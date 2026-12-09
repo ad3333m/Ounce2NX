@@ -10620,6 +10620,57 @@ static void pass_ids(uint32_t *ids, uint32_t *count, const uint64_t *handles, ui
 
 static uint64_t cs_key(const NvnReplayState *rs);
 
+/* The depth pyramids the culling dispatches sample (compute texture slots 8
+   and 10), read back at the dispatch itself: the async compute queue's one
+   pass is its last, which the pass readback leaves out. Once a texture a
+   readback frame. */
+static uint32_t g_cull_rb_ids[8], g_cull_rb_n;
+static uint64_t g_cull_rb_frame = ~0ull;
+
+static void cull_tex_rb(uint32_t qi)
+{
+    NvnQueueHost *q = &g_nvn.queues[qi];
+    if (g_rb_state != 1 || !q->cb) {
+        return;
+    }
+    if (g_cull_rb_frame != g_rb_frame) {
+        g_cull_rb_frame = g_rb_frame;
+        g_cull_rb_n = 0;
+    }
+    static const uint32_t slots[2] = {8, 10};
+    bool barrier = false;
+    for (uint32_t s = 0; s < 2; s++) {
+        uint32_t id = (uint32_t)(q->rs.tex[5][slots[s]] & 0xFFFFFu);
+        bool seen = !id;
+        for (uint32_t j = 0; j < g_cull_rb_n && !seen; j++) {
+            seen = g_cull_rb_ids[j] == id;
+        }
+        if (seen || g_cull_rb_n >= 8) {
+            continue;
+        }
+        g_cull_rb_ids[g_cull_rb_n++] = id;
+        const NvnRegEntry *e = nvn_reg_find(false, id);
+        if (!e) {
+            O2N_INFO("NVN cull rb q%u: texture %u at compute slot %u is not registered", qi + 1,
+                     id, slots[s]);
+            continue;
+        }
+        if (!barrier) {
+            dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+            barrier = true;
+        }
+        RecTarget rt = {e->slot, 0, e->view};
+        if (rb_target(q, qi, 900 + slots[s], &rt, false, 0, 0)) {
+            g_rb_ent[g_rb_n - 1].kind = RB_INPUT;
+            O2N_INFO("NVN cull rb q%u: texture %u (compute slot %u) read back as pass %u", qi + 1,
+                     id, slots[s], 900 + slots[s]);
+        } else {
+            O2N_INFO("NVN cull rb q%u: texture %u (compute slot %u) could not be read back", qi + 1,
+                     id, slots[s]);
+        }
+    }
+}
+
 /* On a pass summary frame: one line a dispatch (at most PASS_DISP_MAX in
    the run), its compute shader, workgroups, the enables that may leave it
    out and its storage buffers (to find what writes the mesh draws'
@@ -10758,6 +10809,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         /* All 16 texture slots: the culling dispatches sample their depth
            pyramids at slots 8 and 10. */
         pass_ids(p->tin_id, &p->ntin, q->rs.tex[5], 16);
+        cull_tex_rb(qi);
         if (g_pass_disp_lines <= PASS_DISP_MAX && !g_tex_lines_done) {
             char t[200];
             size_t len = 0;

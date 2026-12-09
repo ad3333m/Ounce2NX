@@ -18149,19 +18149,28 @@ static uint64_t hw_mapped(uint64_t lo, uint64_t hi)
     }
     return got;
 }
-enum { HW_MAX = 512 };
+/* Breadth first, so every heap near the root is found before the cap: the
+   game makes thousands of small heaps deep down (one per actor), and a walk
+   depth first filled the table with them (EVT75: 512 found, the cap, and
+   1168 MiB of ModuleSystem in no heap found, its later children never read). */
+enum { HW_MAX = 8192 };
 typedef struct {
     uint64_t obj, start, size, mapped;
     int parent, depth;
     char name[40];
 } HwHeap;
 static HwHeap g_hw[HW_MAX];
-static int g_hwn;
+static uint64_t g_hw_own[HW_MAX];
+static int g_hwn, g_hw_capped;
 static uint64_t g_hw_main, g_hw_slot29;
 static int hw_add(uint64_t obj, int parent, int depth)
 {
     uint64_t vt, slot, start, size, namep;
-    if (g_hwn >= HW_MAX || depth > 8 || !hw_rd64(obj, &vt) || !hw_rd64(vt + 232, &slot) ||
+    if (g_hwn >= HW_MAX) {
+        g_hw_capped++;
+        return -1;
+    }
+    if (depth > 8 || !hw_rd64(obj, &vt) || !hw_rd64(vt + 232, &slot) ||
         slot != g_hw_slot29 || !hw_rd64(obj + 40, &start) || !hw_rd64(obj + 48, &size)) {
         return -1;
     }
@@ -18194,22 +18203,42 @@ static int hw_add(uint64_t obj, int parent, int depth)
             h->name[i] = ch >= 0x20 && ch < 0x7f ? ch : '?';
         }
     }
+    return idx;
+}
+/* Heap idx's children, appended to the table (the table is the queue). */
+static void hw_children(int idx)
+{
+    const uint64_t obj = g_hw[idx].obj;
     uint64_t sentinel = obj + 64, node, off = 0, w;
     if (hw_rd64(obj + 80, &w)) {
         off = w >> 32; /* +84: the node's offset in a child heap */
     }
     if (off > 4096 || !hw_rd64(sentinel + 8, &node)) {
-        return idx;
+        return;
     }
     for (uint32_t k = 0; node != sentinel && node && k < 4096; k++) {
         uint64_t next;
         if (!hw_rd64(node + 8, &next)) {
             break;
         }
-        hw_add(node - off, idx, depth + 1);
+        hw_add(node - off, idx, g_hw[idx].depth + 1);
         node = next;
     }
-    return idx;
+}
+/* Heap idx and its children, depth first, as the tree reads. */
+static void hw_print(int idx)
+{
+    const HwHeap *h = &g_hw[idx];
+    if (h->size >= (8ull << 20) || h->mapped >= (4ull << 20)) {
+        O2N_INFO("memory:   %*s%s: size %lu, mapped %lu, own %lu (at 0x%lx)", h->depth * 2, "",
+                 h->name[0] ? h->name : "(no name)", MIB(h->size), MIB(h->mapped),
+                 MIB(g_hw_own[idx]), (unsigned long)h->start);
+    }
+    for (int i = idx + 1; i < g_hwn; i++) {
+        if (g_hw[i].parent == idx) {
+            hw_print(i);
+        }
+    }
 }
 static void heap_walk_log(void)
 {
@@ -18226,6 +18255,7 @@ static void heap_walk_log(void)
     g_hw_slot29 = main_start + 0x9bfe30;
     g_hw_ok.lo = g_hw_ok.hi = 0;
     g_hwn = 0;
+    g_hw_capped = 0;
     static const uint32_t roots[2] = {0x4e7f400, 0x4e7f430};
     for (int r = 0; r < 2; r++) {
         uint64_t w0, arr;
@@ -18245,30 +18275,29 @@ static void heap_walk_log(void)
         hw_add(vah, -1, 0);
     }
     for (int i = 0; i < g_hwn; i++) {
+        hw_children(i);
+    }
+    for (int i = 0; i < g_hwn; i++) {
         g_hw[i].mapped = hw_mapped(g_hw[i].start, g_hw[i].start + g_hw[i].size);
     }
     /* Own: minus each child's range mapped. */
-    uint64_t own[HW_MAX];
     for (int i = 0; i < g_hwn; i++) {
-        own[i] = g_hw[i].mapped;
+        g_hw_own[i] = g_hw[i].mapped;
     }
     for (int i = 0; i < g_hwn; i++) {
         int p = g_hw[i].parent;
         if (p >= 0) {
-            own[p] = own[p] > g_hw[i].mapped ? own[p] - g_hw[i].mapped : 0;
+            g_hw_own[p] = g_hw_own[p] > g_hw[i].mapped ? g_hw_own[p] - g_hw[i].mapped : 0;
         }
     }
-    O2N_INFO("memory: game heaps: %d found (name, range size, mapped in its range, of that in "
-             "no child heap; MiB)",
-             g_hwn);
+    O2N_INFO("memory: game heaps: %d found, %d more past the table's %d (name, range size, mapped "
+             "in its range, of that in no child heap; MiB; heaps of 8 MiB or more, or with 4 MiB "
+             "or more mapped)",
+             g_hwn, g_hw_capped, (int)HW_MAX);
     for (int i = 0; i < g_hwn; i++) {
-        const HwHeap *h = &g_hw[i];
-        if (h->size < (8ull << 20) && h->mapped < (4ull << 20)) {
-            continue;
+        if (g_hw[i].parent < 0) {
+            hw_print(i);
         }
-        O2N_INFO("memory:   %*s%s: size %lu, mapped %lu, own %lu (at 0x%lx)", h->depth * 2, "",
-                 h->name[0] ? h->name : "(no name)", MIB(h->size), MIB(h->mapped), MIB(own[i]),
-                 (unsigned long)h->start);
     }
 }
 

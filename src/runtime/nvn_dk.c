@@ -6532,6 +6532,8 @@ static void bind_tex(DkCmdBuf cb, StageBinds *want, DkStage st, uint32_t b, DkRe
 /* Immutable compact global-memory tables. A retired snapshot is freed only
  * after its command buffer's fence has completed. The same path serves game
  * queues and the separate large-scratch compute queues. */
+#define LOG_PROBE_BYTES 0x400u
+
 typedef struct GmemSnapshot {
     O2nGmemSnapshot snapshot;
     DkMemBlock mem;
@@ -6652,7 +6654,10 @@ static O2nGmemSnapshot *gmem_snapshot_create(void *ctx, const void *data, uint32
     GmemContext *context = ctx;
     const uint32_t *words = data;
     uint32_t log_offset = O2N_ALIGN_UP(bytes, 0x100);
-    uint32_t log_bytes = ((words[7] + 31) / 32) * 4;
+    /* The row bitmap raw stores mark, and 0x400 bytes past it: a probed
+       shader of the fix pack writes its counters there (EVT94,
+       work/shdbg-make.py). */
+    uint32_t log_bytes = ((words[7] + 31) / 32) * 4 + LOG_PROBE_BYTES;
     DkMemBlockMaker maker;
     dkMemBlockMakerDefaults(&maker, g_nvn.dev, O2N_ALIGN_UP(log_offset + log_bytes, DK_MEMBLOCK_ALIGNMENT));
     maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
@@ -7779,16 +7784,25 @@ static void chase_log(const uint8_t *base)
    them, and the shader's own lookup (LoadMultiRaw: cached row, chunk hint,
    then a binary search) run on both for the addresses it reads. */
 #define MAPCHK_BYTES (O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS * 4u + 0x1000u)
+/* The raw-memory log (row bitmap, then the probe words) copied before and
+   after the culling dispatch, after the table copy. */
+#define MAPCHK_LOG_MAX 0x1000u
+#define MAPCHK_LOG_PRE MAPCHK_BYTES
+#define MAPCHK_LOG_POST (MAPCHK_BYTES + MAPCHK_LOG_MAX)
 static DkMemBlock g_mapchk;
 static uint32_t *g_mapchk_cpu;
 static uint32_t g_mapchk_bytes;
 static bool g_mapchk_failed;
+static DkBufExtents g_mapchk_log;
+static uint64_t g_mapchk_key;
+static bool g_mapchk_post;
 
-static void mapchk_take(DkCmdBuf cb)
+static void mapchk_take(DkCmdBuf cb, uint64_t key)
 {
     if (g_mapchk_failed || g_mapchk_bytes) {
         return;
     }
+    g_mapchk_key = key;
     GmemSnapshot *raw = gmem_table(cb);
     if (!raw || !raw->map.addr || !raw->map.size) {
         O2N_INFO("NVN map check: no raw-memory table for the culling dispatch");
@@ -7797,19 +7811,28 @@ static void mapchk_take(DkCmdBuf cb)
     }
     if (!g_mapchk) {
         DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, O2N_ALIGN_UP(MAPCHK_BYTES, DK_MEMBLOCK_ALIGNMENT));
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev,
+                                O2N_ALIGN_UP(MAPCHK_LOG_POST + MAPCHK_LOG_MAX, DK_MEMBLOCK_ALIGNMENT));
         g_mapchk = memblock_create(&mm);
         g_mapchk_cpu = malloc(MAPCHK_BYTES);
         if (!g_mapchk || !g_mapchk_cpu) {
             g_mapchk_failed = true;
             return;
         }
-        memset(dkMemBlockGetCpuAddr(g_mapchk), 0xEE, MAPCHK_BYTES);
+        memset(dkMemBlockGetCpuAddr(g_mapchk), 0xEE, MAPCHK_LOG_POST + MAPCHK_LOG_MAX);
     }
     uint32_t n = raw->map.size < MAPCHK_BYTES ? raw->map.size : MAPCHK_BYTES;
     memcpy(g_mapchk_cpu, raw->snapshot.data, n);
     g_mapchk_bytes = n;
     dkCmdBufCopyBuffer(cb, raw->map.addr, dkMemBlockGetGpuAddr(g_mapchk), n);
+    g_mapchk_log = raw->log;
+    if (g_mapchk_log.size > MAPCHK_LOG_MAX) {
+        g_mapchk_log.size = MAPCHK_LOG_MAX;
+    }
+    if (g_mapchk_log.addr && g_mapchk_log.size) {
+        dkCmdBufCopyBuffer(cb, g_mapchk_log.addr, dkMemBlockGetGpuAddr(g_mapchk) + MAPCHK_LOG_PRE,
+                           g_mapchk_log.size);
+    }
     O2N_INFO("NVN map check: table at 0x%lx, %u bytes bound (%u bytes of CPU words, %u rows)",
              (unsigned long)raw->map.addr, raw->map.size, raw->snapshot.bytes,
              g_mapchk_cpu[7]);
@@ -7860,6 +7883,68 @@ static void mapchk_one(const uint32_t *g, uint64_t a)
              x[2], x[5], x[4]);
 }
 
+/* After the culling dispatch (its first post readback): the log again. */
+static void mapchk_take_post(DkCmdBuf cb, uint64_t key)
+{
+    if (!g_mapchk_bytes || g_mapchk_post || key != g_mapchk_key || !g_mapchk_log.addr ||
+        !g_mapchk_log.size) {
+        return;
+    }
+    g_mapchk_post = true;
+    dkCmdBufCopyBuffer(cb, g_mapchk_log.addr, dkMemBlockGetGpuAddr(g_mapchk) + MAPCHK_LOG_POST,
+                       g_mapchk_log.size);
+}
+
+/* The rows the dispatch's raw stores marked (bits set after it and not
+   before) and the probe words (work/shdbg-make.py) before and after. */
+static void mapchk_log_probes(const uint32_t *table)
+{
+    if (!g_mapchk_post) {
+        O2N_INFO("NVN probe: no log copy after the culling dispatch");
+        return;
+    }
+    const uint8_t *b = dkMemBlockGetCpuAddr(g_mapchk);
+    const uint32_t *pre = (const uint32_t *)(b + MAPCHK_LOG_PRE);
+    const uint32_t *post = (const uint32_t *)(b + MAPCHK_LOG_POST);
+    uint32_t bitmap = (table[7] + 31) / 32;
+    uint32_t nw = g_mapchk_log.size / 4;
+    uint32_t rows = 0, shown = 0;
+    for (uint32_t w = 0; w < bitmap && w < nw; w++) {
+        uint32_t nb = post[w] & ~pre[w];
+        for (uint32_t k = 0; k < 32; k++) {
+            if (!(nb >> k & 1)) {
+                continue;
+            }
+            uint32_t r = w * 32 + k;
+            rows++;
+            if (shown < 40 && r * 8 + 3 < g_mapchk_bytes / 4) {
+                shown++;
+                const uint32_t *e = table + r * 8;
+                O2N_INFO("NVN probe: the culling dispatch stored to row %u (%08x%08x..%08x%08x)", r,
+                         e[1], e[0], e[3], e[2]);
+            }
+        }
+    }
+    O2N_INFO("NVN probe: %u rows newly marked by the culling dispatch's raw stores (bitmap %u words; "
+             "log %u words)", rows, bitmap, nw);
+    const uint32_t *p0 = pre + bitmap, *p1 = post + bitmap;
+    if (bitmap + 56 > nw) {
+        O2N_INFO("NVN probe: the log has no probe words (the runtime's log is too short)");
+        return;
+    }
+    O2N_INFO("NVN probe: threads in main %u (before %u); returns 1-11: %u %u %u %u %u %u %u %u %u %u %u",
+             p1[0] - p0[0], p0[0], p1[1] - p0[1], p1[2] - p0[2], p1[3] - p0[3], p1[4] - p0[4],
+             p1[5] - p0[5], p1[6] - p0[6], p1[7] - p0[7], p1[8] - p0[8], p1[9] - p0[9],
+             p1[10] - p0[10], p1[11] - p0[11]);
+    for (uint32_t c = 0; c < 10; c++) {
+        const uint32_t *q = p1 + 16 + c * 4;
+        O2N_INFO("NVN probe: category %u: count pointer %08x%08x, count read %u, items seen up to %u "
+                 "(before: %08x %08x %u %u)",
+                 c, q[1], q[0], q[2], q[3], p0[16 + c * 4 + 1], p0[16 + c * 4], p0[16 + c * 4 + 2],
+                 p0[16 + c * 4 + 3]);
+    }
+}
+
 static void mapchk_log(void)
 {
     if (!g_mapchk_bytes) {
@@ -7887,6 +7972,7 @@ static void mapchk_log(void)
             mapchk_one(g, g_chase[i].p2);
         }
     }
+    mapchk_log_probes(g);
 }
 
 static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t *g, uint64_t ind,
@@ -7922,11 +8008,12 @@ static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t
     }
     if (!pre) {
         dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        mapchk_take_post(cb, key);
     }
     DkGpuAddr at = dkMemBlockGetGpuAddr(g_csrb) + (DkGpuAddr)i * CSRB_ENT;
     if (i == 0) {
         chase_take(q, cb);
-        mapchk_take(cb);
+        mapchk_take(cb, key);
         /* The first entry: uniform buffers 0 and 1 whole (up to CSRB_UB0 and
            CSRB_UB1 bytes), after the entries. */
         for (uint32_t u = 0; u < 2; u++) {

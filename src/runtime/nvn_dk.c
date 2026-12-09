@@ -522,6 +522,7 @@ void diagAbortWithResult(Result res)
    next flush. The wrap of libnx's submission ioctl (app/Makefile) keeps the
    driver's result; guard_log names it. Only the service thread submits. */
 static uint32_t g_kick_rc, g_kick_entries, g_kick_flags, g_kick_n, g_kick_logged;
+static void gpu_refused_report(uint32_t k);
 
 Result __real_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u32 num_entries,
                                        u32 flags, nvioctl_fence *fence_inout);
@@ -560,6 +561,9 @@ static void guard_log(const char *what)
                 "description %u), %u entries, flags 0x%x; %u refused so far",
                 g_kick_rc, R_MODULE(g_kick_rc), R_DESCRIPTION(g_kick_rc), g_kick_entries,
                 g_kick_flags, k);
+        if (k == 1 || k == 4) {
+            gpu_refused_report(k);
+        }
     }
 }
 
@@ -8511,6 +8515,67 @@ static void mesh_skip(NvnQueueHost *q, const NvnProgHost *p, const char *why)
     }
 }
 
+/* The task trail. EVT96 to EVT98 stopped the GPU at Zelda's first task-fed
+   mesh draw: the GPU driver refused the submissions after it (0xd5c), deko3d
+   saw no channel error, and bounding every loop of the task and mesh shaders
+   (EVT98) did not change it, while EVT78 to EVT95's indirect mesh draws
+   without a task shader ran on. A GPU timestamp after each step of the first
+   TT_DRAWS task-fed draws (their existing barriers order them; no command is
+   added but the reports), read when a submission is refused
+   (gpu_refused_report), names the step the GPU did not get past. */
+#define TT_DRAWS 32u
+#define TT_STEPS 6u
+static const char *const k_tt_step[TT_STEPS] = {"reached",       "task dispatch", "meshfix",
+                                                "mesh dispatch", "pass copy",     "draw"};
+typedef struct {
+    uint64_t value, ts; /* a deko3d counter report: the counter, then the GPU timestamp */
+} TtMark;
+static DkMemBlock g_tt_mb;
+static DkGpuAddr g_tt_gpu;
+static const volatile TtMark *g_tt_cpu;
+static uint8_t g_tt_state; /* 0 not made yet, 1 ready, 2 failed */
+static uint32_t g_tt_n;    /* task-fed draws marked */
+static uint32_t g_tt_copy; /* those the pass diagnostics copied (bits) */
+static uint64_t g_tt_present[TT_DRAWS], g_tt_key[TT_DRAWS];
+
+/* The trail slot of a task-fed draw with task shader key, TT_DRAWS when it
+   is not marked. Service thread. */
+static uint32_t tt_take(uint64_t key)
+{
+    if (!g_tt_state) {
+        g_tt_state = 2;
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, DK_MEMBLOCK_ALIGNMENT);
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        g_tt_mb = memblock_create(&mm);
+        if (!g_tt_mb) {
+            O2N_ERR("NVN: task trail: no memory block for its timestamps; no trail");
+            return TT_DRAWS;
+        }
+        memset(dkMemBlockGetCpuAddr(g_tt_mb), 0, DK_MEMBLOCK_ALIGNMENT);
+        g_tt_cpu = dkMemBlockGetCpuAddr(g_tt_mb);
+        g_tt_gpu = dkMemBlockGetGpuAddr(g_tt_mb);
+        g_tt_state = 1;
+        O2N_INFO("NVN: task trail: a GPU timestamp after each step of the first %u task-fed mesh "
+                 "draws, read if the GPU driver refuses a submission",
+                 TT_DRAWS);
+    }
+    if (g_tt_state != 1 || g_tt_n >= TT_DRAWS) {
+        return TT_DRAWS;
+    }
+    g_tt_present[g_tt_n] = g_presents_seen;
+    g_tt_key[g_tt_n] = key;
+    return g_tt_n++;
+}
+
+static void tt_mark(DkCmdBuf cb, uint32_t d, uint32_t step)
+{
+    if (d < TT_DRAWS) {
+        dkCmdBufReportCounter(cb, DkCounter_Timestamp,
+                              g_tt_gpu + ((DkGpuAddr)d * TT_STEPS + step) * sizeof(TtMark));
+    }
+}
+
 static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
 {
     NvnReplayState *rs = &q->rs;
@@ -8582,6 +8647,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                        : p->mi.verts == 2 ? DkPrimitive_Lines
                                           : DkPrimitive_Triangles;
     draw_pools(q, cb, rs);
+    uint32_t td = ts ? tt_take(ts->key) : TT_DRAWS;
     uint32_t ms_ns = NVN_STAGE_TESS_EVALUATION; /* nvn.c res_stage */
     uint32_t done = 0, total = r->ind ? 1u : r->count;
     bool ok = true;
@@ -8632,6 +8698,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             bpay = (DkBufExtents){tb, nt * tpw * 4u};
             bmap = (DkBufExtents){tb + psz, cap * 8u};
             DkBufExtents btp = {tpar, MESH_PAR};
+            tt_mark(cb, td, 0);
             if (r->ind) {
                 /* The game's record {tasks, first} to the task dispatch. */
                 meshfix_run(cb, r->ind, tpar);
@@ -8654,9 +8721,11 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                 dkCmdBufDispatchCompute(cb, tn, 1, 1);
             }
             dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
+            tt_mark(cb, td, 1);
             /* The mesh workgroups the tasks reserved {count, 0} to the mesh
                dispatch and the draw. */
             meshfix_run(cb, tpar + 48, par);
+            tt_mark(cb, td, 2);
             g_mesh_tasks += r->ind ? 0u : tn;
         } else if (r->ind) {
             /* The game's record {workgroups, first} to the arguments. */
@@ -8685,9 +8754,14 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             dkCmdBufDispatchCompute(cb, n, 1, 1);
         }
         dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+        tt_mark(cb, td, 3);
         if (g_pass_on && !g_mrb_done && g_mrb_n < MRB_MAX && !g_mrb_failed) {
             mrb_copy(cb, ms->key, r, p, cap, par, bvtx, bidx);
+            if (td < TT_DRAWS) {
+                g_tt_copy |= 1u << td;
+            }
         }
+        tt_mark(cb, td, 4);
         /* Its primitives: the pass-through vertex shader and the pixel
            shader. */
         const DkShader *pair[2] = {&vs->shader, ps ? &ps->shader : NULL};
@@ -8708,6 +8782,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         } else {
             dkCmdBufDraw(cb, prim, n * pv, 1, 0, 0);
         }
+        tt_mark(cb, td, 5);
         done += r->ind ? 1u : ts ? tn : n;
     }
     mesh_restore(q);
@@ -18694,6 +18769,89 @@ static void gpu_channel_log(const char *who, DkQueue dq)
     } else if (R_SUCCEEDED(re) && e.type == 4) {
         O2N_ERR("NVN: %s: GPU timeout (a command or shader ran too long)", who);
     }
+}
+
+/* How far the GPU got through the first task-fed mesh draws (tt_take). */
+static void task_trail_log(uint32_t k)
+{
+    if (g_tt_state != 1) {
+        O2N_ERR("NVN: task trail at refused submission %u: %s", k,
+                g_tt_state ? "its block could not be made" : "no task-fed mesh draw yet");
+        return;
+    }
+    uint32_t n = g_tt_n, miss_d = n, miss_s = 0;
+    for (uint32_t d = 0; d < n && miss_d == n; d++) {
+        for (uint32_t s = 0; s < TT_STEPS; s++) {
+            if (!g_tt_cpu[d * TT_STEPS + s].ts) {
+                miss_d = d;
+                miss_s = s;
+                break;
+            }
+        }
+    }
+    if (miss_d == n) {
+        O2N_ERR("NVN: task trail at refused submission %u: the GPU got through all %u task-fed "
+                "mesh draws marked (%lu task-fed draws in all)",
+                k, n, (unsigned long)g_mesh_task_draws);
+    } else {
+        O2N_ERR("NVN: task trail at refused submission %u: the GPU did not get to the end of "
+                "task-fed mesh draw %u's %s step (%u marked, %lu task-fed draws in all)",
+                k, miss_d, k_tt_step[miss_s], n, (unsigned long)g_mesh_task_draws);
+    }
+    for (uint32_t d = 0; d < n; d++) {
+        if (d >= 4 && !(d + 1 >= miss_d && d <= miss_d + 2) && d + 1 != n) {
+            continue;
+        }
+        char line[256];
+        int at = snprintf(line, sizeof(line), "draw %u (present %lu, task shader %016lx%s):", d,
+                          (unsigned long)g_tt_present[d], (unsigned long)g_tt_key[d],
+                          (g_tt_copy >> d) & 1u ? ", pass copy" : "");
+        uint64_t t0 = g_tt_cpu[d * TT_STEPS].ts;
+        for (uint32_t s = 0; s < TT_STEPS && at > 0 && (size_t)at < sizeof(line); s++) {
+            uint64_t t = g_tt_cpu[d * TT_STEPS + s].ts;
+            if (!t) {
+                at += snprintf(line + at, sizeof(line) - (size_t)at, " %s -", k_tt_step[s]);
+            } else {
+                at += snprintf(line + at, sizeof(line) - (size_t)at, " %s +%lu us", k_tt_step[s],
+                               (unsigned long)(t >= t0 ? (t - t0) / 1000u : 0));
+            }
+        }
+        O2N_ERR("NVN: task trail:   %s", line);
+    }
+}
+
+/* At the first and the fourth command submission the GPU driver refused
+   (guard_log; EVT96 to EVT98: result 0xd5c with deko3d seeing no channel
+   error): what each queue's GPU channel recorded, read whether or not
+   deko3d flagged it, and the task trail. Service thread. */
+static void gpu_refused_report(uint32_t k)
+{
+    static const char *const k_type[5] = {"none", "page fault", "method error", "type 3",
+                                          "timeout"};
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        NvnQueueHost *q = &g_nvn.queues[i];
+        if (!q->q) {
+            continue;
+        }
+        NvGpuChannel *ch = (NvGpuChannel *)((uint8_t *)q->q + DK_QUEUE_CHANNEL_OFFSET);
+        if (!ch->base.has_init || !ch->base.fd) {
+            continue;
+        }
+        NvNotification n = {0};
+        NvError e = {0};
+        Result rn = nvioctlChannel_GetErrorNotification(ch->base.fd, &n);
+        Result re = nvioctlChannel_GetErrorInfo(ch->base.fd, &e);
+        O2N_ERR("NVN: refused submission %u: queue %u's GPU channel: notification 0x%x (status "
+                "0x%x, info32 %u, info16 %u), error 0x%x type %u (%s) info %08x %08x %08x %08x",
+                k, i + 1, rn, n.status, n.info32, n.info16, re, e.type,
+                e.type < 5 ? k_type[e.type] : "other", e.info[0], e.info[1], e.info[2], e.info[3]);
+        if (R_SUCCEEDED(re) && (e.type == 1 || e.type == 2 || e.type == 4)) {
+            char who[48];
+            snprintf(who, sizeof(who), "queue %u (refused submission %u)", i + 1, k);
+            gpu_channel_log(who, q->q);
+        }
+    }
+    task_trail_log(k);
 }
 
 static void gpu_error_report(void)

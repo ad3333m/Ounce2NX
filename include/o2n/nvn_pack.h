@@ -114,12 +114,18 @@ typedef struct {
    shader (tools/shaders/o2n_shbuild.py, the extraction's programs.tsv). 0
    in packs written before the field. */
 #define O2N_PACK_GS_PASSTHROUGH 0x01u
+/* O2nPackEntry.flags: an NVN2 mesh shader's compute form
+   (tools/shaders/o2n_mesh.py), with the words of a vertex it writes in
+   mesh_words. Its pass-through vertex shader is the entry of key ^
+   O2N_PACK_MESH_VS_XOR. */
+#define O2N_PACK_MESH 0x02u
+#define O2N_PACK_MESH_VS_XOR 0x6f326e6d65736876ull /* "o2nmeshv" */
 typedef struct {
     uint8_t dk_stage; /* DkStage */
     uint8_t ncbuf, ntex, nimg, nsbuf;
     uint8_t flags;  /* O2N_PACK_* entry flags */
     uint8_t nc2tex; /* bank 2 texture records; 0 in packs written before them */
-    uint8_t reserved;
+    uint8_t mesh_words; /* O2N_PACK_MESH: the words of a vertex; 0 otherwise */
     uint8_t bind[]; /* {binding, slot} pairs, then O2nPackC2Tex records */
 } O2nPackEntry;
 

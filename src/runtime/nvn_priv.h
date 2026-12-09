@@ -97,6 +97,7 @@ enum {
     OP_MULTI_DRAW_COUNT, /* nvnCommandBufferMultiDraw{Arrays,Elements}IndirectCount */
     OP_SEP_TEXTURE, /* nvnCommandBufferBindSeparateTexture(s): RecHandle */
     OP_SEP_SAMPLER, /* nvnCommandBufferBindSeparateSampler(s): RecHandle */
+    OP_MESH_DRAW,   /* NVN2 nvnCommandBufferDrawMeshTasks{,Indirect}: RecMeshDraw */
     OP_COUNT
 };
 
@@ -235,6 +236,13 @@ typedef struct {
     uint64_t addr;
     uint32_t n, reserved;
 } RecPool;
+
+/* An NVN2 mesh draw: count workgroups from first, or (ind != 0) the GPU's
+   {count, first} record at ind (nvn_dk.c mesh_draw). */
+typedef struct {
+    uint32_t first, count;
+    uint64_t ind;
+} RecMeshDraw;
 
 typedef struct {
     uint32_t prim, first, count, base_instance, instances, reserved;
@@ -553,8 +561,21 @@ typedef struct {
        logged that a program needs more than it forwards. */
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
+    /* A mesh shader's compute form (O2N_PACK_MESH, tools/shaders/o2n_mesh.py):
+       never bound as the game's compute shader (nvn_dk.c mesh_draw runs it). */
+    uint8_t mesh;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
+
+/* An NVN2 program with a mesh shader (nvn.c nvnProgramSetShaders, from its
+   control section and hardware header; tools/shaders/o2n_mesh.py reads the
+   same): mesh_i the mesh stage's index + 1 (0: none), task_i the task
+   stage's; its most vertices and primitives a workgroup, vertices a
+   primitive, and words a vertex (the header's enabled outputs). */
+typedef struct {
+    uint8_t mesh_i, task_i, verts, words;
+    uint16_t max_v, max_p;
+} NvnMeshInfo;
 
 typedef struct {
     uint32_t used;
@@ -578,6 +599,10 @@ typedef struct {
     /* With present_gate_keep (nvn_dk.c keep_draw): 0 not looked up since
        the load, 1 a shader of it is listed, 2 none is. Service thread. */
     uint8_t pg_keep;
+    NvnMeshInfo mi;
+    /* The mesh shader's pass-through vertex shader (nvn_dk.c prog_load), and
+       its pixel shader; NULL when it has none. */
+    NvnShader *mesh_vs, *mesh_ps;
 } NvnProgHost;
 
 #define NVN_DIRTY_GFX 1u
@@ -602,6 +627,7 @@ typedef struct {
        program), 0 none. */
     uint32_t gprog[DkStage_MaxGraphics];
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
+    uint32_t mprog;          /* the last program with a mesh shader bound (mesh draws) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
     uint64_t samp_pool[2];   /* a dispatch on the big-scratch queue) */
@@ -683,6 +709,10 @@ typedef struct {
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
+    /* Mesh draws (nvn_dk.c mesh_draw): the queue's ring of mesh outputs, made
+       at its first mesh draw, and the next free byte in it. */
+    DkMemBlock mesh_mem;
+    uint32_t mesh_off;
 } NvnQueueHost;
 
 /* Swapchain images at most: as many as the game's window has textures

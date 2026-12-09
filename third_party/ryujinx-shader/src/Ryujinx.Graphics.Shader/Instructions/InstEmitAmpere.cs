@@ -282,6 +282,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return (24, AStageBlock(context, bank) * 0x100 + offset);
             }
 
+            // Ounce2NX: a task or mesh shader run as compute reads its stage's storage buffer table where compute's is (QueryAmpereStageSsboTable)
+            int stageSsbo = bank == 0 ? context.TranslatorContext.GpuAccessor.QueryAmpereStageSsboTable() : -1;
+
+            if (stageSsbo >= 0 && offset >= stageSsbo && offset < stageSsbo + 0x100)
+            {
+                return (0, 0x310 + (offset - stageSsbo));
+            }
+
             int[] layout = bank == 0 ? context.TranslatorContext.GpuAccessor.QueryAmpereComputeC0Layout() : null;
 
             if (layout == null || layout.Length < 5)

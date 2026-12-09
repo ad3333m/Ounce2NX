@@ -1751,6 +1751,7 @@ static NvnShader *load_shader(uint64_t key)
     s->scratch = scratch;
     s->key = key;
     s->gs_pt = pe->dk_stage == DkStage_Geometry && (pe->flags & O2N_PACK_GS_PASSTHROUGH);
+    s->mesh = pe->dk_stage == DkStage_Compute && (pe->flags & O2N_PACK_MESH) ? pe->mesh_words : 0;
     sh_attrs(s, buf + hdr, dh);
     if (pe->dk_stage != DkStage_Compute && scratch > g_gfx_scratch_max) {
         g_gfx_scratch_max = scratch;
@@ -2153,7 +2154,29 @@ static bool prog_load(NvnProgHost *p)
             return false;
         }
         p->sh[i] = s;
-        mask |= 1u << s->dk_stage;
+        if (s->mesh) {
+            /* The mesh shader's compute form: run by mesh_draw, never bound
+               as a stage; its pass-through vertex shader comes with it. */
+            if (p->mi.mesh_i != i + 1) {
+                O2N_ERR("NVN: mesh shader %016lx: its control section was not read when the "
+                        "program was set; its draws are skipped",
+                        (unsigned long)s->key);
+                continue;
+            }
+            p->mi.words = s->mesh;
+            p->mesh_vs = load_shader(s->key ^ O2N_PACK_MESH_VS_XOR);
+            if (!p->mesh_vs || p->mesh_vs->dk_stage != DkStage_Vertex) {
+                O2N_ERR("NVN: mesh shader %016lx: its pass-through vertex shader %016lx is not "
+                        "in the pack; its draws are skipped",
+                        (unsigned long)s->key, (unsigned long)(s->key ^ O2N_PACK_MESH_VS_XOR));
+                p->mesh_vs = NULL;
+            }
+        } else {
+            mask |= 1u << s->dk_stage;
+        }
+        if (s->dk_stage == DkStage_Fragment) {
+            p->mesh_ps = s;
+        }
         if (reads_bank(s, O2N_PACK_CBUF_OWN) && !c1_upload(s, p->c1[i], p->c1n[i])) {
             if (g_c1_missing++ < 8) {
                 O2N_ERR("NVN: shader %016lx reads its own constants, which were not found "
@@ -5893,6 +5916,11 @@ static uint32_t queue_fini(uint32_t slot)
     if (r->ring) {
         dkMemBlockDestroy(r->ring);
     }
+    if (q->mesh_mem) {
+        dkMemBlockDestroy(q->mesh_mem);
+        q->mesh_mem = NULL;
+        q->mesh_off = 0;
+    }
     if (r->c0) {
         dkMemBlockDestroy(r->c0);
         r->c0 = NULL;
@@ -6800,6 +6828,9 @@ static bool program_raw(const NvnProgHost *program)
     return false;
 }
 
+static bool emit_shader(DkCmdBuf cb, NvnReplayState *rs, NvnShader *s, uint32_t ns,
+                        bool cache, uint32_t qi, GmemSnapshot **rawp, bool *raw_tried);
+
 static bool emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
 {
     GmemSnapshot *raw = NULL;
@@ -6814,19 +6845,34 @@ static bool emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
         }
         NvnShader *s = NULL;
         for (uint32_t i = 0; i < p->n && !s; i++) {
-            if (p->sh[i]->dk_stage == sti) {
+            if (p->sh[i]->dk_stage == sti && !p->sh[i]->mesh) {
                 s = p->sh[i];
             }
         }
         if (!s) {
             continue;
         }
-        DkStage st = (DkStage)s->dk_stage;
         uint32_t ns = 0;
         for (; ns < NVN_STAGES && k_dk_stage[ns] != s->dk_stage; ns++) {
         }
+        if (!emit_shader(cb, rs, s, ns, !compute, qi, &raw, &raw_tried)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The bindings of shader s, from the game's bindings of NVN stage ns (a mesh
+   shader's compute form: the mesh stage's, nvn.c res_stage); through the
+   bind cache when cache is set and the stage is a graphics one. */
+static bool emit_shader(DkCmdBuf cb, NvnReplayState *rs, NvnShader *s, uint32_t ns,
+                        bool cache, uint32_t qi, GmemSnapshot **rawp, bool *raw_tried)
+{
+    GmemSnapshot *raw = *rawp;
+    {
+        DkStage st = (DkStage)s->dk_stage;
         StageBinds want_s, *want = NULL;
-        if (!compute && g_bind_cache && qi < NVN_MAX_QUEUES && st < DkStage_MaxGraphics) {
+        if (cache && g_bind_cache && qi < NVN_MAX_QUEUES && st < DkStage_MaxGraphics) {
             /* Only the masks (not all 688 bytes, for each stage of each
                draw): bc_send reads a slot only where its bit is set. */
             want_s.ubo_m = want_s.sbuf_m = want_s.tex_m = want_s.img_m = 0;
@@ -6867,9 +6913,9 @@ static bool emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
         for (uint32_t k = 0; k < s->nsbuf; k++) {
             uint32_t slot = s->sbuf[k].slot;
             if (slot == O2N_PACK_SBUF_GLOBAL_MAP || slot == O2N_PACK_SBUF_GLOBAL_LOG) {
-                if (!raw_tried) {
-                    raw = gmem_table(cb);
-                    raw_tried = true;
+                if (!*raw_tried) {
+                    raw = *rawp = gmem_table(cb);
+                    *raw_tried = true;
                 }
                 if (!raw) {
                     return false;
@@ -7474,12 +7520,21 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
            draws with no shaders (a GPU exception at the first draw). */
         bool has_cs = false;
         for (uint32_t i = 0; i < p->n; i++) {
-            has_cs |= p->sh[i]->dk_stage == DkStage_Compute;
+            has_cs |= p->sh[i]->dk_stage == DkStage_Compute && !p->sh[i]->mesh;
         }
         mask &= has_cs ? (uint32_t)DkStageFlag_Compute : (uint32_t)DkStageFlag_GraphicsMask;
         ONCE("NVN: a %s program is bound with both compute and graphics stage bits: it takes "
              "its own kind's stages only",
              has_cs ? "compute" : "graphics");
+    }
+    /* NVN2's task and mesh stage bits (0x40, 0x80): the program the next
+       mesh draws run (mesh_draw). A program with a mesh shader takes no
+       compute bind point: its compute form is the mesh's. */
+    if (r->stages & 0xC0u) {
+        rs->mprog = loaded && p->mi.mesh_i ? r->prog : 0;
+    }
+    if (loaded && p->mi.mesh_i) {
+        mask &= ~(uint32_t)DkStageFlag_Compute;
     }
     if (mask & DkStageFlag_Compute) {
         rs->cprog = r->prog;
@@ -7501,6 +7556,9 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
     const DkShader *sh[NVN_STAGES];
     uint32_t n = 0;
     for (uint32_t i = 0; i < p->n; i++) {
+        if (p->sh[i]->mesh) {
+            continue;
+        }
         if (mask & (1u << p->sh[i]->dk_stage)) {
             if (p->sh[i]->scratch > q->scratch) {
                 /* This queue's scratch is too small for it: a compute
@@ -7517,6 +7575,298 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
     }
     if (mask) {
         dkCmdBufBindShaders(q->cb, mask, sh, n);
+    }
+}
+
+/* --- NVN2 mesh draws ----------------------------------------------------------------------
+ *
+ * The Switch 1 GPU has no mesh stage. A mesh shader is translated as a
+ * compute shader (tools/shaders/o2n_mesh.py) whose workgroups write their
+ * vertices and indices out to the queue's mesh ring; a barrier; then a draw
+ * of every workgroup's primitives with a pass-through vertex shader (vertex
+ * i reads index i, then that vertex's words) and the game's pixel shader.
+ * An indirect draw's count is in GPU memory: a small compute shader of the
+ * runtime's (shaders/meshfix_csh.glsl) turns it into the dispatch's and the
+ * draw's indirect arguments. Programs with a task shader are skipped for
+ * now. Unverified on hardware until the first run that logs "mesh draw". */
+#include "meshfix_csh_dksh.h"
+
+#define MESH_RING (8u << 20)   /* a queue's mesh outputs, made at its first mesh draw */
+#define MESH_IND_GROUPS 2048u  /* the most workgroups of one indirect draw */
+#define MESH_PAR 0x100u        /* a draw's parameter block, in the compute ring */
+#define MESH_SB_PARAM 13u      /* tools/shaders/o2n_mesh.py SB_PARAM, SB_VTX, SB_IDX */
+#define MESH_SB_VTX 14u
+#define MESH_SB_IDX 15u
+
+static DkShader g_meshfix;
+static uint8_t g_meshfix_state; /* 0 not made yet, 1 ready, 2 failed */
+static uint64_t g_mesh_draws, g_mesh_ind, g_mesh_skipped;
+static uint32_t g_mesh_logged, g_mesh_skip_logged;
+
+static bool meshfix_ready(void)
+{
+    if (g_meshfix_state) {
+        return g_meshfix_state == 1;
+    }
+    g_meshfix_state = 2;
+    uint32_t h[4] = {0};
+    if (meshfix_csh_dksh_size >= sizeof(h)) {
+        memcpy(h, meshfix_csh_dksh, sizeof(h));
+    }
+    DkMemBlock mb;
+    uint32_t off;
+    if (h[0] != 0x48534B44u || (uint64_t)h[2] + h[3] > meshfix_csh_dksh_size || !h[3] ||
+        !code_alloc(h[3], &mb, &off)) {
+        O2N_ERR("NVN: the indirect mesh draw shader could not be made: such draws are skipped");
+        return false;
+    }
+    memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, meshfix_csh_dksh + h[2], h[3]);
+    DkShaderMaker sm;
+    dkShaderMakerDefaults(&sm, mb, off);
+    sm.control = meshfix_csh_dksh;
+    dkShaderInitialize(&g_meshfix, &sm);
+    if (!dkShaderIsValid(&g_meshfix)) {
+        O2N_ERR("NVN: the indirect mesh draw shader is not valid: such draws are skipped");
+        return false;
+    }
+    g_meshfix_state = 1;
+    return true;
+}
+
+/* size bytes of q's mesh ring (256-byte aligned). When the ring comes round,
+   a full barrier waits for the draws that read its start. */
+static bool mesh_take(NvnQueueHost *q, uint32_t size, DkGpuAddr *at)
+{
+    if (!q->mesh_mem) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, MESH_RING);
+        mm.flags = DkMemBlockFlags_GpuCached;
+        q->mesh_mem = memblock_create(&mm);
+        if (!q->mesh_mem) {
+            ONCE("NVN: the mesh draw ring (%u MiB) failed: mesh draws are skipped", MESH_RING >> 20);
+            return false;
+        }
+        q->mesh_off = 0;
+        O2N_INFO("NVN: queue %u: mesh draw ring, %u MiB", (unsigned)(q - g_nvn.queues) + 1,
+                 MESH_RING >> 20);
+    }
+    size = (size + 0xFFu) & ~0xFFu;
+    if (!size || size > MESH_RING) {
+        return false;
+    }
+    if (q->mesh_off + size > MESH_RING) {
+        dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+        q->mesh_off = 0;
+    }
+    *at = dkMemBlockGetGpuAddr(q->mesh_mem) + q->mesh_off;
+    q->mesh_off += size;
+    return true;
+}
+
+/* A parameter block in the compute ring, its first words from the CPU. */
+static DkGpuAddr mesh_params(DkCmdBuf cb, const uint32_t *w, uint32_t n)
+{
+    if (!g_c0_ring) {
+        return 0;
+    }
+    uint32_t off = cs_ring_take(MESH_PAR);
+    uint8_t *cpu = (uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) + off;
+    memset(cpu, 0, MESH_PAR);
+    memcpy(cpu, w, n * 4);
+    /* The slot may have been read before the ring came round. */
+    dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
+    return dkMemBlockGetGpuAddr(g_c0_ring) + off;
+}
+
+/* The non-mesh shader of program slot for deko3d stage st, NULL none. */
+static NvnShader *mesh_stage_shader(uint32_t slot, uint32_t st)
+{
+    NvnProgHost *p = nvn_prog_host(slot);
+    if (!p || p->state != 1) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < p->n; i++) {
+        if (p->sh[i]->dk_stage == st && !p->sh[i]->mesh) {
+            return p->sh[i];
+        }
+    }
+    return NULL;
+}
+
+/* After a mesh draw: the game's bound shaders again, and all bindings sent
+   anew at the next draw and dispatch. */
+static void mesh_restore(NvnQueueHost *q)
+{
+    NvnReplayState *rs = &q->rs;
+    const DkShader *sh[DkStage_MaxGraphics];
+    uint32_t n = 0;
+    for (uint32_t st = 0; st < DkStage_MaxGraphics; st++) {
+        NvnShader *s = rs->gover[st] ? NULL : mesh_stage_shader(rs->gprog[st], st);
+        if (s) {
+            sh[n++] = &s->shader;
+        }
+    }
+    dkCmdBufBindShaders(q->cb, DkStageFlag_GraphicsMask, sh, n);
+    NvnShader *cs = mesh_stage_shader(rs->cprog, DkStage_Compute);
+    if (cs && cs->scratch <= q->scratch) {
+        const DkShader *c = &cs->shader;
+        dkCmdBufBindShaders(q->cb, DkStageFlag_Compute, &c, 1);
+    }
+    rs->dirty |= NVN_DIRTY_GFX | NVN_DIRTY_COMPUTE;
+}
+
+static void mesh_skip(NvnQueueHost *q, const NvnProgHost *p, const char *why)
+{
+    q->skipped_draws++;
+    g_mesh_skipped++;
+    if (g_mesh_skip_logged < 16) {
+        g_mesh_skip_logged++;
+        O2N_INFO("NVN: mesh draw skipped (program with mesh shader %016lx): %s (%u of at most "
+                 "16 logged)",
+                 (unsigned long)(p && p->mi.mesh_i ? p->key[p->mi.mesh_i - 1] : 0), why,
+                 g_mesh_skip_logged);
+    }
+}
+
+static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
+{
+    NvnReplayState *rs = &q->rs;
+    DkCmdBuf cb = q->cb;
+    uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (!r->ind && !r->count) {
+        return;
+    }
+    NvnProgHost *p = nvn_prog_host(rs->mprog);
+    if (!p || p->state != 1 || !p->mi.mesh_i) {
+        mesh_skip(q, p, "no program with a mesh shader is bound");
+        return;
+    }
+    if (p->mi.task_i) {
+        mesh_skip(q, p, "its program has a task shader (not done yet)");
+        return;
+    }
+    NvnShader *ms = p->sh[p->mi.mesh_i - 1];
+    NvnShader *vs = p->mesh_vs;
+    if (!ms->mesh || !vs) {
+        mesh_skip(q, p, "its compute form or pass-through vertex shader is not in the pack");
+        return;
+    }
+    /* The pixel shader bound at the fragment stage (the mesh program's own,
+       or another program's); none: a draw with no colour output. */
+    NvnShader *ps = rs->gover[DkStage_Fragment]
+                        ? NULL
+                        : mesh_stage_shader(rs->gprog[DkStage_Fragment], DkStage_Fragment);
+    if (ms->scratch > q->scratch || vs->scratch > q->scratch || (ps && ps->scratch > q->scratch)) {
+        mesh_skip(q, p, "it needs more shader scratch than the queue has");
+        return;
+    }
+    if (r->ind && !meshfix_ready()) {
+        mesh_skip(q, p, "no indirect mesh draw shader");
+        return;
+    }
+    uint32_t nw = p->mi.words, mv = p->mi.max_v, pv = (uint32_t)p->mi.max_p * p->mi.verts;
+    if (!nw || !mv || !pv) {
+        mesh_skip(q, p, "its control section gives no vertices or primitives");
+        return;
+    }
+    uint32_t vper = mv * nw * 4u, iper = pv * 4u;
+    uint32_t cap = (MESH_RING / 2u) / (vper + iper);
+    if (r->ind && cap > MESH_IND_GROUPS) {
+        cap = MESH_IND_GROUPS;
+    }
+    if (!cap) {
+        mesh_skip(q, p, "one workgroup's outputs do not fit the ring");
+        return;
+    }
+    DkPrimitive prim = p->mi.verts == 1   ? DkPrimitive_Points
+                       : p->mi.verts == 2 ? DkPrimitive_Lines
+                                          : DkPrimitive_Triangles;
+    draw_pools(q, cb, rs);
+    uint32_t ms_ns = NVN_STAGE_TESS_EVALUATION; /* nvn.c res_stage */
+    uint32_t done = 0, total = r->ind ? 1u : r->count;
+    bool ok = true;
+    while (ok && done < total) {
+        uint32_t n = r->ind ? cap : (total - done < cap ? total - done : cap);
+        uint32_t w[4] = {r->ind ? 0u : r->first + done, pv, cap, n};
+        DkGpuAddr par = mesh_params(cb, w, 4);
+        uint32_t vsz = (n * vper + 0xFFu) & ~0xFFu;
+        DkGpuAddr out;
+        if (!par || !mesh_take(q, vsz + n * iper, &out)) {
+            mesh_skip(q, p, "no room for its parameters or outputs");
+            ok = false;
+            break;
+        }
+        DkBufExtents bpar = {par, MESH_PAR}, bvtx = {out, n * vper}, bidx = {out + vsz, n * iper};
+        if (r->ind) {
+            /* The game's record {workgroups, first} to the arguments. */
+            const DkShader *f = &g_meshfix;
+            dkCmdBufBindShaders(cb, DkStageFlag_Compute, &f, 1);
+            DkBufExtents rec[2] = {{r->ind, 8}, bpar};
+            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, 0, rec, 2);
+            dkCmdBufDispatchCompute(cb, 1, 1, 1);
+            dkCmdBufBarrier(cb, DkBarrier_Full,
+                            DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
+        }
+        /* The mesh shader's workgroups. */
+        const DkShader *c = &ms->shader;
+        dkCmdBufBindShaders(cb, DkStageFlag_Compute, &c, 1);
+        uint32_t groups[3] = {n, 1, 1};
+        c0_cs_groups(ms, groups);
+        GmemSnapshot *raw = NULL;
+        bool raw_tried = false;
+        if (!emit_shader(cb, rs, ms, ms_ns, false, qi, &raw, &raw_tried)) {
+            mesh_skip(q, p, "its bindings could not be made");
+            ok = false;
+            break;
+        }
+        dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &bpar, 1);
+        dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_VTX, &bvtx, 1);
+        dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_IDX, &bidx, 1);
+        if (r->ind) {
+            dkCmdBufDispatchComputeIndirect(cb, par + 16);
+        } else {
+            dkCmdBufDispatchCompute(cb, n, 1, 1);
+        }
+        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+        /* Its primitives: the pass-through vertex shader and the pixel
+           shader. */
+        const DkShader *pair[2] = {&vs->shader, ps ? &ps->shader : NULL};
+        dkCmdBufBindShaders(cb, DkStageFlag_GraphicsMask, pair, ps ? 2 : 1);
+        if (!emit_shader(cb, rs, vs, NVN_STAGE_VERTEX, true, qi, &raw, &raw_tried) ||
+            (ps && !emit_shader(cb, rs, ps, NVN_STAGE_FRAGMENT, true, qi, &raw, &raw_tried))) {
+            mesh_skip(q, p, "its pixel shader's bindings could not be made");
+            ok = false;
+            break;
+        }
+        DkBufExtents vb[2] = {bvtx, bidx};
+        dkCmdBufBindStorageBuffers(cb, DkStage_Vertex, MESH_SB_VTX, vb, 2);
+        if (qi < NVN_MAX_QUEUES) {
+            g_bc[qi][DkStage_Vertex].sbuf_m &= ~(3u << MESH_SB_VTX);
+        }
+        if (r->ind) {
+            dkCmdBufDrawIndirect(cb, prim, par + 32);
+        } else {
+            dkCmdBufDraw(cb, prim, n * pv, 1, 0, 0);
+        }
+        done += r->ind ? 1u : n;
+    }
+    mesh_restore(q);
+    if (!ok) {
+        return;
+    }
+    q->draws++;
+    g_mesh_draws++;
+    g_mesh_ind += r->ind != 0;
+    if (g_mesh_logged < 8 || !(g_mesh_draws & (g_mesh_draws - 1))) {
+        g_mesh_logged++;
+        O2N_INFO("NVN: mesh draw %lu (%lu indirect, %lu skipped): mesh shader %016lx, %s 0x%lx, "
+                 "%u vertices of %u words and %u primitives of %u vertices a workgroup, room "
+                 "for %u",
+                 (unsigned long)g_mesh_draws, (unsigned long)g_mesh_ind,
+                 (unsigned long)g_mesh_skipped, (unsigned long)ms->key,
+                 r->ind ? "indirect, record at" : "workgroups",
+                 (unsigned long)(r->ind ? r->ind : r->count), mv, nw, (unsigned)p->mi.max_p,
+                 (unsigned)p->mi.verts, cap);
     }
 }
 
@@ -7774,6 +8124,7 @@ static const char *const k_op_name[OP_COUNT] = {
     [OP_EVENT] = "event",                   [OP_CLEAR_BUF] = "clear buffer",
     [OP_MULTI_DRAW_COUNT] = "DRAW indirect count",
     [OP_SEP_TEXTURE] = "separate texture",  [OP_SEP_SAMPLER] = "separate sampler",
+    [OP_MESH_DRAW] = "DRAW mesh",
 };
 
 /* The CPU address of a GPU address: a pool's whole block, or one of its
@@ -12785,6 +13136,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         break;
     }
+    case OP_MESH_DRAW:
+        mesh_draw(q, pl);
+        break;
     case OP_DRAW_IDX_INDIRECT: {
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {

@@ -67,6 +67,15 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Ounce2NX: a task or mesh shader translated as compute: the byte offset in c[0] of its stage's storage buffer table (0x670 task, 0x770 mesh), whose reads go
+        /// to compute's table (0x310) instead, where the host puts that stage's storage buffers; -1 for other shaders.
+        /// </summary>
+        int QueryAmpereStageSsboTable()
+        {
+            return -1;
+        }
+
+        /// <summary>
         /// Gets a span of the specified memory location, containing shader code.
         /// </summary>
         /// <param name="address">GPU virtual address of the data</param>

@@ -64,6 +64,10 @@ sealed class Accessor : IGpuAccessor
         return 0;
     }
     public int[] QueryAmpereComputeC0Layout() => _job["nvn2_cs"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;
+    // Task and mesh shaders, translated as compute (tools/shaders/o2n_mesh.py): job "stage_memory", the shared memory offsets of their stage memory, and
+    // "c0_ssbo", the byte offset of their storage buffer table in bank 0 (0x670 task, 0x770 mesh), read where compute reads its own (0x310).
+    public int[] QueryAmpereStageMemory() => _job["stage_memory"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;
+    public int QueryAmpereStageSsboTable() => _job["c0_ssbo"] is JsonNode n ? (int)n : -1;
     public int QueryAmpereStageBank() => _job["stage_bank"] is JsonNode b ? (int)b : -1;
 
     public bool QueryHostSupportsBgraFormat() => H("QueryHostSupportsBgraFormat", true);
@@ -173,6 +177,7 @@ static class Program
     static ShaderStage StageOf(string s) => s switch
     {
         "vs" => ShaderStage.Vertex, "ps" => ShaderStage.Fragment, "cs" => ShaderStage.Compute,
+        "ms" or "ts" => ShaderStage.Compute,
         "gs" => ShaderStage.Geometry, "hs" => ShaderStage.TessellationControl,
         "ds" => ShaderStage.TessellationEvaluation, _ => throw new ArgumentException(s),
     };
@@ -197,7 +202,7 @@ static class Program
             {
                 byte[] code = File.ReadAllBytes((string)job["code"]);
                 var acc = new Accessor(code, job, host) { Glsl = glsl };
-                var flags = TranslationFlags.Ampere | (stage == "cs" ? TranslationFlags.Compute : 0) |
+                var flags = TranslationFlags.Ampere | (StageOf(stage) == ShaderStage.Compute ? TranslationFlags.Compute : 0) |
                             (Environment.GetEnvironmentVariable("O2N_DEBUGMODE") == "1" ? TranslationFlags.DebugMode : 0);
                 var opts = new TranslationOptions(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv,
                                                   glsl ? TargetApi.OpenGL : TargetApi.Vulkan, flags);

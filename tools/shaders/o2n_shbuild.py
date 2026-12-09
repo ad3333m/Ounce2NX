@@ -540,12 +540,16 @@ def build_swaps(opts, jobs, comp, fails):
 
 # --- jobs --------------------------------------------------------------------------
 
+MESH_STAGES = ("ts", "ms")  # task and mesh shaders: tools/shaders/o2n_mesh.py and o2n_meshbuild.py build them
+
+
 def load_extract(d):
+    """The extraction's shaders but its task and mesh ones, which need the mesh build."""
     rows = {}
     with open(os.path.join(d, "shaders.tsv")) as f:
         for line in f:
             p = line.rstrip("\n").split("\t")
-            if p[0] == "key" or len(p) < 6:
+            if p[0] == "key" or len(p) < 6 or p[1] in MESH_STAGES:
                 continue
             rows[p[0]] = (p[1], p[2], int(p[3]), int(p[4]), int(p[5]))
     return rows

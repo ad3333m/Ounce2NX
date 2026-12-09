@@ -564,6 +564,9 @@ typedef struct {
     /* A mesh shader's compute form (O2N_PACK_MESH, tools/shaders/o2n_mesh.py):
        never bound as the game's compute shader (nvn_dk.c mesh_draw runs it). */
     uint8_t mesh;
+    /* A task shader's compute form (O2N_PACK_TASK): run by mesh_draw before
+       the mesh shader, never bound as the game's compute shader. */
+    uint8_t task;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
 
@@ -571,10 +574,12 @@ typedef struct {
    control section and hardware header; tools/shaders/o2n_mesh.py reads the
    same): mesh_i the mesh stage's index + 1 (0: none), task_i the task
    stage's; its most vertices and primitives a workgroup, vertices a
-   primitive, and words a vertex (the header's enabled outputs). */
+   primitive, and words a vertex (the header's enabled outputs); the task
+   shader's payload bytes and threads (control +0x5a, +0x58). */
 typedef struct {
     uint8_t mesh_i, task_i, verts, words;
     uint16_t max_v, max_p;
+    uint16_t t_payload, t_threads;
 } NvnMeshInfo;
 
 typedef struct {

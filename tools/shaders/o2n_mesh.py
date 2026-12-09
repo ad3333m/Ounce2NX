@@ -19,8 +19,8 @@ Layout and control section fields are those of nxnative's dm/gfx/tools/dmsh_mesh
   vertex), then blocks of 32 primitives; the primitive count in the top byte of the word at
   prim, index bytes from prim + 4.
 
-Shaders with a task, per-primitive outputs or shared memory of their own are not taken yet
-(mesh_info says why).
+Shaders with per-primitive outputs or shared memory of their own are not taken yet (mesh_info
+says why).
 
 The runtime's side, mirrored in src/runtime/nvn_dk.c (MESH_*):
   compute bindings: storage buffer MESH_SB_PARAM {first workgroup, groups, index base}, then
@@ -29,6 +29,20 @@ The runtime's side, mirrored in src/runtime/nvn_dk.c (MESH_*):
   g * max_p * verts, each g * max_v + the vertex's number (0xffffffff for a primitive the
   workgroup did not output: the vertex shader puts it outside the clip volume).
   vertex shader: the same two buffers at the same bindings; vertex i reads index i.
+
+Task shaders (+0x56 = 6; NVN2 BNSH programs hold them at stage pointer 7, the mesh shader at 8)
+run first, as compute shaders of their own (wrap_task). A task's output area is its payload
+(+0x5a bytes, the mesh shader's +0x5a too): a 16-byte header whose word at +4 is the number of
+mesh workgroups it launches, then the data the mesh shader reads (it reads the same bytes as its
+input, at INPUT; the header's word at +0 is its own number among the task's mesh workgroups). Each task workgroup t copies its payload to SB_PARAM's neighbour MESH_SB_VTX
+(payload words a task apart: parameter 15), reserves its mesh workgroups with an atomic add to
+parameter 12 and writes {t, k} for each, k its number among them, to MESH_SB_IDX. A mesh shader
+with a task (+0x5e) reads them back (bindings SB_TPAY, SB_TMAP): its workgroup's {t, k}, then
+t's payload into its input, k as its workgroup number. Task parameters: 0 first task workgroup,
+2 most tasks, 3 the tasks of the draw (past the first), 12 mesh workgroups reserved (from 0),
+13 zero, 14 most mesh workgroups, 15 payload words a task; words 12 and 13 are the mesh dispatch's
+{count, first} (src/runtime/shaders/meshfix_csh.glsl). Mesh parameters, besides those above:
+13 payload words a task, 14 tasks.
 """
 import re
 import struct
@@ -39,6 +53,9 @@ C0_SSBO = {"ts": 0x670, "ms": 0x770}
 STAGE_BANK = {"ts": 26, "ms": 26}  # c[25 + 1]: NVN2's second graphics stage (hull or mesh)
 # Storage buffer bindings of the wrapper's own buffers (the translator numbers the game's from 0).
 SB_PARAM, SB_VTX, SB_IDX = 13, 14, 15
+SB_TPAY, SB_TMAP = 11, 12  # a task-fed mesh shader's: the tasks' payloads, each workgroup's {task, number}
+TASK_COUNT_AT = 4  # the payload header word that holds the mesh workgroups a task launches
+TASK_MAX_LAUNCH = 1024  # more from one task are taken as this many
 SPH = 0x80
 
 
@@ -60,6 +77,14 @@ def blocks_of(n):
     return (max(n, 1) + BLOCK - 1) // BLOCK
 
 
+def sph_lmem(sph):
+    """Local memory per thread in bytes from an SPH (words 1 and 2, 24 bits each). The translator
+    takes a compute shader's from the job ("lmem"), not from the SPH, and gives 16 bytes without it:
+    13 of Ocarina of Time's mesh shaders use 64 to 9264."""
+    w1, w2 = struct.unpack_from("<II", sph, 4)
+    return (w1 & 0xffffff) | (w2 & 0xffffff) << 24
+
+
 def own_shared(code):
     """Whether the instructions use shared memory of their own (LDS, STS, ATOMS)."""
     return any(struct.unpack_from("<H", code, o)[0] & 0xfff in (0x984, 0x388, 0x988, 0x38c, 0x98c, 0xf8c)
@@ -79,9 +104,9 @@ def mesh_info(ctl, area):
          "max_v": max_v, "max_p": max_p, "vertex": sph_outputs(area[:SPH]),
          "primitive": sph_outputs(area[at:at + SPH]) if at else [],
          "primitive_system": (area[at + 0x34] | (area[at + 0x35] & 0xf) << 8) if at else 0,
-         "ilen": ilen}
-    if i["task"]:
-        return i, "it has a task shader"
+         "ilen": ilen, "lmem": sph_lmem(area[:SPH])}
+    if i["task"] and i["payload"] < 16:
+        return i, "a task's payload of %d bytes" % i["payload"]
     if i["primitive"] or i["primitive_system"]:
         return i, "it has per-primitive outputs"
     if verts not in (1, 2, 3):
@@ -93,6 +118,117 @@ def mesh_info(ctl, area):
     if not any(n is None for n, _ in i["vertex"]):
         return i, "its SPH enables no position"
     return i, None
+
+
+def task_info(ctl, area):
+    """A task shader's facts, or (None, why) when it is not taken. Its stage memory: the workgroup's
+    number at 0, no input, then its output area from INPUT: the payload (+0x5a bytes, its header's
+    word at +4 the mesh workgroups it launches), then 16 bytes for the 0x88 store (a mesh shader's
+    primitive count; none seen in a task) and the wrapper's own word."""
+    if stage_of(ctl) != "ts":
+        return None, "not a task shader"
+    threads, payload = struct.unpack_from("<2H", ctl, 0x58)
+    ilen = struct.unpack_from("<I", ctl, 0x38)[0]
+    i = {"threads": threads, "payload": payload, "ilen": ilen, "lmem": sph_lmem(area[:SPH])}
+    if threads == 0 or threads > 1024:
+        return i, "%d threads" % threads
+    if payload < 16 or payload & 3:
+        return i, "a payload of %d bytes" % payload
+    if own_shared(area[:ilen]):
+        return i, "it uses shared memory of its own"
+    return i, None
+
+
+def task_memory(i):
+    """([workgroup, input, outputs, count word], shared memory bytes) of a task shader."""
+    out = INPUT
+    count = out + (i["payload"] + 15 & ~15)
+    return [0, INPUT, out, count], count + 16
+
+
+def wrap_task(glsl, i):
+    """The translated task shader with the wrapper's main (module docstring): its workgroup's number
+    set, the body, then its payload and launched mesh workgroups written out."""
+    lay, size = task_memory(i)
+    m = _SHARED.search(glsl)
+    if not m:
+        raise ValueError("no shared_memory array in the translated body")
+    words = int(m[1])
+    if words * 4 < size:
+        raise ValueError("shared_memory holds %d words, the stage memory needs %d bytes" % (words, size))
+    if len(_MAIN.findall(glsl)) != 1:
+        raise ValueError("not one main() in the translated body")
+    body = _MAIN.sub("void o2n_task_body()", glsl)
+    threads, pw = i["threads"], i["payload"] // 4
+    out, base_at = lay[2] >> 2, (lay[3] >> 2) + 2
+    return body + f"""
+// Ounce2NX task wrapper (tools/shaders/o2n_mesh.py): a payload of {pw} words.
+layout (binding = {SB_PARAM}, std430) buffer _o2n_tp {{ uint o2n_tp[]; }};
+layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};
+layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_tmap {{ uint o2n_tmap[]; }};
+
+void main()
+{{
+    uint lid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.x;
+    // A dispatch of no tasks runs one workgroup (meshfix_csh.glsl): it launches nothing.
+    bool live = t < min(o2n_tp[3], o2n_tp[2]);
+    for (uint i = lid; i < {words}u; i += {threads}u)
+    {{
+        shared_memory[i] = 0u;
+    }}
+    memoryBarrierShared();
+    barrier();
+    if (lid == 0u)
+    {{
+        shared_memory[0] = o2n_tp[0] + t;
+    }}
+    memoryBarrierShared();
+    barrier();
+    if (live)
+    {{
+        o2n_task_body();
+    }}
+    memoryBarrierShared();
+    barrier();
+    uint n = live ? min(shared_memory[{out + TASK_COUNT_AT // 4}], {TASK_MAX_LAUNCH}u) : 0u;
+    if (lid == 0u)
+    {{
+        shared_memory[{base_at}] = n != 0u ? atomicAdd(o2n_tp[12], n) : 0u;
+    }}
+    memoryBarrierShared();
+    barrier();
+    if (n == 0u)
+    {{
+        return;
+    }}
+    uint base = shared_memory[{base_at}];
+    uint stride = o2n_tp[15];
+    for (uint w = lid; w < {pw}u; w += {threads}u)
+    {{
+        o2n_tpay[t * stride + w] = shared_memory[{out}u + w];
+    }}
+    uint cap = o2n_tp[14];
+    for (uint k = lid; k < n; k += {threads}u)
+    {{
+        if (base + k < cap)
+        {{
+            o2n_tmap[2u * (base + k)] = t;
+            o2n_tmap[2u * (base + k) + 1u] = k;
+        }}
+    }}
+}}
+"""
+
+
+def task_job(key, i, code_path, c1_path=None):
+    """The translator job for a task shader's compute body."""
+    lay, size = task_memory(i)
+    j = {"key": key, "stage": "ts", "code": code_path, "local": [i["threads"], 1, 1], "shared": size,
+         "lmem": i["lmem"], "stage_memory": lay, "c0_ssbo": C0_SSBO["ts"], "stage_bank": STAGE_BANK["ts"]}
+    if c1_path:
+        j["c1"] = c1_path
+    return j
 
 
 def memory(i):
@@ -110,7 +246,7 @@ def job(key, i, code_path, c1_path=None):
     """The translator job for the mesh shader's compute body (code_path: the code area's instructions after the SPH)."""
     lay, size = memory(i)
     j = {"key": key, "stage": "ms", "code": code_path, "local": [i["threads"], 1, 1], "shared": size,
-         "lmem": 0, "stage_memory": lay, "c0_ssbo": C0_SSBO["ms"], "stage_bank": STAGE_BANK["ms"]}
+         "lmem": i["lmem"], "stage_memory": lay, "c0_ssbo": C0_SSBO["ms"], "stage_bank": STAGE_BANK["ms"]}
     if c1_path:
         j["c1"] = c1_path
     return j
@@ -142,12 +278,46 @@ def wrap_compute(glsl, i):
     nw, max_v, max_p, verts, threads = words_of(i), i["max_v"], i["max_p"], i["verts"], i["threads"]
     out, prim = lay[2] >> 2, lay[3]
     copies = "".join("            o2n_mv[o + %du] = shared_memory[b + %du];\n" % (k, k * BLOCK) for k in range(nw))
+    if i["task"]:
+        # Its task's payload into the input, its number among the task's mesh workgroups as its own.
+        pw = i["payload"] // 4
+        decl = (f"layout (binding = {SB_TPAY}, std430) readonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};\n"
+                f"layout (binding = {SB_TMAP}, std430) readonly buffer _o2n_tmap {{ uint o2n_tmap[]; }};\n")
+        start = f"""    uint gi = o2n_mp[0] + gl_WorkGroupID.x;
+    uint tt = 0u;
+    uint kk = 0u;
+    if (gi < min(o2n_mp[3], o2n_mp[2]))
+    {{
+        tt = min(o2n_tmap[2u * gi], max(o2n_mp[14], 1u) - 1u);
+        kk = o2n_tmap[2u * gi + 1u];
+    }}
+    uint stride = o2n_mp[13];
+    uint pw = min({pw}u, stride);
+    for (uint w = lid; w < pw; w += {threads}u)
+    {{
+        // The header's word at +0 is the workgroup's number among its task's (a task writes +4,
+        // the count, and its data from +0x10; all 360 of Ocarina of Time's task-fed mesh shaders
+        // read +0, none their stage memory's word 0).
+        shared_memory[{INPUT >> 2}u + w] = w == 0u ? kk : o2n_tpay[tt * stride + w];
+    }}
+    if (lid == 0u)
+    {{
+        shared_memory[0] = kk;
+    }}
+"""
+    else:
+        decl = ""
+        start = """    if (lid == 0u)
+    {
+        shared_memory[0] = o2n_mp[0] + gl_WorkGroupID.x;
+    }
+"""
     return body + f"""
-// Ounce2NX mesh wrapper (tools/shaders/o2n_mesh.py): {max_v} vertices of {nw} words, {max_p} primitives of {verts}.
+// Ounce2NX mesh wrapper (tools/shaders/o2n_mesh.py): {max_v} vertices of {nw} words, {max_p} primitives of {verts}{", fed by a task" if i["task"] else ""}.
 layout (binding = {SB_PARAM}, std430) readonly buffer _o2n_mp {{ uint o2n_mp[]; }};
 layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_mv {{ uint o2n_mv[]; }};
 layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_mi {{ uint o2n_mi[]; }};
-
+{decl}
 void main()
 {{
     uint lid = gl_LocalInvocationID.x;
@@ -157,11 +327,7 @@ void main()
     }}
     memoryBarrierShared();
     barrier();
-    if (lid == 0u)
-    {{
-        shared_memory[0] = o2n_mp[0] + gl_WorkGroupID.x;
-    }}
-    memoryBarrierShared();
+{start}    memoryBarrierShared();
     barrier();
     o2n_mesh_body();
     memoryBarrierShared();

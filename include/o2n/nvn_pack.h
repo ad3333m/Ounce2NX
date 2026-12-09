@@ -120,6 +120,10 @@ typedef struct {
    O2N_PACK_MESH_VS_XOR. */
 #define O2N_PACK_MESH 0x02u
 #define O2N_PACK_MESH_VS_XOR 0x6f326e6d65736876ull /* "o2nmeshv" */
+/* O2nPackEntry.flags: an NVN2 task shader's compute form (tools/shaders/o2n_mesh.py
+   wrap_task): run before its program's mesh shader, never bound as the game's
+   compute shader. */
+#define O2N_PACK_TASK 0x04u
 typedef struct {
     uint8_t dk_stage; /* DkStage */
     uint8_t ncbuf, ntex, nimg, nsbuf;

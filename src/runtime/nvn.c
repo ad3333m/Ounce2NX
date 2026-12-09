@@ -4243,6 +4243,8 @@ static void mesh_facts(NvnMeshInfo *mi, uint32_t i, const uint8_t *ctl)
     uint8_t kind = ctl[0x56];
     if (kind == 6) {
         mi->task_i = (uint8_t)(i + 1);
+        o2n_memcpy(&mi->t_threads, ctl + 0x58, 2);
+        o2n_memcpy(&mi->t_payload, ctl + 0x5a, 2);
         return;
     }
     if (kind != 7) {

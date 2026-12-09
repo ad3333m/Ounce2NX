@@ -86,6 +86,7 @@ MAX_TEX, MAX_IMG, MAX_BUF = 32, 8, 16
 TEX_FROM_IMAGE = 0x80  # include/o2n/nvn_pack.h O2N_PACK_TEX_FROM_IMAGE
 PACK_GS_PASSTHROUGH = 0x01  # O2N_PACK_GS_PASSTHROUGH (entry flags)
 PACK_MESH = 0x02  # O2N_PACK_MESH: a mesh shader's compute form (tools/shaders/o2n_mesh.py), "mesh_words" in its file
+PACK_TASK = 0x04  # O2N_PACK_TASK: a task shader's compute form (tools/shaders/o2n_mesh.py wrap_task), "task" in its file
 # src/runtime/nvn_dk.c: the first queue's scratch per warp is the largest
 # graphics need in the pack (O2nPackHeader.gfx_scratch, include/o2n/nvn_pack.h),
 # aligned, at least the other queues' and at most QUEUE_SCRATCH_CEIL; a compute
@@ -246,7 +247,9 @@ def entry(meta, dksh):
         if not 0 < words < 256:
             raise ValueError("a mesh shader's vertex of %d words" % words)
         flags |= PACK_MESH
-    hdr = struct.pack("<8B", st, len(cb), len(tx), len(im), len(sb), flags, len(c2), words)
+    if meta.get("task"):
+        flags |= PACK_TASK
+    hdr =struct.pack("<8B", st, len(cb), len(tx), len(im), len(sb), flags, len(c2), words)
     pairs = b"".join(struct.pack("<2B", b, s) for b, s in cb + tx + im + sb)
     body = hdr + pairs + b"".join(struct.pack("<2B2H", *r) for r in c2)
     body += b"\0" * (-len(body) % 8)

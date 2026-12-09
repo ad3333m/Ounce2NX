@@ -1465,6 +1465,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
     }
+    if (gi->pool_parts_bad_line) {
+        FAIL("%s line %u: gpu_pool_parts must be a size in MiB, 16 to 4096", O2N_GAME_INFO_NAME,
+             gi->pool_parts_bad_line);
+    }
     if (gi->shader_swap_bad_line) {
         FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
              "declared above, two different keys of 16 hex digits, at most %u lines)",
@@ -2106,6 +2110,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME,
              gi->cached_pools == O2N_CACHED_POOLS_CACHED ? "cached" : "uncached",
              gi->cached_pools == O2N_CACHED_POOLS_CACHED ? "cached" : "uncached");
+    o2n_nvn_set_pool_parts(gi->pool_parts_mib);
+    if (gi->pool_parts_mib) {
+        O2N_INFO("%s: memory pools over lazy memory of %u MiB or more get partial GPU memory "
+                 "blocks when the game asks for their address (gpu_pool_parts)",
+                 O2N_GAME_INFO_NAME, gi->pool_parts_mib);
+    }
     o2n_nvn_set_dither(gi->dither);
     o2n_nvn_set_timestamps(gi->timestamps);
     {
@@ -2220,6 +2230,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     g_o2n_gate.heap_reserve = O2N_LAUNCHER_HEAP + g_b.extra;
     g_o2n_gate.svc_trace = cfg->svc_trace;
     g_o2n_gate.ipc_trace = cfg->ipc_trace;
+    o2n_ipc_set_rom_trace(cfg->ipc_trace == O2N_TRACE_ALL);
     g_o2n_gate.retry_stop = cfg->retry_stop;
     O2N_INFO("game stack at 0x%lx, game heap starts 0x%lx into the heap", (unsigned long)
              g_b.stack_dst, (unsigned long)g_o2n_gate.heap_reserve);

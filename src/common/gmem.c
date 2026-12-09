@@ -1,5 +1,7 @@
 #include "o2n/gmem.h"
 
+#include <stdlib.h>
+
 bool o2n_gmem_add(O2nGmemMap *map, uint64_t guest, uint64_t size, uint64_t host)
 {
     if (!size || guest + size < guest || host + size < host ||
@@ -77,6 +79,154 @@ bool o2n_gmem_add(O2nGmemMap *map, uint64_t guest, uint64_t size, uint64_t host)
         }
     }
     map->count = out;
+    return true;
+}
+
+bool o2n_gmem_list_add(O2nGmemList *list, uint64_t guest, uint64_t size, uint64_t host)
+{
+    if (!size || guest + size < guest || host + size < host) {
+        return false;
+    }
+    if (list->n == list->cap) {
+        uint32_t cap = list->cap ? list->cap * 2 : 4096;
+        if (cap > (1u << 22)) {
+            return false;
+        }
+        O2nGmemRange *items = realloc(list->items, (size_t)cap * sizeof(*items));
+        if (!items) {
+            return false;
+        }
+        list->items = items;
+        list->cap = cap;
+    }
+    list->items[list->n++] = (O2nGmemRange){guest, guest + size, host};
+    return true;
+}
+
+size_t o2n_gmem_build_scratch(uint32_t n)
+{
+    return (size_t)n * 2 * sizeof(uint32_t);
+}
+
+/* Heap sort of piece indices by start. */
+static void sift_start(uint32_t *a, uint32_t root, uint32_t n, const O2nGmemRange *p)
+{
+    for (;;) {
+        uint32_t child = root * 2 + 1;
+        if (child >= n) {
+            return;
+        }
+        if (child + 1 < n && p[a[child + 1]].start > p[a[child]].start) {
+            child++;
+        }
+        if (p[a[root]].start >= p[a[child]].start) {
+            return;
+        }
+        uint32_t t = a[root];
+        a[root] = a[child];
+        a[child] = t;
+        root = child;
+    }
+}
+
+/* Max-heap of piece indices: the latest piece added is the one that counts. */
+static void heap_push(uint32_t *h, uint32_t *n, uint32_t v)
+{
+    uint32_t i = (*n)++;
+    while (i && h[(i - 1) / 2] < v) {
+        h[i] = h[(i - 1) / 2];
+        i = (i - 1) / 2;
+    }
+    h[i] = v;
+}
+
+static void heap_pop(uint32_t *h, uint32_t *n)
+{
+    uint32_t v = h[--*n], i = 0;
+    for (;;) {
+        uint32_t c = i * 2 + 1;
+        if (c >= *n) {
+            break;
+        }
+        if (c + 1 < *n && h[c + 1] > h[c]) {
+            c++;
+        }
+        if (v >= h[c]) {
+            break;
+        }
+        h[i] = h[c];
+        i = c;
+    }
+    if (*n) {
+        h[i] = v;
+    }
+}
+
+bool o2n_gmem_build(O2nGmemMap *map, const O2nGmemList *list, void *scratch, uint32_t *needed)
+{
+    const O2nGmemRange *p = list->items;
+    uint32_t n = list->n;
+    uint32_t *order = scratch, *heap = order + n, hn = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        order[i] = i;
+    }
+    for (uint32_t i = n / 2; i-- > 0;) {
+        sift_start(order, i, n, p);
+    }
+    for (uint32_t end = n; end > 1;) {
+        end--;
+        uint32_t t = order[0];
+        order[0] = order[end];
+        order[end] = t;
+        sift_start(order, 0, end, p);
+    }
+    /* Sweep: the piece that counts changes only where a later piece starts
+       or where the one that counts ends. */
+    uint32_t count = 0, next = 0;
+    O2nGmemRange last = {0, 0, 0};
+    uint64_t x = n ? p[order[0]].start : 0;
+    while (next < n || hn) {
+        while (next < n && p[order[next]].start <= x) {
+            heap_push(heap, &hn, order[next++]);
+        }
+        while (hn && p[heap[0]].end <= x) {
+            heap_pop(heap, &hn);
+        }
+        if (!hn) {
+            if (next == n) {
+                break;
+            }
+            x = p[order[next]].start;
+            continue;
+        }
+        const O2nGmemRange *top = &p[heap[0]];
+        uint64_t to = top->end;
+        if (next < n && p[order[next]].start < to) {
+            to = p[order[next]].start;
+        }
+        O2nGmemRange r = {x, to, top->host + (x - top->start)};
+        if (count && last.end == r.start && last.host + (last.end - last.start) == r.host) {
+            last.end = r.end;
+        } else {
+            if (count && count <= map->capacity) {
+                map->ranges[count - 1] = last;
+            }
+            last = r;
+            count++;
+        }
+        x = to;
+    }
+    if (count && count <= map->capacity) {
+        map->ranges[count - 1] = last;
+    }
+    if (needed) {
+        *needed = count;
+    }
+    if (count > map->capacity || map->capacity >= O2N_GMEM_MAX_ENTRIES) {
+        map->count = 0;
+        return false;
+    }
+    map->count = count;
     return true;
 }
 

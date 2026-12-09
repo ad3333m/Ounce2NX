@@ -263,6 +263,12 @@ static uint8_t g_dump_req[64];
 static uint32_t g_gfx_notify; /* SetGraphicsScaleChangedNotificationEnabled */
 static const O2nIpcRomStorage *g_rom;
 static uint32_t g_rom_reads_logged;
+static uint32_t g_rom_trace_all;
+
+void o2n_ipc_set_rom_trace(bool all)
+{
+    __atomic_store_n(&g_rom_trace_all, all ? 1u : 0u, __ATOMIC_RELEASE);
+}
 
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs)
 {
@@ -2247,6 +2253,9 @@ static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcM
                  "mode %u) -> 0x%x",
                  c->name, c->req.object_id, (unsigned long)off, (unsigned long)size,
                  (unsigned long)addr, (unsigned long)cap, m->recv_mode, *result);
+    } else if (__atomic_load_n(&g_rom_trace_all, __ATOMIC_RELAXED)) {
+        /* ipc_trace all: one short line for each later read. */
+        O2N_INFO("romfs read 0x%lx+0x%lx", (unsigned long)off, (unsigned long)size);
     }
     return true;
 }

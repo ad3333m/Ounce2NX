@@ -1216,7 +1216,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
 
 /* Only mapped runs are readable. Pending runs and holes must not become
  * raw physical pointers, even when the virtual pool reserves their address. */
-bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemMap *map)
+bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemList *map)
 {
     if (!slot || slot > NVN_MAX_POOLS) {
         return false;
@@ -1230,7 +1230,7 @@ bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemMap *map)
         const VpRun *run = &pool->run[i];
         if (!run->pending) {
             uint64_t start = host->gpu + run->r.voff;
-            if (!o2n_gmem_add(map, start, run->r.size, start)) {
+            if (!o2n_gmem_list_add(map, start, run->r.size, start)) {
                 return false;
             }
         }

@@ -466,6 +466,18 @@ typedef struct {
        sets cached_pools_bad_line; the boot refuses. */
     uint32_t cached_pools;
     uint32_t cached_pools_bad_line;
+    /* gpu_pool_parts = <MiB>, 16..4096: a memory pool over lazy memory of at
+       least this size whose address the game asks for
+       (nvnMemoryPoolGetBufferAddress) gets no GPU memory block over the
+       whole pool, which would map all of its memory at once. Its address is
+       made up, as a shader code pool's is, and what the game uses in it
+       (textures, buffers, the ranges its binds name) gets partial blocks
+       (nvn_priv.h NVN_SHADER_POOL_GPU). One title asks for the address of a
+       202 MiB pool it uses 59 MiB of. 0 (no line): such pools get the
+       whole-pool block. An invalid line sets pool_parts_bad_line; the boot
+       refuses. */
+    uint32_t pool_parts_mib;
+    uint32_t pool_parts_bad_line;
     /* gpu_max_anisotropy = [@<option>] 1 | 2 | 4 | 8 | 16: the most
        anisotropic filtering a sampler gets; 0 (no line): what the game asks
        for. A line with an option (declared above) holds only while that

@@ -2677,6 +2677,8 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     h->cut_lo = h->cut_hi = 0;
     h->vpend = 0;
     h->vraw = 0;
+    h->use_buf = h->use_buf_bytes = h->use_buf_freed_bytes = h->use_buf_high = 0;
+    h->use_tex = h->use_tex_bytes = h->use_tex_high = 0;
     h->serial++;
     __atomic_store_n(&h->state, 0, __ATOMIC_RELEASE);
     p->magic = NVN_POOL_MAGIC;
@@ -2805,6 +2807,16 @@ static bool nvnBufferInitialize(NvnBuf *buf, const NvnBufBuilder *b)
            !__atomic_compare_exchange_n(&k->buf_high, &high, end, true, __ATOMIC_RELAXED,
                                         __ATOMIC_RELAXED)) {
     }
+    NvnPoolHost *ph = pool_host(b->pool);
+    if (ph) {
+        __atomic_fetch_add(&ph->use_buf, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&ph->use_buf_bytes, (uint64_t)b->size, __ATOMIC_RELAXED);
+        high = __atomic_load_n(&ph->use_buf_high, __ATOMIC_RELAXED);
+        while (b->off >= 0 && end > high &&
+               !__atomic_compare_exchange_n(&ph->use_buf_high, &high, end, true,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        }
+    }
     return true;
 }
 
@@ -2814,6 +2826,10 @@ static void nvnBufferFinalize(NvnBuf *buf)
         NvnCensus *k = nvn_census(buf->pool);
         __atomic_fetch_add(&k->buf_freed, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&k->buf_freed_bytes, (uint64_t)buf->size, __ATOMIC_RELAXED);
+        NvnPoolHost *ph = pool_host(buf->pool);
+        if (ph) {
+            __atomic_fetch_add(&ph->use_buf_freed_bytes, (uint64_t)buf->size, __ATOMIC_RELAXED);
+        }
     }
     buf->magic = 0;
 }
@@ -4019,7 +4035,8 @@ static uint32_t take_prog_slot(void)
 typedef struct {
     uint64_t data, head, key;
     uint64_t cpu; /* the code's CPU address if it may be given back, else 0 */
-    uint32_t ncode, used;
+    uint32_t ncode;
+    uint32_t used; /* 1; 2: keyed ahead (o2n_nvn_shader_prekey) and not set by the game yet */
 } ShaderCacheEnt;
 static ShaderCacheEnt g_shader_cache[1u << SHADER_CACHE_BITS];
 static O2nSpin g_shader_cache_lock = O2N_SPIN_INIT;
@@ -4041,9 +4058,11 @@ static uint64_t fnv1a(const uint8_t *p, size_t n)
 }
 
 /* Looks (data, ncode, head) up; inserts key (and cpu) if insert and it is
-   missing. True if found (*key set) or inserted. */
-static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t *key, bool insert,
-                         uint64_t cpu)
+   missing, marked insert (1, or 2 for a shader keyed ahead). True if found
+   (*key set) or inserted. *pre (if given): the entry found was keyed ahead
+   and this is the game's first look at it. */
+static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t *key,
+                         uint32_t insert, uint64_t cpu, bool *pre)
 {
     uint64_t h = (data ^ head ^ ncode) * 0x9e3779b97f4a7c15ull;
     uint32_t mask = (1u << SHADER_CACHE_BITS) - 1, i = (uint32_t)(h >> 40) & mask;
@@ -4055,8 +4074,13 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
             if (insert) {
                 e->key = *key;
                 e->cpu = cpu;
+                e->used = insert;
             } else {
                 *key = e->key;
+                if (pre && e->used == 2) {
+                    e->used = 1;
+                    *pre = true;
+                }
             }
             done = true;
         } else if (!e->used) {
@@ -4066,7 +4090,7 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
                 e->head = head;
                 e->key = *key;
                 e->cpu = cpu;
-                e->used = 1;
+                e->used = insert;
                 g_shader_cache_used++;
                 done = true;
             }
@@ -4096,6 +4120,18 @@ static bool shader_cache_by_cpu(uint64_t cpu, uint32_t ncode, uint64_t head, uin
     }
     o2n_spin_unlock(&g_shader_cache_lock);
     return found;
+}
+
+/* Service thread (nvn_dk.c prekey_pool): the key of the shader whose code is
+   ncode bytes at the GPU address data and whose control section has the head
+   hash head, from the game folder's table, before the game sets it. cpu as
+   in the table: the code's CPU address if it is given back, else 0. False
+   if the table has no room: the shader is keyed when the game sets it, so
+   its code must stay. */
+bool o2n_nvn_shader_prekey(uint64_t data, uint32_t ncode, uint64_t head, uint64_t key,
+                           uint64_t cpu)
+{
+    return shader_cache(data, ncode, head, &key, 2, cpu, NULL);
 }
 
 /* The shader key: SHA-256 of the control section's first 0x48 bytes (bytes
@@ -4134,7 +4170,16 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
     o2n_memcpy(head, ctl, sizeof(head));
     o2n_memset(head + 0x30, 0, 4);
     uint64_t hh = fnv1a(head, sizeof(head));
-    if (shader_cache(sd->data, ncode, hh, key, false, 0)) {
+    bool pre = false;
+    if (shader_cache(sd->data, ncode, hh, key, 0, 0, &pre)) {
+        if (pre) {
+            /* Keyed ahead (o2n_nvn_shader_prekey), its constants kept and its
+               code given back then: the service thread still hears that the
+               game set it, as it does for a shader keyed here (the read
+               ahead of the pack's module). No code to keep or give back. */
+            NvnCall c = {.op = NC_SHADER_SEEN, .a = {0, 0, 0, *key, 0}};
+            rpc(&c);
+        }
         return true;
     }
     uint64_t cpu = (uint64_t)(uintptr_t)code;
@@ -4142,7 +4187,7 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
         /* Keyed before and given back since (shader_seen), now under another
            GPU address: its entry kept the CPU address. */
         if (shader_cache_by_cpu(cpu, ncode, hh, key)) {
-            (void)shader_cache(sd->data, ncode, hh, key, true, cpu);
+            (void)shader_cache(sd->data, ncode, hh, key, 1, cpu, NULL);
             return true;
         }
         static uint32_t gone_logged;
@@ -4167,7 +4212,7 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
     /* A shader the pack lacks keeps its code: it is written to logs/shader-dumps when its
        program is first drawn (prog_load). */
     bool may_go = o2n_nvn_may_drop(cpu) && !o2n_nvn_pack_lacks(k);
-    if (shader_cache(sd->data, ncode, hh, key, true, may_go ? cpu : 0)) {
+    if (shader_cache(sd->data, ncode, hh, key, 1, may_go ? cpu : 0, NULL)) {
         /* The service thread keeps the shader's own constants (the code
            pages may be given back after this) and gives back the code if
            its entry kept the CPU address (a[4]). */

@@ -499,6 +499,18 @@ def read_cached_pools(path):
     return v
 
 
+def read_pool_parts(path):
+    """The profile's 'gpu_pool_parts = <MiB>' value (16..4096), or None."""
+    lines = read_key_lines(path, "gpu_pool_parts")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if not v.isdigit() or not 16 <= int(v) <= 4096:
+        die("%s: gpu_pool_parts must be a size in MiB, 16 to 4096" % at)
+    return v
+
+
 def read_timestamps(path):
     """The profile's 'gpu_timestamps = ns|raw' value, or None."""
     lines = read_key_lines(path, "gpu_timestamps")
@@ -1203,6 +1215,12 @@ def ini_text(profile):
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"
         info += "gpu_cached_pools = %s\n" % cp
         print("game.ini: gpu_cached_pools = %s" % cp)
+    pp = read_pool_parts(profile)
+    if pp:
+        info += ("# Lazy-memory pools this large get partial GPU blocks when the game asks for\n"
+                 "# their address (docs/profile.md).\n")
+        info += "gpu_pool_parts = %s\n" % pp
+        print("game.ini: gpu_pool_parts = %s" % pp)
     ts = read_timestamps(profile)
     if ts:
         info += "# The unit of GPU counter report timestamps (docs/profile.md).\n"

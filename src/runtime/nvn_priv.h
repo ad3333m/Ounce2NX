@@ -353,6 +353,12 @@ typedef struct {
     struct NvnVPool *vp;
     uint32_t alias;
     uint64_t alias_off;
+    /* Diagnostics, for this pool alone (the census below keeps one tally for
+       every pool from slot NVN_CENSUS_POOLS on): buffers and textures made in
+       it since it was initialized, and the highest end offset of each.
+       Buffers by game threads (atomic adds), textures by the service thread. */
+    uint64_t use_buf, use_buf_bytes, use_buf_freed_bytes, use_buf_high;
+    uint64_t use_tex, use_tex_bytes, use_tex_high;
 } NvnPoolHost;
 
 /* What the game puts in its pools (diagnostics: o2n_nvn_mem_status). Index:
@@ -1074,9 +1080,11 @@ bool o2n_nvn_may_drop(uint64_t addr);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */
 void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);
+bool o2n_nvn_shader_prekey(uint64_t data, uint32_t ncode, uint64_t head, uint64_t key,
+                           uint64_t cpu);
 /* An image view from a texture slot and an NVN view (NULL: whole texture). */
 bool o2n_nvn_view(uint32_t tex, const NvnView *v, DkImageView *out);
 
 
 /* Mapped virtual-pool runs, for the raw-address table (service thread). */
-bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemMap *map);
+bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemList *map);

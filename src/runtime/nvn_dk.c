@@ -2518,6 +2518,24 @@ void o2n_nvn_set_cached_pools(uint32_t mode)
     g_cached_pools = mode;
 }
 
+/* gpu_pool_parts (o2n/config.h), in bytes; 0: none. A whole-pool block maps
+   all of a pool's memory for the GPU, and the kernel keeps memory a device
+   maps: over lazy memory every chunk of the pool is mapped for good,
+   written or not. The game asks for a pool's address to name ranges of it
+   in binds; a pool it uses a part of (one title: 59 of 202 MiB) then costs
+   its whole size. Such a pool is treated as shader code pools are (pool_block):
+   its address is made up and never reaches the GPU, and what the game uses
+   in it gets partial blocks, the address of a bind moved to them (nvn.c
+   shader_pool_data). */
+static uint64_t g_pool_parts;
+static uint32_t g_pool_parts_n;
+static uint64_t g_pool_parts_bytes;
+
+void o2n_nvn_set_pool_parts(uint32_t mib)
+{
+    g_pool_parts = (uint64_t)mib << 20;
+}
+
 bool o2n_nvn_pool_cpu_cached(uint32_t flags)
 {
     return (flags & NVN_POOL_CPU_CACHED) && g_cached_pools == O2N_CACHED_POOLS_CACHED;
@@ -4213,6 +4231,180 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
     }
 }
 
+/* --- shader keys made ahead (nvn_pack.h O2N_PREKEY_NAME) ---------------------
+ *
+ * A game that loads a BNSH file makes a shader code pool over the file's
+ * code, in place: tens of thousands of shaders of which it sets a few
+ * thousand, so shader_seen gives back only the chunks whose every shader was
+ * set (Zelda: Ocarina of Time, seen on hardware: 33 of 286 MiB). The game
+ * folder's table names every shader of such a pool. When the pool gets its
+ * address (the game is about to name shaders in it), each is keyed as if
+ * the game had set it: its constants kept (c1_keep), its key noted (nvn.c
+ * o2n_nvn_shader_prekey: nvnProgramSetShaders finds it there and hashes
+ * nothing), its code given back (shader_seen). A shader the pack lacks
+ * keeps its code, as when the game sets it; so does one whose constants or
+ * key could not be kept. Shaders may share a code area (other control
+ * sections): it goes when all of them may. Service thread. */
+static O2nPrekeyPool *g_prekey;
+static uint32_t g_nprekey;
+static bool g_prekey_tried;
+static char g_prekey_path[O2N_PATH_MAX];
+
+static void prekey_open(void)
+{
+    if (g_prekey_tried) {
+        return;
+    }
+    g_prekey_tried = true;
+    if (snprintf(g_prekey_path, sizeof(g_prekey_path), "%s/%s", g_game_dir, O2N_PREKEY_NAME) >=
+        (int)sizeof(g_prekey_path)) {
+        return;
+    }
+    FILE *f = fopen(g_prekey_path, "rb");
+    if (!f) {
+        O2N_INFO("NVN: no %s: shader code is given back as the game sets each shader",
+                 O2N_PREKEY_NAME);
+        return;
+    }
+    O2nPrekeyHeader h;
+    O2nPrekeyPool *p = NULL;
+    bool ok = fread(&h, sizeof(h), 1, f) == 1 && memcmp(h.magic, O2N_PREKEY_MAGIC, 8) == 0 &&
+              h.pools && h.pools <= O2N_PREKEY_POOLS_MAX && h.entries <= O2N_PREKEY_MAX &&
+              (p = malloc((size_t)h.pools * sizeof(*p))) != NULL &&
+              fread(p, sizeof(*p), h.pools, f) == h.pools;
+    for (uint32_t i = 0; ok && i < h.pools; i++) {
+        ok = p[i].n <= h.entries && p[i].first <= h.entries - p[i].n;
+    }
+    fclose(f);
+    if (!ok) {
+        O2N_ERR("NVN: %s is not a shader key table; not used", g_prekey_path);
+        free(p);
+        return;
+    }
+    g_prekey = p;
+    g_nprekey = h.pools;
+    O2N_INFO("NVN: %s: %u shaders of %u shader code pools are keyed when the game makes their "
+             "pool",
+             g_prekey_path, h.entries, h.pools);
+}
+
+static uint64_t prekey_print(uint64_t addr)
+{
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    uint64_t x = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < O2N_PREKEY_PRINT; i++) {
+        x = (x ^ p[i]) * 0x100000001b3ull;
+    }
+    return x;
+}
+
+/* The shader code pool slot got its address: keys its shaders if the table
+   has a pool of its size and prints. */
+static void prekey_pool(uint32_t slot, NvnPoolHost *h)
+{
+    prekey_open();
+    uint64_t lo = (uint64_t)(uintptr_t)h->cpu;
+    if (!g_prekey || !lo || (lo & 0xFF) || h->size < O2N_PREKEY_PRINT) {
+        return;
+    }
+    const O2nPrekeyPool *pp = NULL;
+    bool sized = false, read = false;
+    uint64_t p0 = 0;
+    for (uint32_t i = 0; i < g_nprekey && !pp; i++) {
+        const O2nPrekeyPool *q = &g_prekey[i];
+        if (q->size != h->size || q->tail > h->size - O2N_PREKEY_PRINT) {
+            continue;
+        }
+        sized = true;
+        if (!read) {
+            if (o2n_nvn_code_gone(lo, O2N_PREKEY_PRINT)) {
+                break; /* given back and not written since: not a file's code */
+            }
+            p0 = prekey_print(lo);
+            read = true;
+        }
+        if (q->print[0] == p0 && !o2n_nvn_code_gone(lo + q->tail, O2N_PREKEY_PRINT) &&
+            prekey_print(lo + q->tail) == q->print[1]) {
+            pp = q;
+        }
+    }
+    if (!pp) {
+        if (sized && h->size >= (1u << 20)) {
+            O2N_INFO("NVN: memory pool %u: %s has pools of its size (0x%lx bytes) but none with "
+                     "its code; its shaders are keyed as the game sets them",
+                     slot, O2N_PREKEY_NAME, (unsigned long)h->size);
+        }
+        return;
+    }
+    if (!pp->n || (!g_nvn.dev && make_device(g_nvn.origin, g_nvn.depth) != 0)) {
+        return; /* constants are kept in GPU memory */
+    }
+    pack_open(); /* o2n_nvn_pack_lacks */
+    uint32_t n = pp->n;
+    O2nPrekeyEntry *e = malloc((size_t)n * sizeof(*e));
+    uint8_t *go = malloc(n);
+    FILE *f = fopen(g_prekey_path, "rb");
+    long at = (long)(sizeof(O2nPrekeyHeader) + (size_t)g_nprekey * sizeof(O2nPrekeyPool) +
+                     (size_t)pp->first * sizeof(*e));
+    bool ok = e && go && f && fseek(f, at, SEEK_SET) == 0 && fread(e, sizeof(*e), n, f) == n;
+    if (f) {
+        fclose(f);
+    }
+    if (!ok) {
+        O2N_ERR("NVN: memory pool %u: the %u shaders of its table in %s could not be read; they "
+                "are keyed as the game sets them",
+                slot, n, g_prekey_path);
+        free(e);
+        free(go);
+        return;
+    }
+    uint64_t t0 = armGetSystemTick(), before = h->dropped;
+    uint32_t keyed = 0, lacks = 0, left = 0, areas = 0, gone = 0;
+    (void)gb_ready(); /* o2n_nvn_may_drop of the game's own memory */
+    bool may = o2n_nvn_may_drop(lo);
+    /* go[i]: 0 left to the game (its code must stay to be hashed), 1 keyed
+       and its code stays, 2 keyed and its code may go. */
+    for (uint32_t i = 0; i < n; i++) {
+        const O2nPrekeyEntry *s = &e[i];
+        uint64_t code = lo + s->off;
+        go[i] = 0;
+        if (!s->ncode || s->c1a > s->ncode || (s->off & ((1u << SEEN_UNIT_SHIFT) - 1)) ||
+            (uint64_t)s->off + s->ncode > h->size || o2n_nvn_code_gone(code, s->ncode)) {
+            left++;
+            continue;
+        }
+        bool lack = o2n_nvn_pack_lacks(s->key);
+        bool g = may && !lack && c1_keep(s->key, code, s->ncode, s->c1a);
+        if (!o2n_nvn_shader_prekey(h->gpu + s->off, s->ncode, s->head, s->key, g ? code : 0)) {
+            left++;
+            continue;
+        }
+        keyed++;
+        lacks += lack;
+        go[i] = g ? 2 : 1;
+    }
+    /* After every constant is kept: the code areas, each once. */
+    for (uint32_t i = 0, j; i < n; i = j) {
+        bool all = true;
+        for (j = i; j < n && e[j].off == e[i].off && e[j].ncode == e[i].ncode; j++) {
+            all = all && go[j] == 2;
+        }
+        areas++;
+        if (all) {
+            gone++;
+            shader_seen(lo + e[i].off, e[i].ncode);
+        }
+    }
+    O2N_INFO("NVN: memory pool %u: %u of %u shaders keyed from %s (%u the pack lacks, %u left "
+             "for the game to set); the code of %u of %u code areas may go, %lu of %lu KiB given "
+             "back now (%lu ms)",
+             slot, keyed, n, O2N_PREKEY_NAME, lacks, left, gone, areas,
+             (unsigned long)((h->dropped - before) >> 10), (unsigned long)(h->size >> 10),
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+    free(e);
+    free(go);
+}
+
 static uint32_t pool_block(uint32_t slot, bool destroy)
 {
     if (!slot || slot > NVN_MAX_POOLS) {
@@ -4247,14 +4439,36 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     if (h->state != 0) {
         return h->state == 1 ? 0 : k_fail;
     }
+    /* gpu_pool_parts: from here on the pool is handled as a shader code pool
+       is, wherever its flags are read (they are the game's again when the
+       slot is next initialized). */
+    bool parts = g_pool_parts && h->cpu && h->size >= g_pool_parts && !h->alias &&
+                 !(h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL | NVN_POOL_CPU_NO_ACCESS)) &&
+                 o2n_commit_inside(&g_o2n_commit, (uint64_t)(uintptr_t)h->cpu);
+    if (parts) {
+        h->flags |= NVN_POOL_SHADER_CODE;
+        g_pool_parts_n++;
+        g_pool_parts_bytes += h->size;
+    }
     if (h->flags & NVN_POOL_SHADER_CODE) {
         h->mb = NULL;
         h->gpu = NVN_SHADER_POOL_GPU(slot); /* nvn_priv.h */
         o2n_nvn_gpu_span_add(slot, h->gpu, h->size);
         __atomic_store_n(&h->state, 1, __ATOMIC_RELEASE);
+        if (parts) {
+            O2N_INFO("NVN: memory pool %u (0x%lx bytes of lazy memory, flags 0x%x): the game asks "
+                     "for its address; no whole-pool GPU block (gpu_pool_parts), address 0x%lx is "
+                     "made up and what the game uses in it gets partial blocks (%u such pools, "
+                     "%lu MiB)",
+                     slot, (unsigned long)h->size, h->flags & ~NVN_POOL_SHADER_CODE,
+                     (unsigned long)h->gpu, g_pool_parts_n,
+                     (unsigned long)(g_pool_parts_bytes >> 20));
+            return 0;
+        }
         O2N_INFO("NVN: memory pool %u holds shader code: no GPU memory block (the code never "
                  "runs); address 0x%lx names its shaders",
                  slot, (unsigned long)h->gpu);
+        prekey_pool(slot, h);
         return 0;
     }
     if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
@@ -4790,6 +5004,11 @@ static uint32_t tex_init(NvnCall *c)
         k->side_bytes[cls] += bytes;
         if (t->off >= 0 && (uint64_t)t->off + bytes > k->tex_high) {
             k->tex_high = (uint64_t)t->off + bytes;
+        }
+        ph->use_tex++;
+        ph->use_tex_bytes += bytes;
+        if (t->off >= 0 && (uint64_t)t->off + bytes > ph->use_tex_high) {
+            ph->use_tex_high = (uint64_t)t->off + bytes;
         }
     }
     if (h->pool == g_discard_pool && !(t->flags & (NVN_TEX_COMPRESSIBLE | NVN_TEX_DISPLAY |
@@ -6247,8 +6466,20 @@ typedef struct GmemContext {
 static GmemContext *g_gmem_contexts;
 static O2nGmemRange *g_gmem_ranges;
 static uint32_t *g_gmem_words;
+/* The pieces of this call and of the last build: while they are the same,
+   the last build's words (or its failure) stand, so a draw no longer
+   rebuilds the whole table (EVT56; 8000 ranges took ~0.5 s a frame). */
+static O2nGmemList g_gmem_list, g_gmem_prev;
+static bool g_gmem_prev_valid, g_gmem_prev_ok;
+static uint32_t g_gmem_prev_n_words;
+static void *g_gmem_scratch;
+static size_t g_gmem_scratch_size;
+static uint64_t g_gmem_builds, g_gmem_reuses;
+static uint32_t g_gmem_logged_top, g_gmem_fail_lines;
 
-static bool gmem_add_pool(O2nGmemMap *map, const NvnPoolHost *h, uint32_t slot)
+/* The table's pieces in the order they always went in (later ones win where
+   they overlap). *tex counts the pieces of ranges with textures in them. */
+static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot, uint32_t *tex)
 {
     if (!h->used) {
         return true;
@@ -6258,10 +6489,10 @@ static bool gmem_add_pool(O2nGmemMap *map, const NvnPoolHost *h, uint32_t slot)
             return false;
         }
     } else if (h->mb && h->gpu && h->size) {
-        if (!o2n_gmem_add(map, h->gpu, h->size, h->gpu)) {
+        if (!o2n_gmem_list_add(map, h->gpu, h->size, h->gpu)) {
             return false;
         }
-        if (h->cpu && !o2n_gmem_add(map, (uint64_t)(uintptr_t)h->cpu, h->size, h->gpu)) {
+        if (h->cpu && !o2n_gmem_list_add(map, (uint64_t)(uintptr_t)h->cpu, h->size, h->gpu)) {
             return false;
         }
     }
@@ -6270,15 +6501,19 @@ static bool gmem_add_pool(O2nGmemMap *map, const NvnPoolHost *h, uint32_t slot)
         if (!r->mb || !r->gpu || !size) {
             continue;
         }
-        if (!o2n_gmem_add(map, r->gpu, size, r->gpu)) {
+        uint32_t before = map->n;
+        if (!o2n_gmem_list_add(map, r->gpu, size, r->gpu)) {
             return false;
         }
-        if (h->cpu && !o2n_gmem_add(map, (uint64_t)(uintptr_t)h->cpu + r->lo, size, r->gpu)) {
+        if (h->cpu && !o2n_gmem_list_add(map, (uint64_t)(uintptr_t)h->cpu + r->lo, size, r->gpu)) {
             return false;
         }
         if ((h->flags & NVN_POOL_SHADER_CODE) &&
-            !o2n_gmem_add(map, NVN_SHADER_POOL_GPU(slot) + r->lo, size, r->gpu)) {
+            !o2n_gmem_list_add(map, NVN_SHADER_POOL_GPU(slot) + r->lo, size, r->gpu)) {
             return false;
+        }
+        if (r->image || r->ximg) {
+            *tex += map->n - before;
         }
     }
     return true;
@@ -6370,18 +6605,64 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
         ONCE("NVN: no memory for the global-address table; raw-memory draws are skipped");
         return NULL;
     }
-    O2nGmemMap map = {g_gmem_ranges, 0, O2N_GMEM_MAX_ENTRIES - 1};
+    g_gmem_list.n = 0;
+    uint32_t tex = 0;
     for (uint32_t slot = 1, top = nvn_pools_top(); slot <= top; slot++) {
-        if (!gmem_add_pool(&map, &g_nvn.pools[slot - 1], slot)) {
-            ONCE("NVN: more than %u disjoint global-address spans; raw-memory draws are skipped",
-                 O2N_GMEM_MAX_ENTRIES - 1);
+        if (!gmem_add_pool(&g_gmem_list, &g_nvn.pools[slot - 1], slot, &tex)) {
+            ONCE("NVN: a global-address piece was empty or wrapped, or no memory for the list "
+                 "(%u pieces); raw-memory draws are skipped", g_gmem_list.n);
+            g_gmem_prev_valid = false;
             return NULL;
         }
     }
-    size_t words = o2n_gmem_words(&map);
-    if (!o2n_gmem_write(&map, g_gmem_words, O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS)) {
-        return NULL;
+    if (g_gmem_prev_valid && g_gmem_prev.n == g_gmem_list.n &&
+        !memcmp(g_gmem_prev.items, g_gmem_list.items, (size_t)g_gmem_list.n * sizeof(O2nGmemRange))) {
+        g_gmem_reuses++;
+        if (!g_gmem_prev_ok) {
+            return NULL;
+        }
+    } else {
+        g_gmem_builds++;
+        size_t need = o2n_gmem_build_scratch(g_gmem_list.n);
+        if (need > g_gmem_scratch_size) {
+            void *s = realloc(g_gmem_scratch, need);
+            if (!s) {
+                ONCE("NVN: no memory to build the global-address table; raw-memory draws are skipped");
+                g_gmem_prev_valid = false;
+                return NULL;
+            }
+            g_gmem_scratch = s;
+            g_gmem_scratch_size = need;
+        }
+        O2nGmemMap map = {g_gmem_ranges, 0, O2N_GMEM_MAX_ENTRIES - 1};
+        uint32_t needed = 0;
+        bool ok = o2n_gmem_build(&map, &g_gmem_list, g_gmem_scratch, &needed) &&
+                  o2n_gmem_write(&map, g_gmem_words, O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS);
+        if (!ok && (g_gmem_prev_ok || !g_gmem_prev_valid) && g_gmem_fail_lines < 16) {
+            g_gmem_fail_lines++;
+            O2N_ERR("NVN: the global-address table needs %u ranges (from %u pieces, %u of them for "
+                      "pool ranges with textures); the shaders' table holds %u: raw-memory draws are "
+                      "skipped while so (built %lu times, reused %lu)",
+                      needed, g_gmem_list.n, tex, O2N_GMEM_MAX_ENTRIES - 1,
+                      (unsigned long)g_gmem_builds, (unsigned long)g_gmem_reuses);
+        } else if (ok && needed >= g_gmem_logged_top + 1024) {
+            g_gmem_logged_top = needed;
+            O2N_INFO("NVN: the global-address table has %u ranges (from %u pieces, %u of them for "
+                     "pool ranges with textures; the shaders' table holds %u; built %lu times, "
+                     "reused %lu)", needed, g_gmem_list.n, tex, O2N_GMEM_MAX_ENTRIES - 1,
+                     (unsigned long)g_gmem_builds, (unsigned long)g_gmem_reuses);
+        }
+        O2nGmemList t = g_gmem_prev;
+        g_gmem_prev = g_gmem_list;
+        g_gmem_list = t;
+        g_gmem_prev_valid = true;
+        g_gmem_prev_ok = ok;
+        g_gmem_prev_n_words = ok ? (uint32_t)o2n_gmem_words(&map) : 0;
+        if (!ok) {
+            return NULL;
+        }
     }
+    size_t words = g_gmem_prev_n_words;
     GmemContext *ctx = g_gmem_contexts;
     for (; ctx && ctx->cb != cb; ctx = ctx->next) {
     }
@@ -18000,6 +18281,14 @@ void o2n_nvn_mem_status(bool final)
             O2N_INFO("memory:   pool %u: %lu MiB %s (size %lu MiB, flags 0x%x)", ts[i],
                      MIB(tb[i]), tl[i] ? "mapped in lazy memory" : "in other memory",
                      MIB(h->size), h->flags);
+            uint64_t made = __atomic_load_n(&h->use_buf_bytes, __ATOMIC_RELAXED);
+            uint64_t freed = __atomic_load_n(&h->use_buf_freed_bytes, __ATOMIC_RELAXED);
+            O2N_INFO("memory:     pool %u use: %lu buffers made, %lu MiB (%lu MiB freed), top at "
+                     "%lu MiB; %lu textures made, %lu MiB, top at %lu MiB",
+                     ts[i], (unsigned long)__atomic_load_n(&h->use_buf, __ATOMIC_RELAXED),
+                     MIB(made), MIB(freed),
+                     MIB(__atomic_load_n(&h->use_buf_high, __ATOMIC_RELAXED)),
+                     (unsigned long)h->use_tex, MIB(h->use_tex_bytes), MIB(h->use_tex_high));
         }
     }
     uint64_t all = o2n_commit_bytes(c);

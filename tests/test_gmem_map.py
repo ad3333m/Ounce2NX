@@ -18,6 +18,10 @@ class Map(c.Structure):
     _fields_ = [('ranges', c.POINTER(Range)), ('count', c.c_uint32), ('capacity', c.c_uint32)]
 
 
+class List(c.Structure):
+    _fields_ = [('items', c.POINTER(Range)), ('n', c.c_uint32), ('cap', c.c_uint32)]
+
+
 @unittest.skipUnless(shutil.which('cc'), 'host C compiler required')
 class GmemMap(unittest.TestCase):
     @classmethod
@@ -33,6 +37,13 @@ class GmemMap(unittest.TestCase):
         cls.lib.o2n_gmem_words.restype = c.c_size_t
         cls.lib.o2n_gmem_write.argtypes = [c.POINTER(Map), c.POINTER(c.c_uint32), c.c_size_t]
         cls.lib.o2n_gmem_write.restype = c.c_bool
+        cls.lib.o2n_gmem_list_add.argtypes = [c.POINTER(List), c.c_uint64, c.c_uint64, c.c_uint64]
+        cls.lib.o2n_gmem_list_add.restype = c.c_bool
+        cls.lib.o2n_gmem_build_scratch.argtypes = [c.c_uint32]
+        cls.lib.o2n_gmem_build_scratch.restype = c.c_size_t
+        cls.lib.o2n_gmem_build.argtypes = [c.POINTER(Map), c.POINTER(List), c.c_void_p,
+                                           c.POINTER(c.c_uint32)]
+        cls.lib.o2n_gmem_build.restype = c.c_bool
 
     @classmethod
     def tearDownClass(cls):
@@ -147,6 +158,59 @@ class GmemMap(unittest.TestCase):
                 self.assertEqual(self.lookup(words,address),expected.get(address),(iteration,address))
             for left,right in zip(self.ranges[:self.map.count],self.ranges[1:self.map.count]):
                 self.assertLessEqual(left.end,right.start)
+
+    def build(self, pieces, capacity):
+        lst = List()
+        for start, size, host in pieces:
+            if not self.lib.o2n_gmem_list_add(c.byref(lst), start, size, host):
+                return None
+        out = (Range * max(capacity, 1))()
+        m = Map(out, 0, capacity)
+        scratch = c.create_string_buffer(max(1, self.lib.o2n_gmem_build_scratch(lst.n)))
+        needed = c.c_uint32()
+        ok = self.lib.o2n_gmem_build(c.byref(m), c.byref(lst), scratch, c.byref(needed))
+        return ok, needed.value, [(r.start, r.end, r.host) for r in out[:m.count]]
+
+    def test_build_matches_one_by_one(self):
+        rng = random.Random(20261208)
+        for trial in range(400):
+            n = rng.randrange(0, 60)
+            span = rng.choice([200, 2000, 1 << 40])
+            pieces = []
+            for _ in range(n):
+                start = rng.randrange(span)
+                size = rng.randrange(1, 120) if span < 10000 else rng.randrange(1, 1 << 30)
+                # contiguous hosts sometimes, so merges happen
+                host = start + rng.choice([0, 0, 1 << 33, rng.randrange(1 << 40)])
+                pieces.append((start, size, host))
+            ref = (Range * 128)()
+            m = Map(ref, 0, 127)
+            for p in pieces:
+                self.assertTrue(self.lib.o2n_gmem_add(c.byref(m), *p))
+            want = [(r.start, r.end, r.host) for r in ref[:m.count]]
+            ok, needed, got = self.build(pieces, 127)
+            self.assertTrue(ok, trial)
+            self.assertEqual(needed, len(want), trial)
+            self.assertEqual(got, want, trial)
+
+    def test_build_over_capacity_counts_what_it_needs(self):
+        pieces = [(i * 100, 10, i * 100) for i in range(50)]
+        ok, needed, got = self.build(pieces, 20)
+        self.assertFalse(ok)
+        self.assertEqual(needed, 50)
+        self.assertEqual(got, [])
+        ok, needed, got = self.build(pieces, 50)
+        self.assertTrue(ok)
+        self.assertEqual(len(got), 50)
+
+    def test_build_rejects_like_add(self):
+        lst = List()
+        self.assertFalse(self.lib.o2n_gmem_list_add(c.byref(lst), 5, 0, 0))
+        self.assertFalse(self.lib.o2n_gmem_list_add(c.byref(lst), (1 << 64) - 8, 16, 0))
+        self.assertEqual(lst.n, 0)
+        ok, needed, got = self.build([], 10)
+        self.assertTrue(ok)
+        self.assertEqual((needed, got), (0, []))
 
 
 if __name__ == '__main__':

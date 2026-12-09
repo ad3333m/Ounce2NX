@@ -153,6 +153,43 @@ typedef struct {
 } O2nSbufEntry;
 _Static_assert(sizeof(O2nSbufEntry) == 48, "storage slot correction");
 
+/* Shader keys made ahead (tools/shaders/o2n_shprekey.py), next to the pack as
+   shaders.prekey, optional: the shaders of the game's BNSH files by where
+   their code lies in the memory pool the game makes over it. An
+   O2nPrekeyHeader, O2nPrekeyPool[pools], then O2nPrekeyEntry[entries], a
+   pool's entries together and sorted by offset. A pool of that size whose
+   O2N_PREKEY_PRINT bytes at offsets 0 and tail have the FNV-1a 64 print[0]
+   and print[1] holds these shaders: the runtime keeps their constants, notes
+   their keys and gives the code back when the pool is made (nvn_dk.c
+   prekey_pool), instead of one shader at a time as the game sets them. */
+#define O2N_PREKEY_NAME "shaders.prekey"
+#define O2N_PREKEY_MAGIC "O2NPREK1"
+#define O2N_PREKEY_POOLS_MAX 4096u
+#define O2N_PREKEY_MAX (1u << 20)
+#define O2N_PREKEY_PRINT 0x1000u
+typedef struct {
+    char magic[8];
+    uint32_t pools;
+    uint32_t entries;
+} O2nPrekeyHeader;
+typedef struct {
+    uint64_t size;     /* the pool's */
+    uint64_t tail;     /* pool offset of the page with the last code byte */
+    uint64_t print[2]; /* of the bytes at 0 and at tail */
+    uint32_t first, n; /* its entries */
+} O2nPrekeyPool;
+typedef struct {
+    uint64_t key;
+    uint64_t head; /* FNV-1a 64 of control 0..0x47 with 0x30..0x33 as zero (nvn.c shader_key) */
+    uint32_t off;  /* of the code area in the pool */
+    uint32_t ncode;
+    uint32_t c1a; /* where the shader's own constants start in the code area */
+    uint32_t reserved;
+} O2nPrekeyEntry;
+_Static_assert(sizeof(O2nPrekeyHeader) == 16, "shader key table header");
+_Static_assert(sizeof(O2nPrekeyPool) == 40, "shader key table pool");
+_Static_assert(sizeof(O2nPrekeyEntry) == 32, "shader key table entry");
+
 #define O2N_DKSH_MAGIC 0x48534B44u /* "DKSH" */
 typedef struct {
     uint32_t magic;

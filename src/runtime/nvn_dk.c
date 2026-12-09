@@ -7774,6 +7774,121 @@ static void chase_log(const uint8_t *base)
     }
 }
 
+/* Raw-memory table check (the culling dispatch, before it): the table words
+   bound for its command buffer, as the CPU wrote them and as a GPU copy reads
+   them, and the shader's own lookup (LoadMultiRaw: cached row, chunk hint,
+   then a binary search) run on both for the addresses it reads. */
+#define MAPCHK_BYTES (O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS * 4u + 0x1000u)
+static DkMemBlock g_mapchk;
+static uint32_t *g_mapchk_cpu;
+static uint32_t g_mapchk_bytes;
+static bool g_mapchk_failed;
+
+static void mapchk_take(DkCmdBuf cb)
+{
+    if (g_mapchk_failed || g_mapchk_bytes) {
+        return;
+    }
+    GmemSnapshot *raw = gmem_table(cb);
+    if (!raw || !raw->map.addr || !raw->map.size) {
+        O2N_INFO("NVN map check: no raw-memory table for the culling dispatch");
+        g_mapchk_failed = true;
+        return;
+    }
+    if (!g_mapchk) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, O2N_ALIGN_UP(MAPCHK_BYTES, DK_MEMBLOCK_ALIGNMENT));
+        g_mapchk = memblock_create(&mm);
+        g_mapchk_cpu = malloc(MAPCHK_BYTES);
+        if (!g_mapchk || !g_mapchk_cpu) {
+            g_mapchk_failed = true;
+            return;
+        }
+        memset(dkMemBlockGetCpuAddr(g_mapchk), 0xEE, MAPCHK_BYTES);
+    }
+    uint32_t n = raw->map.size < MAPCHK_BYTES ? raw->map.size : MAPCHK_BYTES;
+    memcpy(g_mapchk_cpu, raw->snapshot.data, n);
+    g_mapchk_bytes = n;
+    dkCmdBufCopyBuffer(cb, raw->map.addr, dkMemBlockGetGpuAddr(g_mapchk), n);
+    O2N_INFO("NVN map check: table at 0x%lx, %u bytes bound (%u bytes of CPU words, %u rows)",
+             (unsigned long)raw->map.addr, raw->map.size, raw->snapshot.bytes,
+             g_mapchk_cpu[7]);
+}
+
+/* LoadMultiRaw's lookup on table words w (nw of them): the row for address
+   a, or 0 when it misses; *how is 'h' (hint) or 's' (search). */
+static uint32_t mapchk_find(const uint32_t *w, uint32_t nw, uint64_t a, char *how)
+{
+    uint32_t a0 = (uint32_t)a, a1 = (uint32_t)(a >> 32);
+#define W(i) ((i) < nw ? w[(i)] : 0u)
+#define LE(r) (W((r) * 8 + 1) < a1 || (W((r) * 8 + 1) == a1 && W((r) * 8) <= a0))
+#define LT_END(r) (a1 < W((r) * 8 + 3) || (a1 == W((r) * 8 + 3) && a0 < W((r) * 8 + 2)))
+    uint32_t t1 = W(7) ? W(7) - 1 : 0;
+    uint32_t t2 = t1 < 0x2000u ? t1 : 0x1FFFu;
+    uint32_t key = (a1 << 11) | (a0 >> 21);
+    uint32_t slot = key & 0x1FFFu;
+    uint32_t h = W((slot <= t2 ? slot : 0) * 8 + 6);
+    uint32_t r = h & 0x1FFFu;
+    *how = 'h';
+    if (!(r && (h >> 13) == key && a1 < 256 && r <= t2)) {
+        *how = 's';
+        r = 0;
+        for (uint32_t step = 0x1000; step; step >>= 1) {
+            uint32_t c = r + step;
+            if (c <= t2 && LE(c)) {
+                r = c;
+            }
+        }
+    }
+    bool hit = LT_END(r);
+#undef W
+#undef LE
+#undef LT_END
+    return hit ? r : 0;
+}
+
+static void mapchk_one(const uint32_t *g, uint64_t a)
+{
+    uint32_t nw = g_mapchk_bytes / 4;
+    char hc = 0, hg = 0;
+    uint32_t rc = mapchk_find(g_mapchk_cpu, nw, a, &hc);
+    uint32_t rg = mapchk_find(g, nw, a, &hg);
+    const uint32_t *c = g_mapchk_cpu + rc * 8, *x = g + rg * 8;
+    O2N_INFO("NVN map check 0x%lx: CPU row %u (%c) %08x%08x..%08x%08x off %08x%08x; GPU row %u (%c) "
+             "%08x%08x..%08x%08x off %08x%08x",
+             (unsigned long)a, rc, hc, c[1], c[0], c[3], c[2], c[5], c[4], rg, hg, x[1], x[0], x[3],
+             x[2], x[5], x[4]);
+}
+
+static void mapchk_log(void)
+{
+    if (!g_mapchk_bytes) {
+        return;
+    }
+    const uint32_t *g = dkMemBlockGetCpuAddr(g_mapchk);
+    uint32_t nw = g_mapchk_bytes / 4, diff = 0, first = ~0u;
+    for (uint32_t i = 0; i < nw; i++) {
+        if (g[i] != g_mapchk_cpu[i]) {
+            if (!diff) {
+                first = i;
+            }
+            diff++;
+        }
+    }
+    O2N_INFO("NVN map check: %u words, %u differ between the CPU and the GPU copy%s", nw, diff,
+             diff ? " (first below)" : "");
+    if (diff) {
+        O2N_INFO("NVN map check: first difference at word %u: CPU %08x, GPU %08x", first,
+                 g_mapchk_cpu[first], g[first]);
+    }
+    for (uint32_t i = 0; i < g_chase_n; i++) {
+        mapchk_one(g, g_chase[i].p1);
+        if (g_chase[i].p2) {
+            mapchk_one(g, g_chase[i].p2);
+        }
+    }
+}
+
 static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t *g, uint64_t ind,
                       bool pre)
 {
@@ -7811,6 +7926,7 @@ static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t
     DkGpuAddr at = dkMemBlockGetGpuAddr(g_csrb) + (DkGpuAddr)i * CSRB_ENT;
     if (i == 0) {
         chase_take(q, cb);
+        mapchk_take(cb);
         /* The first entry: uniform buffers 0 and 1 whole (up to CSRB_UB0 and
            CSRB_UB1 bytes), after the entries. */
         for (uint32_t u = 0; u < 2; u++) {
@@ -7949,6 +8065,7 @@ static void csrb_log(void)
     }
     const uint8_t *base = dkMemBlockGetCpuAddr(g_csrb);
     chase_log(base);
+    mapchk_log();
     csrb_ptrs(base);
     if (g_csrb_n) {
         const CsrbEnt *e = &g_csrb_ent[0];

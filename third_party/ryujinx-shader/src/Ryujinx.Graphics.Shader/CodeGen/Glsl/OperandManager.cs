@@ -130,6 +130,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
                                 isPerPatch);
 
                             return varType & AggregateType.ElementTypeMask;
+
+                        // Ounce2NX: a raw global load (o2nGlobalLoad, o2nGlobalVectorN) returns uint.
+                        // Typed as the default float, it came out as floatBitsToInt(o2nGlobalLoad(..))
+                        // or a float temporary assigned from it: GLSL converts the uint to float by
+                        // value there (0x9d0b0000 read as 0x4f1d0b00), so every word read through
+                        // raw memory but 0 was wrong (EVT94). Raw global atomics keep their own types.
+                        case StorageKind.GlobalMemory:
+                        case StorageKind.GlobalMemoryVector:
+                            if (operation.Inst == Instruction.Load)
+                            {
+                                return AggregateType.U32;
+                            }
+
+                            break;
                     }
                 }
                 else if (operation.Inst == Instruction.Call)

@@ -7864,11 +7864,12 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     if (g_mesh_draws == 1 && !g_pass_first && g_presents_seen > 300) {
         /* A game that never registers an image (Zelda) starts its 3D world
            with its first mesh draw: the pass summary and readback that come
-           300 presents after the start run 30 presents (a second) after
-           this draw. With the diagnostics setting off too, for that one
-           frame only (pass_frame): the setting's own boot self-tests stop
-           Zelda at its start (EVT71d, EVT79). */
-        g_pass_first = g_presents_seen - 270;
+           300 and 1200 presents after the start run 5 and 905 presents
+           after this draw (EVT81 ran out of memory and faulted the GPU 30
+           presents after it). With the diagnostics setting off too, for
+           those frames only (pass_frame): the setting's own boot self-tests
+           stop Zelda at its start (EVT71d, EVT79). */
+        g_pass_first = g_presents_seen - 295;
         g_pass_mesh = true;
         O2N_INFO("NVN: no image registered yet: the first mesh draw (present %lu) starts the pass "
                  "diagnostics; their readback is after present %lu",

@@ -31,9 +31,10 @@ em outra máquina (WSL com acesso direto ao cartão SD).
 - `/switch/ounce2nx/games/oot-test/settings.ini`: `log_level = info`, `ipc_trace = first`,
   `render 960x540`, `texture_size = 256`.
 - A imagem RomFS do jogo (186.583 arquivos) está no cartão como `romfs.o2n-image/0..6`
-  ao lado de uma pasta `romfs` vazia (gerada por `tools/host/o2n_romfs_image.c`;
-  verificador `work/verify-romfs-image.py`). Os arquivos originais do jogo só
-  existem aí ou no dump do usuário.
+  ao lado de uma pasta `romfs` vazia. Ela é refeita de um dump novo com
+  `make romfs-tools` e `tools/romfs-prep/o2n_romfs_prep.py all --profile games/oot-test`
+  (texturas, modelos, HeapDef, RSTB, imagem e conferência; ver `docs/romfs.md`).
+  Só o `shaders.fix.pack` depende de dumps de shader feitos no console.
 - `/switch/ounce2nx/install/Pokopia.nsp` foi movido pelo usuário (vai voltar).
 
 ## O que o runtime faz hoje com a memória (limite do processo: 3285 MiB)

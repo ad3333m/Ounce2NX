@@ -5522,6 +5522,25 @@ static void nvnCommandBufferBindTextures(O2nNvnCmd *c, int st, int first, int n,
     }
 }
 
+/* Switch 2. Zelda: Ocarina of Time binds the textures of its 3D scene with
+   it (EVT69: about 790 calls a frame; the scene drew nothing while it was a
+   stub). Its arguments are BindTextures': the game's call sites (main
+   +0x73a78, +0xe25e0) pass the command buffer, the stage (0 vertex, 1
+   fragment), the first slot, the count and a pointer to the handles. What
+   "deferred" defers is not known: the handles are read here, when the game
+   records the call, as BindTextures reads them. */
+static void nvnCommandBufferBindTexturesDeferred(O2nNvnCmd *c, int st, int first, int n,
+                                                 const uint64_t *h)
+{
+    static bool once;
+    if (!__atomic_exchange_n(&once, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("NVN: nvnCommandBufferBindTexturesDeferred: bound as BindTextures (the handles "
+                 "read when the game records it; first call stage %d, first %d, count %d)",
+                 st, first, n);
+    }
+    nvnCommandBufferBindTextures(c, st, first, n, h);
+}
+
 static void nvnCommandBufferBindImages(O2nNvnCmd *c, int st, int first, int n, const uint64_t *h)
 {
     for (int i = 0; h && i < n; i++) {
@@ -7075,7 +7094,6 @@ S2(nvnCommandBufferBindSeparateSamplersDeferred, S2_S2U)
 S2(nvnCommandBufferBindSeparateTexturesDeferred, S2_S2U)
 S2(nvnCommandBufferBindShadingRateImage, S2_VRS)
 S2(nvnCommandBufferBindStorageBuffersDeferred, S2_S2U)
-S2(nvnCommandBufferBindTexturesDeferred, S2_S2U)
 S2(nvnCommandBufferBindUniformBuffersDeferred, S2_S2U)
 S2(nvnCommandBufferBuildAccelerationStructures, S2_RT)
 S2(nvnCommandBufferCompactAccelerationStructure, S2_RT)

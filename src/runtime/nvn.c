@@ -7018,12 +7018,35 @@ static void nvnCommandBufferEvaluateDlss(O2nNvnCmd *c, NvnDlssNet *n, const NvnD
  * (x0 and v0), which is NVN's failure (FALSE, NULL, 0, 0.0f).
  * nvnDeviceGetInteger answers 0 (unsupported) for the capability items of
  * these features. */
+/* Each one the game called is counted (the frame pacing report in nvn_dk.c
+   lists them from the service thread): how often the game leans on a
+   feature that draws nothing here. */
+const char *g_o2n_nvn_s2_name[O2N_NVN_S2_SEEN_MAX];
+uint32_t g_o2n_nvn_s2_calls[O2N_NVN_S2_SEEN_MAX];
+uint32_t g_o2n_nvn_s2_seen;
+
+static uint32_t s2_slot(const char *name)
+{
+    uint32_t i = __atomic_fetch_add(&g_o2n_nvn_s2_seen, 1, __ATOMIC_RELAXED);
+    if (i >= O2N_NVN_S2_SEEN_MAX) {
+        return O2N_NVN_S2_SEEN_MAX;
+    }
+    __atomic_store_n(&g_o2n_nvn_s2_name[i], name, __ATOMIC_RELEASE);
+    return i;
+}
+
 #define S2(name, what)                                                                             \
     static uint64_t name(void)                                                                     \
     {                                                                                              \
+        static uint32_t slot_ = O2N_NVN_S2_SEEN_MAX + 1;                                           \
         static bool once_;                                                                         \
         if (!__atomic_exchange_n(&once_, true, __ATOMIC_RELAXED)) {                                \
             O2N_ERR("NVN: " #name ": " what "; it does nothing here");                            \
+            __atomic_store_n(&slot_, s2_slot(#name), __ATOMIC_RELEASE);                            \
+        }                                                                                          \
+        uint32_t s_ = __atomic_load_n(&slot_, __ATOMIC_ACQUIRE);                                   \
+        if (s_ < O2N_NVN_S2_SEEN_MAX) {                                                            \
+            __atomic_fetch_add(&g_o2n_nvn_s2_calls[s_], 1, __ATOMIC_RELAXED);                      \
         }                                                                                          \
         __asm__ volatile("movi v0.2d, #0" ::: "v0");                                               \
         return 0;                                                                                  \

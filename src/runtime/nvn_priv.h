@@ -1095,6 +1095,14 @@ bool o2n_nvn_code_gone(uint64_t addr, uint64_t size);
 
 /* Whether the shader pack lacks key (and its shader_swap replacement). */
 bool o2n_nvn_pack_lacks(uint64_t key);
+
+/* The Switch 2 calls that do nothing here (nvn.c S2) the game made, in the
+   order first called, and the calls each got (game threads count them; the
+   frame pacing report lists them). */
+#define O2N_NVN_S2_SEEN_MAX 32
+extern const char *g_o2n_nvn_s2_name[O2N_NVN_S2_SEEN_MAX];
+extern uint32_t g_o2n_nvn_s2_calls[O2N_NVN_S2_SEEN_MAX];
+extern uint32_t g_o2n_nvn_s2_seen;
 bool o2n_nvn_may_drop(uint64_t addr);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */

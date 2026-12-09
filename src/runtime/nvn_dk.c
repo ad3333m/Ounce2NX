@@ -16189,6 +16189,24 @@ static void fp_window_log(void)
         O2N_INFO("NVN: %u memory callback(s) not called so far: the game had turned them off",
                  cbs);
     }
+    {
+        /* nvn.c's Switch 2 stubs (S2): the calls each got so far. */
+        uint32_t n = __atomic_load_n(&g_o2n_nvn_s2_seen, __ATOMIC_RELAXED);
+        char line[512];
+        size_t at = 0;
+        for (uint32_t i = 0; i < n && i < O2N_NVN_S2_SEEN_MAX && at < sizeof(line); i++) {
+            const char *name = __atomic_load_n(&g_o2n_nvn_s2_name[i], __ATOMIC_ACQUIRE);
+            if (name) {
+                int w = snprintf(line + at, sizeof(line) - at, "%s%s %u", at ? ", " : "",
+                                 name + 3 /* without "nvn" */,
+                                 __atomic_load_n(&g_o2n_nvn_s2_calls[i], __ATOMIC_RELAXED));
+                at += w > 0 ? (size_t)w : 0;
+            }
+        }
+        if (at) {
+            O2N_INFO("NVN: Switch 2 calls that do nothing here, calls so far: %s", line);
+        }
+    }
     O2N_INFO("frame pacing: the presenting game thread ran %lu.%lu ms a frame on the CPU, from "
              "present to present (without its waits and the fps_limit sleep)",
              X10(pc));

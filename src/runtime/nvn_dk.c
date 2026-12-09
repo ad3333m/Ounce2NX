@@ -6553,10 +6553,23 @@ static void gmem_snapshot_free(void *ctx, O2nGmemSnapshot *node)
     free(snapshot);
 }
 
+/* deko3d fills a fence that a command list signals only when the list is
+   submitted; until then the fence's first word (its type) stays 0, and
+   dkFenceWait passes such a fence at once (deko3d 0.5.0 Fence::wait returns
+   success for any type but internal and external). A snapshot retired, then
+   checked again before its list went out, was destroyed while that list
+   still held draws that read it: the GPU, lists behind, faulted on its
+   unmapped block (EVT58). Not submitted yet: not done. */
 static bool gmem_snapshot_done(void *ctx, O2nGmemSnapshot *node)
 {
     (void)ctx;
-    return dkFenceWait(&((GmemSnapshot *)node)->done, 0) == DkResult_Success;
+    DkFence *f = &((GmemSnapshot *)node)->done;
+    uint32_t type;
+    memcpy(&type, f, sizeof(type));
+    if (type == 0) {
+        return false;
+    }
+    return dkFenceWait(f, 0) == DkResult_Success;
 }
 
 static void gmem_snapshot_retire(void *ctx, O2nGmemSnapshot *node)

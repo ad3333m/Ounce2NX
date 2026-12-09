@@ -7774,17 +7774,67 @@ static void csrb_ptrs(const uint8_t *base)
                         pool = slot;
                     }
                 }
-                O2N_INFO("NVN cs rb pointer 0x%lx (rb %u %s%u word %u): %s, pool %u%s", (unsigned long)a,
-                         i, s < 16 ? "sb" : "ub", s & 15, k,
+                O2N_INFO("NVN cs rb pointer 0x%lx (rb %u %s%u word %u): %s, pool %u%s; mapped to 0x%lx",
+                         (unsigned long)a, i, s < 16 ? "sb" : "ub", s & 15, k,
                          hit ? "in the raw-memory table" : "NOT in the raw-memory table", pool,
-                         fine > 0 ? " (in a texture's own block)" : fine == 0 ? " (in a range)" : "");
+                         fine > 0 ? " (in a texture's own block)" : fine == 0 ? " (in a range)" : "",
+                         (unsigned long)(hit ? a - hit->start + hit->host : 0));
             }
         }
     }
 }
 
+/* The raw-memory table's pieces by CPU address (host != start) that
+   overlap a piece by GPU address (host == start): where they do, the later
+   piece wins and a GPU address goes to other memory. */
+static void gmem_overlaps(void)
+{
+    const O2nGmemList *l = &g_gmem_prev;
+    if (!g_gmem_prev_valid) {
+        return;
+    }
+    uint64_t lo = ~0ull, hi = 0, clo = ~0ull, chi = 0;
+    uint32_t n = 0, cpu = 0, logged = 0;
+    for (uint32_t j = 0; j < l->n; j++) {
+        const O2nGmemRange *g = &l->items[j];
+        if (g->host == g->start) {
+            lo = g->start < lo ? g->start : lo;
+            hi = g->end > hi ? g->end : hi;
+        } else {
+            cpu++;
+            clo = g->start < clo ? g->start : clo;
+            chi = g->end > chi ? g->end : chi;
+        }
+    }
+    for (uint32_t j = 0; j < l->n; j++) {
+        const O2nGmemRange *c = &l->items[j];
+        if (c->host == c->start || c->end <= lo || c->start >= hi) {
+            continue;
+        }
+        for (uint32_t k = 0; k < l->n; k++) {
+            const O2nGmemRange *g = &l->items[k];
+            if (g->host != g->start || g->end <= c->start || g->start >= c->end) {
+                continue;
+            }
+            n++;
+            if (logged < 12) {
+                logged++;
+                O2N_INFO("NVN raw table: piece %u by CPU address 0x%lx..0x%lx (to 0x%lx) overlaps piece "
+                         "%u by GPU address 0x%lx..0x%lx; %s wins",
+                         j, (unsigned long)c->start, (unsigned long)c->end, (unsigned long)c->host, k,
+                         (unsigned long)g->start, (unsigned long)g->end,
+                         j > k ? "the CPU one" : "the GPU one");
+            }
+        }
+    }
+    O2N_INFO("NVN raw table: %u pieces, %u by CPU address (0x%lx..0x%lx), GPU ones over 0x%lx..0x%lx; "
+             "%u overlaps between the two",
+             l->n, cpu, (unsigned long)clo, (unsigned long)chi, (unsigned long)lo, (unsigned long)hi, n);
+}
+
 static void csrb_log(void)
 {
+    gmem_overlaps();
     if (!g_csrb) {
         return;
     }

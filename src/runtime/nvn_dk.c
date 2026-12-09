@@ -7612,6 +7612,7 @@ static bool g_pass_on;        /* this frame is a pass summary frame (below) */
 #define MRB_PAR 0x40u   /* parameter words 0..15 at +0 */
 #define MRB_VTX 0x200u  /* vertex words at +MRB_PAR */
 #define MRB_IDX 0x100u  /* index words after them */
+#define MRB_REC 0x380u  /* the 64 bytes around the game's indirect record */
 #define MRB_WAIT 8u
 typedef struct {
     uint64_t key, ind;
@@ -7626,6 +7627,8 @@ static uint64_t g_mrb_present;
 #define MESH_WHY_MAX 8u
 static const char *g_mesh_why[MESH_WHY_MAX];
 static uint64_t g_mesh_why_n[MESH_WHY_MAX];
+/* Commands the render (0), compute (1) and copy (2) enables left out. */
+static uint64_t g_off_drops[3];
 /* The first mesh draw set g_pass_first: one pass summary and readback,
    with the diagnostics setting off too (mesh_draw). */
 static bool g_pass_mesh;
@@ -7765,6 +7768,11 @@ static void mrb_copy(DkCmdBuf cb, uint64_t key, const RecMeshDraw *r, const NvnP
     dkCmdBufCopyBuffer(cb, par, at, MRB_PAR);
     dkCmdBufCopyBuffer(cb, vtx.addr, at + MRB_PAR, vtx.size < MRB_VTX ? vtx.size : MRB_VTX);
     dkCmdBufCopyBuffer(cb, idx.addr, at + MRB_PAR + MRB_VTX, idx.size < MRB_IDX ? idx.size : MRB_IDX);
+    if (r->ind) {
+        /* The game's record and its neighbours: the 64-byte line it is in
+           (in the record's page, so mapped as the record is). */
+        dkCmdBufCopyBuffer(cb, r->ind & ~(DkGpuAddr)0x3F, at + MRB_REC, 0x40);
+    }
     g_mrb_ent[i] = (MrbEnt){key, r->ind, r->count, p->mi.words, p->mi.max_v,
                             (uint32_t)p->mi.max_p * p->mi.verts, cap};
     g_mrb_present = g_presents_seen;
@@ -7785,6 +7793,10 @@ static void mrb_log(uint64_t n)
     for (uint32_t k = 0; k < MESH_WHY_MAX && g_mesh_why[k]; k++) {
         O2N_INFO("NVN mesh rb:   skipped %lu: %s", (unsigned long)g_mesh_why_n[k], g_mesh_why[k]);
     }
+    O2N_INFO("NVN mesh rb: commands left out so far: %lu dispatches with compute off, %lu draws "
+             "or clears with render off, %lu copies with copy off; %lu in frames not shown",
+             (unsigned long)g_off_drops[1], (unsigned long)g_off_drops[0],
+             (unsigned long)g_off_drops[2], (unsigned long)g_pg_dropped);
     for (uint32_t i = 0; i < g_mrb_n; i++) {
         const MrbEnt *e = &g_mrb_ent[i];
         const uint32_t *w = (const uint32_t *)(base + i * MRB_ENT);
@@ -7807,6 +7819,14 @@ static void mrb_log(uint64_t n)
         }
         O2N_INFO("NVN mesh rb %u:   indices %u %u %u %u %u %u (last of the first 64: %u)", i, x[0],
                  x[1], x[2], x[3], x[4], x[5], x[63]);
+        if (e->ind) {
+            const uint32_t *l = w + MRB_REC / 4;
+            O2N_INFO("NVN mesh rb %u:   record line at 0x%lx (record at +0x%x): %08x %08x %08x %08x "
+                     "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                     i, (unsigned long)(e->ind & ~0x3Full), (unsigned)(e->ind & 0x3F), l[0], l[1],
+                     l[2], l[3], l[4], l[5], l[6], l[7], l[8], l[9], l[10], l[11], l[12], l[13],
+                     l[14], l[15]);
+        }
     }
 }
 
@@ -10203,6 +10223,46 @@ static void pass_ids(uint32_t *ids, uint32_t *count, const uint64_t *handles, ui
     }
 }
 
+static uint64_t cs_key(const NvnReplayState *rs);
+
+/* On a pass summary frame: one line a dispatch (at most PASS_DISP_MAX in
+   the run), its compute shader, workgroups, the enables that may leave it
+   out and its storage buffers (to find what writes the mesh draws'
+   indirect records). */
+#define PASS_DISP_MAX 160u
+static uint32_t g_pass_disp_lines;
+
+static void pass_dispatch_line(const NvnQueueHost *q, uint32_t qi, uint32_t op, const void *pl)
+{
+    if (g_pass_disp_lines >= PASS_DISP_MAX) {
+        return;
+    }
+    g_pass_disp_lines++;
+    const NvnReplayState *rs = &q->rs;
+    char gr[48];
+    if (op == OP_DISPATCH) {
+        const RecWords *r = pl;
+        snprintf(gr, sizeof(gr), "%u %u %u", r->words[0], r->words[1], r->words[2]);
+    } else {
+        const RecBuffer *r = pl;
+        snprintf(gr, sizeof(gr), "indirect at 0x%lx", (unsigned long)r->addr);
+    }
+    char sb[640];
+    size_t len = 0;
+    sb[0] = 0;
+    for (uint32_t s = 0; s < 16 && len + 48 < sizeof(sb); s++) {
+        if (rs->ssbo[5][s][0]) {
+            len += (size_t)snprintf(sb + len, sizeof(sb) - len, " %u:0x%lx+0x%lx", s,
+                                    (unsigned long)rs->ssbo[5][s][0],
+                                    (unsigned long)rs->ssbo[5][s][1]);
+        }
+    }
+    O2N_INFO("NVN pass dispatch q%u pass %lu: shader %016lx%s%s, groups %s; storage buffers%s", qi + 1,
+             (unsigned long)g_pass_count, (unsigned long)cs_key(rs),
+             rs->compute_off ? " (compute off)" : "", rs->unshown ? " (frame not shown)" : "", gr,
+             len ? sb : " none");
+}
+
 static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
 {
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
@@ -10295,6 +10355,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_DISPATCH:
     case OP_DISPATCH_INDIRECT:
         p->dispatches++;
+        pass_dispatch_line(q, qi, op, pl);
         /* The compute images and textures bound (NVN stage 5): read back
            with the targets. */
         pass_ids(p->img_id, &p->nimg, q->rs.img[5], 2);
@@ -12853,6 +12914,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         (rs->compute_off && (op == OP_DISPATCH || op == OP_DISPATCH_INDIRECT)) ||
         (rs->copy_off && (op == OP_COPY_BUF || op == OP_COPY_B2T || op == OP_COPY_T2B ||
                           op == OP_COPY_T2T || op == OP_CLEAR_BUF))) {
+        g_off_drops[op == OP_DISPATCH || op == OP_DISPATCH_INDIRECT ? 1
+                    : op == OP_COPY_BUF || op == OP_COPY_B2T || op == OP_COPY_T2B ||
+                            op == OP_COPY_T2T || op == OP_CLEAR_BUF
+                        ? 2
+                        : 0]++;
         o2n_cs_reset(&g_cs);
         return;
     }

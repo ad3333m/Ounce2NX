@@ -424,7 +424,7 @@ int o2n_rovl_parse(const uint8_t *d, size_t n, uint64_t pack_size, O2nRovlEntry 
     if (esz != O2N_ROVL_ENTRY) {
         return rovl_err(err, errsz, "unknown entry size", UINT32_MAX);
     }
-    if (count > max || count > O2N_ROVL_MAX) {
+    if (count > max) {
         return rovl_err(err, errsz, "too many entries", UINT32_MAX);
     }
     uint64_t table_end = O2N_ROVL_HEADER + (uint64_t)count * O2N_ROVL_ENTRY;

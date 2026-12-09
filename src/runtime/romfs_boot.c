@@ -375,16 +375,23 @@ static uint32_t image_read(uint64_t off, uint64_t addr, uint64_t size)
     while (done < size) {
         uint64_t at = off + done, n = size - done;
         const ImageOvl *hit = NULL;
-        for (uint32_t i = 0; i < g_image_novl; i++) {
-            if (ov[i].at + ov[i].length <= at) {
-                continue;
+        /* The first range that ends past at: the ranges are sorted and do
+           not overlap, and a pack may hold thousands (EVT105). */
+        uint32_t lo = 0, hi = g_image_novl;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (ov[mid].at + ov[mid].length <= at) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
-            if (ov[i].at <= at) {
-                hit = &ov[i];
-            } else if (ov[i].at - at < n) {
-                n = ov[i].at - at; /* the image's own bytes up to the range */
+        }
+        if (lo < g_image_novl) {
+            if (ov[lo].at <= at) {
+                hit = &ov[lo];
+            } else if (ov[lo].at - at < n) {
+                n = ov[lo].at - at; /* the image's own bytes up to the range */
             }
-            break;
         }
         uint32_t rc;
         if (!hit) {
@@ -723,20 +730,73 @@ static bool overlay_check(const O2nRovlEntry *r, uint32_t e, uint8_t *buf)
     return true;
 }
 
-/* A file of the image by its path (relative, '/' between names): its data's
-   offset in the image and its size, through the image's own hash tables. */
-static bool image_find(const char *path, uint64_t *at, uint64_t *size)
+/* The image's directory and file tables and their hash tables, read whole
+   for the overlay's lookups: from the card a lookup takes several reads, and
+   a pack may name thousands of files (EVT105: 11616). */
+#define IMAGE_TABS_MAX (48u << 20)
+typedef struct {
+    uint8_t *hash[2], *tab[2]; /* [0] directories, [1] files */
+    uint64_t hashn[2], tab_size[2], data;
+} ImageTabs;
+
+static void image_tabs_free(ImageTabs *t)
 {
+    for (int k = 0; k < 2; k++) {
+        free(t->hash[k]);
+        free(t->tab[k]);
+        t->hash[k] = t->tab[k] = NULL;
+    }
+}
+
+/* False, with err set, if the header is not readable, the tables are past
+   IMAGE_TABS_MAX together, or there is no memory for them. */
+static bool image_tabs_load(ImageTabs *t, char *err, size_t errsz)
+{
+    memset(t, 0, sizeof(*t));
     uint8_t h[0x50];
     if (image_read_raw(0, (uint64_t)(uintptr_t)h, sizeof(h)) != 0) {
+        snprintf(err, errsz, "the image's header is not readable");
         return false;
     }
-    uint64_t dh = o2n_rd64(h + 0x08), dhn = o2n_rd64(h + 0x10) / 4, dt = o2n_rd64(h + 0x18);
-    uint64_t dts = o2n_rd64(h + 0x20), fh = o2n_rd64(h + 0x28), fhn = o2n_rd64(h + 0x30) / 4;
-    uint64_t ft = o2n_rd64(h + 0x38), fts = o2n_rd64(h + 0x40), data = o2n_rd64(h + 0x48);
-    if (!dhn || !fhn) {
+    uint64_t at[4], sz[4];
+    for (int k = 0; k < 4; k++) {
+        at[k] = o2n_rd64(h + 0x08 + 0x10 * k);
+        sz[k] = o2n_rd64(h + 0x10 + 0x10 * k);
+    }
+    t->data = o2n_rd64(h + 0x48);
+    uint64_t all = 0;
+    for (int k = 0; k < 4; k++) {
+        if (sz[k] > IMAGE_TABS_MAX || (all += sz[k]) > IMAGE_TABS_MAX) {
+            snprintf(err, errsz, "the image's tables are over %u MiB", IMAGE_TABS_MAX >> 20);
+            return false;
+        }
+    }
+    if (sz[0] < 4 || sz[2] < 4) {
+        snprintf(err, errsz, "the image has no hash tables");
         return false;
     }
+    /* Header order: directory hash, directories, file hash, files. */
+    uint8_t **dst[4] = {&t->hash[0], &t->tab[0], &t->hash[1], &t->tab[1]};
+    for (int k = 0; k < 4; k++) {
+        *dst[k] = (uint8_t *)malloc(sz[k] ? sz[k] : 1);
+        if (!*dst[k] || (sz[k] && image_read_raw(at[k], (uint64_t)(uintptr_t)*dst[k], sz[k]))) {
+            snprintf(err, errsz, "%s %lu KiB of the image's tables",
+                     *dst[k] ? "cannot read" : "no memory for", (unsigned long)(sz[k] >> 10));
+            image_tabs_free(t);
+            return false;
+        }
+    }
+    t->hashn[0] = sz[0] / 4;
+    t->hashn[1] = sz[2] / 4;
+    t->tab_size[0] = sz[1];
+    t->tab_size[1] = sz[3];
+    return true;
+}
+
+/* A file of the image by its path (relative, '/' between names): its data's
+   offset in the image and its size, through the image's own hash tables. */
+static bool image_find(const ImageTabs *t, const char *path, uint64_t *at, uint64_t *size)
+{
     uint32_t parent = 0; /* the root's entry */
     const char *p = path;
     for (;;) {
@@ -745,32 +805,22 @@ static bool image_find(const char *path, uint64_t *at, uint64_t *size)
         if (!len || len > 0x300) {
             return false;
         }
-        bool file = !slash;
-        uint64_t hash_tab = file ? fh : dh, tab = file ? ft : dt, tab_size = file ? fts : dts;
+        const int file = !slash;
+        const uint8_t *tab = t->tab[file];
+        const uint64_t tab_size = t->tab_size[file];
         uint32_t head = file ? 0x20 : 0x18, next_at = file ? 24 : 16;
-        uint32_t b = o2n_romfs_hash(parent, p, len) % (uint32_t)(file ? fhn : dhn);
-        uint8_t w[4];
-        if (image_read_raw(hash_tab + (uint64_t)b * 4, (uint64_t)(uintptr_t)w, 4) != 0) {
-            return false;
-        }
-        uint32_t eo = o2n_rd32(w);
+        uint32_t b = o2n_romfs_hash(parent, p, len) % (uint32_t)t->hashn[file];
+        uint32_t eo = o2n_rd32(t->hash[file] + (uint64_t)b * 4);
         bool found = false;
         for (uint32_t steps = 0; eo != O2N_ROMFS_EMPTY && steps < 4096; steps++) {
-            uint8_t e[0x20 + 0x300];
             if ((uint64_t)eo + head > tab_size) {
                 return false;
             }
-            uint64_t n = head + len;
-            if (n > tab_size - eo) {
-                n = tab_size - eo;
-            }
-            if (image_read_raw(tab + eo, (uint64_t)(uintptr_t)e, n) != 0) {
-                return false;
-            }
-            if (o2n_rd32(e) == parent && o2n_rd32(e + head - 4) == len && n == head + len &&
-                memcmp(e + head, p, len) == 0) {
+            const uint8_t *e = tab + eo;
+            if (o2n_rd32(e) == parent && o2n_rd32(e + head - 4) == len &&
+                len <= tab_size - eo - head && memcmp(e + head, p, len) == 0) {
                 if (file) {
-                    *at = data + o2n_rd64(e + 8);
+                    *at = t->data + o2n_rd64(e + 8);
                     *size = o2n_rd64(e + 16);
                     return true;
                 }
@@ -787,8 +837,17 @@ static bool image_find(const char *path, uint64_t *at, uint64_t *size)
     }
 }
 
+static int image_ovl_cmp(const void *a, const void *b)
+{
+    const ImageOvl *x = a, *y = b;
+    return x->at < y->at ? -1 : x->at > y->at;
+}
+
 /* movies.pack for a game served from its image (o2n/romfs.h): each range is
-   found by its file's path in the image and checked as for the folder. */
+   found by its file's path in the image and checked as for the folder. All
+   of its ranges are served, or none: a pack can hold a size table lowered
+   for the files it carries (EVT105's texture cut), and the table without
+   its files, or the files without it, would not match the game's reads. */
 static void image_overlay_start(const char *path)
 {
     const char *dev = "sdmc:";
@@ -797,6 +856,7 @@ static void image_overlay_start(const char *path)
     if (!sd || strncmp(path, dev, strlen(dev)) != 0 || stat(path, &st) != 0) {
         return;
     }
+    const u64 t0 = armGetSystemTick();
     s64 size = 0;
     Result rc = fsFsOpenFile(sd, path + strlen(dev), FsOpenMode_Read, &g_ovl_file);
     if (R_SUCCEEDED(rc)) {
@@ -806,28 +866,42 @@ static void image_overlay_start(const char *path)
         O2N_ERR("romfs image: open %s: 0x%x; the game's own bytes are served", path, rc);
         return;
     }
-    size_t tab = O2N_ROVL_HEADER + (size_t)O2N_ROVL_MAX * O2N_ROVL_ENTRY;
+    /* The entry table's size from the header, up to O2N_ROVL_IMAGE_MAX
+       entries (o2n_rovl_parse refuses a count past that). */
+    uint8_t head[O2N_ROVL_HEADER];
+    u64 got = 0;
+    uint32_t count = 0;
+    if (size >= (s64)O2N_ROVL_HEADER &&
+        R_SUCCEEDED(fsFileRead(&g_ovl_file, 0, head, sizeof(head), FsReadOption_None, &got)) &&
+        got == sizeof(head)) {
+        count = o2n_rd32(head + 8);
+    }
+    const uint32_t room = count < O2N_ROVL_IMAGE_MAX ? count : O2N_ROVL_IMAGE_MAX;
+    size_t tab = O2N_ROVL_HEADER + (size_t)room * O2N_ROVL_ENTRY;
     if ((uint64_t)size < tab) {
         tab = (size_t)size;
     }
     uint8_t *buf = (uint8_t *)malloc(tab > O2N_ROVL_CHECK ? tab : O2N_ROVL_CHECK);
-    O2nRovlEntry *ents = (O2nRovlEntry *)calloc(O2N_ROVL_MAX, sizeof(O2nRovlEntry));
-    ImageOvl *ov = (ImageOvl *)calloc(O2N_ROVL_MAX, sizeof(ImageOvl));
-    u64 got = 0;
+    O2nRovlEntry *ents = (O2nRovlEntry *)calloc(room ? room : 1, sizeof(O2nRovlEntry));
+    ImageOvl *ov = (ImageOvl *)calloc(room ? room : 1, sizeof(ImageOvl));
     char err[128] = "";
     int n = -1;
     if (buf && ents && ov &&
         R_SUCCEEDED(fsFileRead(&g_ovl_file, 0, buf, tab, FsReadOption_None, &got)) &&
         got == tab) {
-        n = o2n_rovl_parse(buf, tab, (uint64_t)size, ents, O2N_ROVL_MAX, err, sizeof(err));
+        n = o2n_rovl_parse(buf, tab, (uint64_t)size, ents, O2N_ROVL_IMAGE_MAX, err, sizeof(err));
     } else {
-        snprintf(err, sizeof(err), "cannot read its entry table");
+        snprintf(err, sizeof(err), "cannot read its entry table (%u entries)", count);
+    }
+    ImageTabs tabs;
+    if (n > 0 && !image_tabs_load(&tabs, err, sizeof(err))) {
+        n = -1;
     }
     uint32_t kept = 0;
     uint64_t bytes = 0;
     for (int i = 0; i < n; i++) {
         uint64_t at = 0, fsize = 0;
-        if (!image_find(ents[i].path, &at, &fsize)) {
+        if (!image_find(&tabs, ents[i].path, &at, &fsize)) {
             O2N_ERR("romfs image: %s names %s, which the image does not have; left out",
                     O2N_ROVL_NAME, ents[i].path);
             continue;
@@ -847,29 +921,31 @@ static void image_overlay_start(const char *path)
                     O2N_ROVL_NAME, ents[i].path, (unsigned long)ents[i].offset);
             continue;
         }
-        ImageOvl r = {at + ents[i].offset, ents[i].length, ents[i].data};
-        uint32_t k = kept;
-        while (k && ov[k - 1].at > r.at) {
-            ov[k] = ov[k - 1];
-            k--;
-        }
-        ov[k] = r;
-        kept++;
-        bytes += r.length;
+        ov[kept++] = (ImageOvl){at + ents[i].offset, ents[i].length, ents[i].data};
+        bytes += ents[i].length;
+    }
+    if (n > 0) {
+        image_tabs_free(&tabs);
     }
     free(ents);
     free(buf);
-    for (uint32_t i = 1; i < kept; i++) {
+    qsort(ov, kept, sizeof(*ov), image_ovl_cmp);
+    for (uint32_t i = 1; i < kept && n >= 0; i++) {
         if (ov[i - 1].at + ov[i - 1].length > ov[i].at) {
             snprintf(err, sizeof(err), "two ranges overlap in the image");
-            kept = 0;
             n = -1;
         }
     }
-    if (n < 0) {
-        O2N_ERR("romfs image: %s: %s; the game's own bytes are served", path, err);
+    if (n > 0 && kept < (uint32_t)n) {
+        snprintf(err, sizeof(err), "%u of its %d ranges were left out, so none is served",
+                 (uint32_t)n - kept, n);
+        n = -1;
     }
-    if (!kept) {
+    const unsigned long ms = (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull);
+    if (n < 0) {
+        O2N_ERR("romfs image: %s: %s; the game's own bytes are served (%lu ms)", path, err, ms);
+    }
+    if (n <= 0) {
         fsFileClose(&g_ovl_file);
         free(ov);
         return;
@@ -878,8 +954,9 @@ static void image_overlay_start(const char *path)
                                         NULL};
     g_image_novl = kept;
     __atomic_store_n(&g_image_ovl, ov, __ATOMIC_RELEASE);
-    O2N_INFO("romfs image: %s: %u of %d ranges are served from it (0x%lx bytes)", O2N_ROVL_NAME,
-             kept, n, (unsigned long)bytes);
+    O2N_INFO("romfs image: %s: %u of %d ranges are served from it (0x%lx bytes; checked in %lu "
+             "ms)",
+             O2N_ROVL_NAME, kept, n, (unsigned long)bytes, ms);
 }
 
 void o2n_romfs_overlay_start(const char *path)

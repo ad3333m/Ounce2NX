@@ -125,6 +125,9 @@ bool o2n_romfs_part_at(const uint64_t *sizes, uint32_t n, uint64_t off, uint32_t
 #define O2N_ROVL_PATH 0x100u
 #define O2N_ROVL_CHECK 4096u
 #define O2N_ROVL_MAX 256u
+/* A pack over a game's image may hold more: a texture cut is one range for
+   each file it changed (EVT105: 11589 textures and the size table). */
+#define O2N_ROVL_IMAGE_MAX 16384u
 
 typedef struct {
     char path[O2N_ROVL_PATH];

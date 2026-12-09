@@ -5576,11 +5576,38 @@ static void queue_flush(DkQueue dq)
     }
 }
 
+/* GPU command list (GPFIFO) entries. deko3d makes them when a list is
+   submitted: one for each stretch of the command buffer between its control
+   commands, and one for the queue's own commands before such a stretch (a
+   compute dispatch, a fence wait or signal: LIST_ENTS_DISPATCH with the
+   stretch after it). An indirect dispatch takes one more for its
+   arguments, an indirect draw two (its arguments and the stretch after
+   them). libnx hands the entries to the GPU driver when 2040 are waiting,
+   all in one submission, which the driver takes only into an all but empty
+   ring of 2048: EVT96's first frame with task shader draws (about 9 entries
+   each: 3 dispatches and an indirect draw) made one of 2041 inside a
+   submit. The driver timed out on it (result 0xd5c: libnx's Nvidia module,
+   Timeout) at every try, the syncs in it were never signalled, and the game
+   waited for them for good. A list now ends (list_split, at a record
+   boundary) once its count passes LIST_ENTS_MAX, far below 2040 even if
+   the count is low by half: each submission is small enough for a ring the
+   GPU is still working through. */
+#define LIST_ENTS_MAX 384u
+#define LIST_ENTS_DISPATCH 2u
+#define LIST_ENTS_INDIRECT 3u
+#define LIST_ENTS_DRAW_INDIRECT 2u
+
+static inline void list_ents(NvnQueueHost *q, uint32_t n)
+{
+    q->list_ents += n;
+}
+
 static void ring_begin(NvnQueueHost *q)
 {
     QueueRing *r = &g_rings[q - g_nvn.queues];
     dkCmdBufClear(q->cb);
     r->ntouched = 0;
+    q->list_ents = 0;
     ring_take(q, r);
 }
 
@@ -8561,6 +8588,18 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     while (ok && done < total) {
         uint32_t n = gpu_n ? cap : (total - done < cap ? total - done : cap);
         uint32_t tn = !ts ? 0u : r->ind ? nt : (total - done < nt ? total - done : nt);
+        /* Its GPU command list entries (list_ents): the mesh shader's
+           dispatch and, from the GPU, the draw's arguments; a task shader's
+           dispatch and the meshfix run after it; the meshfix run on the
+           game's record. */
+        uint32_t ents = gpu_n ? LIST_ENTS_INDIRECT + LIST_ENTS_DRAW_INDIRECT : LIST_ENTS_DISPATCH;
+        if (ts) {
+            ents += (r->ind ? LIST_ENTS_INDIRECT : LIST_ENTS_DISPATCH) + LIST_ENTS_DISPATCH;
+        }
+        if (r->ind) {
+            ents += LIST_ENTS_DISPATCH;
+        }
+        list_ents(q, ents);
         uint32_t w[15] = {gpu_n ? 0u : r->first + done, pv, cap, n};
         w[13] = tpw;
         w[14] = nt;
@@ -12250,6 +12289,8 @@ static void clear_buffer(NvnQueueHost *q, const RecClearBuf *r)
 /* nvnCommandBufferMultiDraw*IndirectCount: deko3d draws a known number of
    indirect draws only, so the count is read on the CPU: the commands so far
    are submitted and waited for. A stall; logged once. */
+static void list_split(NvnQueueHost *q);
+
 static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
 {
     ONCE("NVN: MultiDraw*IndirectCount: the draw count is read on the CPU (the queue waits for "
@@ -12272,6 +12313,11 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
     bool idx = r->type != ~0u;
     uint32_t stride = r->stride ? r->stride : (idx ? 20u : 16u);
     for (uint32_t i = 0; i < n; i++) {
+        /* Up to r->max draws in one record: the list ends here too once it
+           has taken LIST_ENTS_MAX entries (cb stays the queue's buffer). */
+        if (q->list_ents >= LIST_ENTS_MAX) {
+            list_split(q);
+        }
         if (!draw_ready(q)) {
             break;
         }
@@ -12282,6 +12328,7 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
         } else {
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, a);
         }
+        list_ents(q, LIST_ENTS_DRAW_INDIRECT);
     }
 }
 
@@ -13668,6 +13715,16 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                      "commands)",
                      (unsigned)(q - g_nvn.queues) + 1, ring->nslices / 2 * RING_SLICE >> 10);
         }
+    } else if (q->list_ents >= LIST_ENTS_MAX) {
+        uint32_t ents = q->list_ents;
+        list_split(q);
+        static uint32_t ent_splits;
+        uint32_t k = ++ent_splits;
+        if (k <= 4 || (k & (k - 1)) == 0) {
+            O2N_INFO("NVN: a submit on queue %u was split at about %u GPU command list entries "
+                     "(record %lu; %u such splits so far)",
+                     (unsigned)(q - g_nvn.queues) + 1, ents, (unsigned long)q->records, k);
+        }
     }
     /* Not armed: nothing to reset (o2n_cs_reset clears armed only). */
     if (g_cs.armed && !cs_keeps(op)) {
@@ -14103,6 +14160,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            list_ents(q, LIST_ENTS_DRAW_INDIRECT);
         }
         break;
     }
@@ -14114,6 +14172,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (draw_ready(q)) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            list_ents(q, LIST_ENTS_DRAW_INDIRECT);
         }
         break;
     }
@@ -14162,6 +14221,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         bool oq = oq_start(q, cs ? cs->key : 0);
         csrb_take(q, cb, cs ? cs->key : 0, r->words, 0, true);
         dkCmdBufDispatchCompute(cb, r->words[0], r->words[1], r->words[2]);
+        list_ents(q, LIST_ENTS_DISPATCH);
         if (oq) {
             oq_end(q);
         }
@@ -14181,6 +14241,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         uint32_t s = r->words[0];
         if (s && s <= NVN_MAX_SYNCS) {
             dkCmdBufSignalFence(cb, &g_nvn.syncs[s - 1].fence, true);
+            list_ents(q, LIST_ENTS_DISPATCH);
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
         }
         sync_note("command buffer fence", (uint32_t)(q - g_nvn.queues) + 1, s, -1);
@@ -14192,6 +14253,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         bool fenced = s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1;
         if (fenced) {
             dkCmdBufWaitFence(cb, &g_nvn.syncs[s - 1].fence);
+            list_ents(q, LIST_ENTS_DISPATCH);
         } else {
             g_wait_unfenced++;
         }
@@ -14500,6 +14562,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         bool oq = oq_start(q, cs ? cs->key : 0);
         dkCmdBufDispatchComputeIndirect(cb, r->addr);
+        list_ents(q, LIST_ENTS_INDIRECT);
         if (oq) {
             oq_end(q);
         }

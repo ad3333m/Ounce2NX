@@ -718,6 +718,10 @@ typedef struct {
        at its first mesh draw, and the next free byte in it. */
     DkMemBlock mesh_mem;
     uint32_t mesh_off;
+    /* GPU command list (GPFIFO) entries the open list makes at its submit,
+       roughly (nvn_dk.c list_ents); replay ends the list past
+       LIST_ENTS_MAX. Service thread. */
+    uint32_t list_ents;
 } NvnQueueHost;
 
 /* Swapchain images at most: as many as the game's window has textures

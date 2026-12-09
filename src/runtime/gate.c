@@ -1106,6 +1106,17 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx)
             fn(ctx, r[1], r[2]);
             w.ok &= inflight_ipc(&w, r[1], r[2]);
             break;
+        case 0x2C: /* MapPhysicalMemory(addr, size) */
+        case 0x2D: /* UnmapPhysicalMemory(addr, size) */
+            /* Until phys_call has forgotten the range's given-back marks:
+               a pass that paused the thread between the kernel's map and
+               o2n_nvn_gb_forget gave back chunks the map had just made (they
+               read zero), and the forget then cleared their marks, leaving
+               them unmapped and unmarked: the game's first write there
+               faulted until the exception entry gave up (EVT59). Not in
+               k_lazy_args: the gate must not map the range ahead. */
+            fn(ctx, r[0], r[1]);
+            break;
         default:
             break;
         }

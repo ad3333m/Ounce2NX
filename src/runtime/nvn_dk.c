@@ -7629,6 +7629,29 @@ static const char *g_mesh_why[MESH_WHY_MAX];
 static uint64_t g_mesh_why_n[MESH_WHY_MAX];
 /* Commands the render (0), compute (1) and copy (2) enables left out. */
 static uint64_t g_off_drops[3];
+/* Queue and command buffer waits left out because their sync was never
+   fenced, and on a pass summary frame the order of fences, waits and
+   submits (sync_note). */
+static uint64_t g_wait_unfenced;
+static uint32_t g_sync_lines;
+#define SYNC_LINES_MAX 120u
+/* The workgroup counts of the pass summary frame's first indirect
+   dispatches, copied just before them (after the readback entries). */
+#define MRB_DISP_MAX 24u
+#define MRB_DISP_AT (MRB_MAX * MRB_ENT)
+static uint64_t g_mrb_disp_addr[MRB_DISP_MAX], g_mrb_disp_key[MRB_DISP_MAX];
+static uint8_t g_mrb_disp_q[MRB_DISP_MAX];
+static uint32_t g_mrb_disp_n;
+
+static void sync_note(const char *what, uint32_t qslot, uint32_t s, int state)
+{
+    if (!g_pass_on || g_sync_lines >= SYNC_LINES_MAX) {
+        return;
+    }
+    g_sync_lines++;
+    O2N_INFO("NVN pass sync: q%u %s, sync %u, %s", qslot, what, s,
+             state < 0 ? "-" : state == 1 ? "fenced before" : "never fenced: the wait is left out");
+}
 /* The first mesh draw set g_pass_first: one pass summary and readback,
    with the diagnostics setting off too (mesh_draw). */
 static bool g_pass_mesh;
@@ -7749,19 +7772,41 @@ static void mesh_restore(NvnQueueHost *q)
 
 /* One mesh draw's outputs to the readback block (mesh_draw, on a pass
    summary frame). */
-static void mrb_copy(DkCmdBuf cb, uint64_t key, const RecMeshDraw *r, const NvnProgHost *p,
-                     uint32_t cap, DkGpuAddr par, DkBufExtents vtx, DkBufExtents idx)
+static bool mrb_block(void)
 {
-    if (!g_mrb) {
+    if (!g_mrb && !g_mrb_failed) {
         DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, MRB_MAX * MRB_ENT);
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, MRB_MAX * MRB_ENT + 0x1000);
         g_mrb = memblock_create(&mm);
         if (!g_mrb) {
             g_mrb_failed = true;
             O2N_INFO("NVN mesh rb: no memory block for the readback");
-            return;
+            return false;
         }
-        memset(dkMemBlockGetCpuAddr(g_mrb), 0xEE, MRB_MAX * MRB_ENT);
+        memset(dkMemBlockGetCpuAddr(g_mrb), 0xEE, MRB_MAX * MRB_ENT + 0x1000);
+    }
+    return g_mrb != NULL;
+}
+
+/* An indirect dispatch's workgroup counts to the readback block (on a pass
+   summary frame, before the dispatch). */
+static void mrb_disp(DkCmdBuf cb, uint32_t qi, uint64_t key, uint64_t addr)
+{
+    if (g_mrb_done || g_mrb_disp_n >= MRB_DISP_MAX || !mrb_block()) {
+        return;
+    }
+    uint32_t i = g_mrb_disp_n++;
+    dkCmdBufCopyBuffer(cb, addr, dkMemBlockGetGpuAddr(g_mrb) + MRB_DISP_AT + i * 16u, 12);
+    g_mrb_disp_addr[i] = addr;
+    g_mrb_disp_key[i] = key;
+    g_mrb_disp_q[i] = (uint8_t)(qi + 1);
+}
+
+static void mrb_copy(DkCmdBuf cb, uint64_t key, const RecMeshDraw *r, const NvnProgHost *p,
+                     uint32_t cap, DkGpuAddr par, DkBufExtents vtx, DkBufExtents idx)
+{
+    if (!mrb_block()) {
+        return;
     }
     uint32_t i = g_mrb_n++;
     DkGpuAddr at = dkMemBlockGetGpuAddr(g_mrb) + (DkGpuAddr)i * MRB_ENT;
@@ -7797,6 +7842,14 @@ static void mrb_log(uint64_t n)
              "or clears with render off, %lu copies with copy off; %lu in frames not shown",
              (unsigned long)g_off_drops[1], (unsigned long)g_off_drops[0],
              (unsigned long)g_off_drops[2], (unsigned long)g_pg_dropped);
+    O2N_INFO("NVN mesh rb: %lu waits left out so far (their sync never fenced)",
+             (unsigned long)g_wait_unfenced);
+    for (uint32_t i = 0; i < g_mrb_disp_n; i++) {
+        const uint32_t *d = (const uint32_t *)(base + MRB_DISP_AT + i * 16u);
+        O2N_INFO("NVN mesh rb: indirect dispatch %u on q%u: shader %016lx, workgroups at 0x%lx: %u %u %u",
+                 i, g_mrb_disp_q[i], (unsigned long)g_mrb_disp_key[i],
+                 (unsigned long)g_mrb_disp_addr[i], d[0], d[1], d[2]);
+    }
     for (uint32_t i = 0; i < g_mrb_n; i++) {
         const MrbEnt *e = &g_mrb_ent[i];
         const uint32_t *w = (const uint32_t *)(base + i * MRB_ENT);
@@ -13409,14 +13462,19 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             dkCmdBufSignalFence(cb, &g_nvn.syncs[s - 1].fence, true);
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
         }
+        sync_note("command buffer fence", (uint32_t)(q - g_nvn.queues) + 1, s, -1);
         break;
     }
     case OP_WAIT: {
         const RecWords *r = pl;
         uint32_t s = r->words[0];
-        if (s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1) {
+        bool fenced = s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1;
+        if (fenced) {
             dkCmdBufWaitFence(cb, &g_nvn.syncs[s - 1].fence);
+        } else {
+            g_wait_unfenced++;
         }
+        sync_note("command buffer wait", (uint32_t)(q - g_nvn.queues) + 1, s, fenced);
         break;
     }
     case OP_COPY_BUF: {
@@ -13694,6 +13752,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_bisect_left_out++;
             break;
         }
+        if (g_pass_on && cs) {
+            mrb_disp(cb, (uint32_t)(q - g_nvn.queues), cs->key, r->addr);
+        }
         if (cs && cs->scratch > q->scratch) {
             /* The big-scratch queue needs the grid size, which is in GPU
                memory here. */
@@ -13862,6 +13923,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     }
     q->rs.unshown = (flags & NVN_SUBMIT_UNSHOWN) != 0;
     q->rs.pgate = nvn_pgate_on();
+    sync_note("submit", slot, n, -1);
     /* Both stay as they are from the start; rx_set writes only a change. */
     rx_set(RX_DIAG, g_o2n_gfx.diagnostics);
     rx_set(RX_FR, o2n_log_get_level() >= O2N_LOG_INFO);
@@ -18425,6 +18487,7 @@ static uint32_t service_call(NvnCall *c)
             queue_flush(g_nvn.queues[q - 1].q);
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
         }
+        sync_note("queue fence", q, s, -1);
         break;
     }
     case NC_SYNC_SIGNAL: {
@@ -18447,10 +18510,13 @@ static uint32_t service_call(NvnCall *c)
     }
     case NC_QUEUE_WAIT: {
         uint32_t s = (uint32_t)c->a[1];
-        if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS &&
-            g_nvn.syncs[s - 1].state == 1) {
+        bool fenced = s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1;
+        if (qok && g_nvn.queues[q - 1].q && fenced) {
             dkQueueWaitFence(g_nvn.queues[q - 1].q, &g_nvn.syncs[s - 1].fence);
+        } else if (!fenced) {
+            g_wait_unfenced++;
         }
+        sync_note("queue wait", q, s, fenced);
         break;
     }
     case NC_QUEUE_FINISH: {

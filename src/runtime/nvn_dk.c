@@ -18301,6 +18301,76 @@ static void heap_walk_log(void)
     }
 }
 
+/* For each large pool that holds textures and no buffers: the bytes of its
+   live textures, and of its mapped memory the 64 KiB chunks that no live
+   texture lies in (memory of textures the game finalized, still mapped).
+   EVT76: pool 129 (the texture heap, 2432 MiB) had 727 MiB of textures
+   made in all, placed up to 2421 MiB into it, and 428 MiB mapped at the
+   stop: how much of that holds nothing the game still uses. Final report,
+   supervisor thread (the game is stopped). */
+enum { TD_CHUNK = 64u << 10, TD_MAXCH = (4ull << 30) / (64u << 10) };
+static uint64_t g_td_live[TD_MAXCH / 64];
+static void tex_dead_log(void)
+{
+    for (uint32_t ps = 1; ps <= NVN_MAX_POOLS; ps++) {
+        const NvnPoolHost *ph = &g_nvn.pools[ps - 1];
+        if (!ph->used || !ph->cpu || ph->size < (64ull << 20) || ph->size > (4ull << 30) ||
+            !ph->use_tex || ph->use_buf) {
+            continue;
+        }
+        const uint64_t nch = (ph->size + TD_CHUNK - 1) / TD_CHUNK;
+        o2n_memset(g_td_live, 0, (size_t)((nch + 63) / 64) * 8);
+        uint64_t live = 0, n = 0, fini = 0;
+        for (uint32_t s = 1; s <= NVN_TEX_BLOCK * NVN_TEX_BLOCKS; s++) {
+            const NvnTexHost *t = nvn_tex_host(s);
+            if (!t) {
+                s += NVN_TEX_BLOCK - 1 - (s - 1) % NVN_TEX_BLOCK; /* a block not made */
+                continue;
+            }
+            if (!t->used || t->pool != ps || t->poff < 0 || !t->bytes) {
+                continue;
+            }
+            if (t->fini) {
+                fini++;
+                continue;
+            }
+            n++;
+            live += t->bytes;
+            uint64_t a = (uint64_t)t->poff / TD_CHUNK, b = ((uint64_t)t->poff + t->bytes - 1) / TD_CHUNK;
+            for (uint64_t c = a; c <= b && c < nch; c++) {
+                g_td_live[c / 64] |= 1ull << (c % 64);
+            }
+        }
+        uint64_t mapped = 0, dead = 0, lo = (uint64_t)(uintptr_t)ph->cpu, hi = lo + ph->size;
+        for (uint32_t k = 0; lo < hi && k < 200000; k++) {
+            MemoryInfo mi;
+            u32 pi;
+            if (R_FAILED(svcQueryMemory(&mi, &pi, lo)) || mi.size == 0) {
+                break;
+            }
+            uint64_t e = mi.addr + mi.size < hi ? mi.addr + mi.size : hi;
+            if (mi.type != MemType_Unmapped && mi.type != MemType_Reserved) {
+                mapped += e - lo;
+                for (uint64_t at = lo; at < e;) {
+                    uint64_t c = (at - (uint64_t)(uintptr_t)ph->cpu) / TD_CHUNK;
+                    uint64_t ce = (uint64_t)(uintptr_t)ph->cpu + (c + 1) * TD_CHUNK;
+                    uint64_t pe = ce < e ? ce : e;
+                    if (!(g_td_live[c / 64] >> (c % 64) & 1)) {
+                        dead += pe - at;
+                    }
+                    at = pe;
+                }
+            }
+            lo = e;
+        }
+        O2N_INFO("memory: pool %u (%lu MiB) textures: %lu live, %lu MiB (and %lu finalized kept "
+                 "for recorded commands); %lu MiB mapped, %lu MiB of it in 64 KiB chunks no live "
+                 "texture lies in",
+                 ps, MIB(ph->size), (unsigned long)n, MIB(live), (unsigned long)fini, MIB(mapped),
+                 MIB(dead));
+    }
+}
+
 /* What the memory outside the GPU pools holds: for the game's own memory and
    the lazy heap, outside every live pool, the 4-byte values most often at the
    start of a 4 KiB page (file magics), the all-zero pages, and how well a
@@ -18583,6 +18653,7 @@ void o2n_nvn_mem_status(bool final)
     {
         if (final) {
             heap_walk_log();
+            tex_dead_log();
             page_census_log();
         }
     }

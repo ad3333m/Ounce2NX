@@ -104,6 +104,7 @@ def _model_one(rel):
 
 def cmd_models(romfs, work, levels, jobs):
     out = changed_dir(work)
+    os.makedirs(out, exist_ok=True)
     files = sorted(os.path.relpath(os.path.join(dp, f), romfs)
                    for dp, _, fs in os.walk(romfs, followlinks=True) for f in fs if f.endswith(".bfres.zs"))
     tot = collections.Counter()

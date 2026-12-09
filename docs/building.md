@@ -39,6 +39,7 @@ without it they stay off. Then edit `.env`:
 | `make` | `build/o2n-game.nso` (the runtime) and `build/Ounce2NX.nro` (the settings app). The runtime's log names it by its build ID, so titles need building again only when its code changed |
 | `make shader-tools` | uam with Ounce2NX's patch, the shader translator and the extractor's Python, under `external/` |
 | `make gui` | the desktop app, `build/gui/ounce2nx-gui` |
+| `make romfs-tools` | `build/host/o2n_romfs_image`, the RomFS image writer for large games ([romfs.md](romfs.md); needs a C compiler) |
 | `make game PROFILE=games/<folder>` | one game's title, `build/games/<Name>.nsp` |
 | `make check-cave` | checks that a profile's cave code (`games/*/asm`) matches its patch files |
 | `make check-public` | checks the tree for keys, game files and local paths |

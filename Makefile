@@ -8,7 +8,7 @@ export DEVKITARM
 export DEVKITA64
 export PATH := $(DEVKITPRO)/tools/bin:$(DEVKITPRO)/devkitA64/bin:$(PATH)
 
-.PHONY: all app game gui shader-tools check-cave check-public clean
+.PHONY: all app game gui shader-tools romfs-tools check-cave check-public clean
 
 all: app
 
@@ -34,6 +34,16 @@ gui:
 # .NET 10 SDK. See docs/building.md.
 shader-tools:
 	./scripts/build-shader-tools.sh
+
+# The host tool that writes a dump's RomFS as one image in parts
+# (romfs.o2n-image, for games with more files than the console lists):
+# build/host/o2n_romfs_image. Needs a C compiler. See docs/romfs.md.
+HOSTCC ?= cc
+romfs-tools: build/host/o2n_romfs_image
+
+build/host/o2n_romfs_image: tools/host/o2n_romfs_image.c src/common/romfs.c src/common/util.c include/o2n/romfs.h
+	@mkdir -p build/host
+	$(HOSTCC) -O2 -Iinclude -o $@ tools/host/o2n_romfs_image.c src/common/romfs.c src/common/util.c
 
 # The profiles' cave code (games/*/asm) against the .ini files
 # scripts/o2n_cave.py made from it. Needs devkitA64.

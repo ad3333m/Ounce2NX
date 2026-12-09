@@ -7,9 +7,14 @@
    The image is built by the runtime's own code (src/common/romfs.c) and written span by span with
    o2n_romfs_span, so it holds the bytes the runtime would serve from the loose files.
 
-   Build: cc -O2 -Iinclude -o o2n_romfs_image tools/host/o2n_romfs_image.c src/common/romfs.c
-   Use:   find <romfs> ... | o2n_romfs_image <romfs> <out>   (stdin: one line per entry,
-          "f <size> <path>" or "d 0 <path>" for an empty folder; path relative to <romfs>) */
+   Build: make romfs-tools (build/host/o2n_romfs_image), or
+          cc -O2 -Iinclude -o o2n_romfs_image tools/host/o2n_romfs_image.c src/common/romfs.c \
+             src/common/util.c
+   Use:   ... | o2n_romfs_image <romfs> <out> [<changed>]   (stdin: one line per entry,
+          "f <size> <path>" or "d 0 <path>" for an empty folder; path relative to <romfs>).
+          A file that <changed> holds at the same path is read from there instead (the files
+          tools/romfs-prep/o2n_romfs_prep.py makes smaller); its size on stdin must be that file's.
+          tools/romfs-prep/o2n_romfs_prep.py image writes the list and runs this. */
 #include "o2n/romfs.h"
 
 #include <errno.h>
@@ -66,12 +71,14 @@ static void put(const void *b, uint64_t n)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) {
-        fprintf(stderr, "usage: o2n_romfs_image <romfs folder> <out folder>  (entries on stdin)\n");
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "usage: o2n_romfs_image <romfs folder> <out folder> [<changed files folder>]"
+                        "  (entries on stdin)\n");
         return 2;
     }
     const char *root = argv[1];
     g_dir = argv[2];
+    const char *changed = argc == 4 ? argv[3] : NULL;
     size_t cap = 1 << 16, n = 0;
     O2nRomfsEntry *e = malloc(cap * sizeof(*e));
     char line[8192];
@@ -131,8 +138,16 @@ int main(int argc, char **argv)
                     fclose(src);
                 }
                 char p[4096];
-                snprintf(p, sizeof(p), "%s/%s", root, e[img.files[s.file].entry].path);
-                src = fopen(p, "rb");
+                const char *path = e[img.files[s.file].entry].path;
+                src = NULL;
+                if (changed) {
+                    snprintf(p, sizeof(p), "%s/%s", changed, path);
+                    src = fopen(p, "rb");
+                }
+                if (!src) {
+                    snprintf(p, sizeof(p), "%s/%s", root, path);
+                    src = fopen(p, "rb");
+                }
                 if (!src) {
                     die(p);
                 }

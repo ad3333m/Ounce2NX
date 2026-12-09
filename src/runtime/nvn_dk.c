@@ -19002,11 +19002,14 @@ static void tt_draw_log(uint32_t d)
 }
 
 /* How far the GPU got through the last mesh draws (tt_take); at refused
-   submission k, or at a channel failure when k is 0. */
+   submission k, at a channel failure when k is 0, or at the game's stop
+   with no channel failure found when k is UINT32_MAX. */
 static void task_trail_log(uint32_t k)
 {
     char when[48];
-    if (k) {
+    if (k == UINT32_MAX) {
+        snprintf(when, sizeof(when), "at the game's stop");
+    } else if (k) {
         snprintf(when, sizeof(when), "at refused submission %u", k);
     } else {
         snprintf(when, sizeof(when), "at the channel failure");
@@ -19147,6 +19150,10 @@ static void list_table_log(uint32_t qi, const QueueRing *r)
     }
 }
 
+/* The mesh trail is logged once, at the first channel failure found (at a
+   submit, or when the game has stopped: o2n_nvn_gpu_stop_report). */
+static bool g_trail_logged;
+
 /* Before each submit: whether the queue's channel has signalled its error
    event, without clearing it (deko3d reads it only when a kickoff fails).
    The first submit that finds it set brackets the work that failed. */
@@ -19172,9 +19179,8 @@ static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
         char who[16];
         snprintf(who, sizeof(who), "queue %u", i + 1);
         gpu_channel_log(who, q->q);
-        static bool trail_logged;
-        if (!trail_logged) {
-            trail_logged = true;
+        if (!g_trail_logged) {
+            g_trail_logged = true;
             task_trail_log(0);
         }
         /* Only what was submitted can have failed: the records of the
@@ -20512,4 +20518,74 @@ void o2n_nvn_mem_status(bool final)
              MIB(all > pooled ? all - pooled : 0),
              (unsigned long)(out_pages ? out_zero * 100 / out_pages : 0), ZERO_SAMPLE_STRIDE,
              final ? "; final" : "");
+}
+
+/* --- the GPU channels when the game stops ------------------------------------------------ */
+
+/* One GPU channel at the game's stop: its error notification and error
+   info, read whether or not deko3d or the error event flagged it. Logged
+   in full the first time, then only when what it shows has changed; a
+   page fault is decoded (gpu_channel_log). Whether it shows an error. */
+static bool stop_channel(const char *who, DkQueue dq, uint32_t *seen, bool first)
+{
+    if (!dq) {
+        return false;
+    }
+    NvGpuChannel *ch = (NvGpuChannel *)((uint8_t *)dq + DK_QUEUE_CHANNEL_OFFSET);
+    if (!ch->base.has_init || !ch->base.fd) {
+        return false;
+    }
+    NvNotification n = {0};
+    NvError e = {0};
+    Result rn = nvioctlChannel_GetErrorNotification(ch->base.fd, &n);
+    Result re = nvioctlChannel_GetErrorInfo(ch->base.fd, &e);
+    const bool sig = gpu_channel_signalled(dq), dead = dkQueueIsInErrorState(dq);
+    const uint32_t type = R_SUCCEEDED(re) ? e.type : 0;
+    const uint32_t now = type | (sig ? 0x100u : 0) | (dead ? 0x200u : 0);
+    if (first || now != *seen) {
+        *seen = now;
+        O2N_ERR("NVN: at the game's stop, %s's GPU channel: error event %s, deko3d %s; "
+                "notification 0x%x (status 0x%x, info32 %u, info16 %u), error 0x%x type %u info "
+                "%08x %08x %08x %08x",
+                who, sig ? "signalled" : "not signalled",
+                dead ? "in its error state" : "not in its error state", rn, n.status, n.info32,
+                n.info16, re, e.type, e.info[0], e.info[1], e.info[2], e.info[3]);
+        if (type == 1) {
+            gpu_channel_log(who, dq);
+        }
+    }
+    return now != 0;
+}
+
+/* EVT102 stopped at save loading in the game's own GPU error handler (the
+   worker nn::oe::SetupGpuErrorHandler sets up: the system's GPU error event
+   fired and the game aborted) with no channel failure in the log. A game
+   queue's channel is read only at its next submit, a big-scratch queue's
+   at its next dispatch, and once the game has stopped the log is written
+   only at the end of the final report, which that run never reached. The
+   supervisor calls this when the game has stopped, every 100 ms for 2 s,
+   writing the log after each call: every GPU channel of the runtime's
+   (game queues, big-scratch queues, the texel queue), then the mesh trail
+   once, at the first error found or at the last call. Not a game thread. */
+void o2n_nvn_gpu_stop_report(bool last)
+{
+    static uint32_t seen[NVN_MAX_QUEUES + 3];
+    static bool called;
+    const bool first = !called;
+    called = true;
+    bool bad = false;
+    char who[32];
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        snprintf(who, sizeof(who), "queue %u", i + 1);
+        bad |= stop_channel(who, g_nvn.queues[i].q, &seen[i], first);
+    }
+    for (uint32_t b = 0; b < 2; b++) {
+        snprintf(who, sizeof(who), "big-scratch queue %u", b + 1);
+        bad |= stop_channel(who, g_big[b].q, &seen[NVN_MAX_QUEUES + b], first);
+    }
+    bad |= stop_channel("the texel queue", g_texel_q, &seen[NVN_MAX_QUEUES + 2], first);
+    if ((bad || last) && !g_trail_logged) {
+        g_trail_logged = true;
+        task_trail_log(bad ? 0 : UINT32_MAX);
+    }
 }

@@ -1110,6 +1110,17 @@ static void supervise(Handle game_thread)
 
     /* Let the stopping thread finish its log lines. */
     svcSleepThread(50000000ULL);
+    /* The GPU channels, and the log written, every 100 ms for 2 s: EVT102's
+       game stopped in its own GPU error handler, and nothing logged after
+       the stop reached the file (the final report below never finished),
+       so neither did a failed channel the graphics service would have
+       found at its next submit. */
+    extern void o2n_nvn_gpu_stop_report(bool last);
+    for (int k = 0; k < 20; k++) {
+        o2n_nvn_gpu_stop_report(k == 19);
+        o2n_logfile_pump();
+        svcSleepThread(100000000ULL);
+    }
     o2n_diagfile_finish(3000000000ULL);
     const O2nStopInfo *s = &g_o2n_stop;
     int reason = __atomic_load_n(&s->reason, __ATOMIC_ACQUIRE);

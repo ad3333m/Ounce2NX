@@ -25,13 +25,21 @@ commits are named after it. The latest is EVT106, version `0.1.56-evt106`.
 ### Where it stands (2026-12-09)
 
 - The game boots to its title menu, and its movies play.
-- For a new save, the intro movie plays in full, with HD Rumble. The game
-  gets well past the point where save loading used to stop. That run is
-  still being tested.
-- Loading an existing save stops on a GPU write fault on the game's compute
-  queue, at an address the runtime never handed out. EVT106 runs that
-  queue's compute work one dispatch at a time between GPU timestamps, so the
-  next fault names the shader at fault.
+- For a new save, the intro movie plays in full, with HD Rumble.
+- **It is stuck where gameplay starts.** After the new save's intro, and
+  when an existing save loads, the game stops on its first frames of
+  gameplay.
+- Both stops are the same GPU write fault on the game's compute queue. The
+  compute shader `a039399e6336de1b` writes at an address near 46 GiB
+  (`0xb8a920000`, `0xbbd5f0000`) that no GPU memory backs. The shader reads
+  and writes memory through the runtime's raw-memory table. In the new-save
+  run it was the first compute dispatch of gameplay. EVT106 runs that
+  queue's compute work one dispatch at a time between GPU timestamps, and it
+  named this shader in both runs. The faults in EVT103 and EVT105 were at
+  the same kind of address.
+- Next (EVT107, planned): when the fault comes, find the row of the
+  raw-memory table that points at the faulted page. Also check each table
+  the runtime builds for rows that point outside GPU memory.
 
 ### What it took
 

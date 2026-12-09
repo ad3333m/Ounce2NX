@@ -7653,7 +7653,7 @@ static uint32_t g_mrb_disp_n;
 #define CSRB_UB0 0x800u
 #define CSRB_UB1 0x200u
 #define CSRB_UB_AT (CSRB_MAX * CSRB_ENT)
-#define CSRB_BYTES (CSRB_UB_AT + CSRB_UB0 + CSRB_UB1)
+#define CSRB_BYTES (CSRB_UB_AT + CSRB_UB0 + CSRB_UB1 + 24u * 0x60u)
 typedef struct {
     uint64_t key;
     uint64_t addr[32], size[32];
@@ -7664,6 +7664,115 @@ static DkMemBlock g_csrb;
 static bool g_csrb_failed;
 static CsrbEnt g_csrb_ent[CSRB_MAX];
 static uint32_t g_csrb_n, g_csrb_pre;
+
+/* The game's CPU view of len bytes at GPU address a (a pool range or a
+   pool's own block, in a CPU-visible pool), or NULL. */
+static const uint8_t *gpu_cpu_m(uint64_t a, uint64_t len, bool *mapped)
+{
+    *mapped = false;
+    for (uint32_t slot = 1, top = nvn_pools_top(); slot <= top; slot++) {
+        const NvnPoolHost *h = &g_nvn.pools[slot - 1];
+        if (!h->used) {
+            continue;
+        }
+        for (const NvnRange *r = h->ranges; r; r = r->next) {
+            if (r->mb && r->gpu && r->gpu <= a && a + len <= r->gpu + (r->hi - r->lo)) {
+                *mapped = true;
+                return h->cpu ? h->cpu + r->lo + (a - r->gpu) : NULL;
+            }
+        }
+        if (h->mb && h->gpu && h->gpu <= a && a + len <= h->gpu + h->size) {
+            *mapped = true;
+            return h->cpu ? h->cpu + (a - h->gpu) : NULL;
+        }
+    }
+    return NULL;
+}
+
+static const uint8_t *gpu_cpu(uint64_t a, uint64_t len)
+{
+    bool m;
+    return gpu_cpu_m(a, len, &m);
+}
+
+/* Pointer chase (the culling dispatch, before it): the 64-bit addresses in
+   compute uniform buffer 1 (p1), the address at each (p2), and the words
+   there, read on the CPU now and copied on the GPU before the dispatch. */
+#define CHASE_MAX 24u
+#define CHASE_AT (CSRB_UB_AT + CSRB_UB0 + CSRB_UB1)
+#define CHASE_ENT 0x60u /* 16 bytes at p1, then 64 at p2 */
+typedef struct {
+    uint64_t p1, p2;
+    uint32_t c1[4], c2[16];
+    uint8_t have1, have2;
+} ChaseEnt;
+static ChaseEnt g_chase[CHASE_MAX];
+static uint32_t g_chase_n;
+
+static void chase_take(NvnQueueHost *q, DkCmdBuf cb)
+{
+    const uint64_t *u = q->rs.ubo[5][1];
+    const uint8_t *c = u[0] && u[1] ? gpu_cpu(u[0], u[1] < 0x180 ? u[1] : 0x180) : NULL;
+    if (!c) {
+        O2N_INFO("NVN chase: compute uniform buffer 1 (0x%lx+0x%lx) has no CPU view",
+                 (unsigned long)u[0], (unsigned long)u[1]);
+        return;
+    }
+    uint32_t n = (uint32_t)((u[1] < 0x180 ? u[1] : 0x180) / 16);
+    DkGpuAddr at = dkMemBlockGetGpuAddr(g_csrb) + CHASE_AT;
+    for (uint32_t k = 0; k < n && g_chase_n < CHASE_MAX; k++) {
+        uint64_t p1;
+        memcpy(&p1, c + k * 16, 8);
+        if (!p1 || (p1 & 3)) {
+            continue;
+        }
+        ChaseEnt *e = &g_chase[g_chase_n];
+        memset(e, 0, sizeof(*e));
+        e->p1 = p1;
+        bool m1 = false, m2 = false;
+        const uint8_t *c1 = gpu_cpu_m(p1, 16, &m1);
+        if (!m1) {
+            continue; /* not a GPU address the pools map: no GPU copy (it would fault) */
+        }
+        if (c1) {
+            e->have1 = 1;
+            memcpy(e->c1, c1, 16);
+            memcpy(&e->p2, c1, 8);
+        }
+        dkCmdBufCopyBuffer(cb, p1, at + g_chase_n * CHASE_ENT, 16);
+        const uint8_t *c2 = e->p2 && !(e->p2 & 3) ? gpu_cpu_m(e->p2, 64, &m2) : NULL;
+        if (m2) {
+            if (c2) {
+                e->have2 = 1;
+                memcpy(e->c2, c2, 64);
+            }
+            dkCmdBufCopyBuffer(cb, e->p2, at + g_chase_n * CHASE_ENT + 16, 64);
+        } else {
+            e->p2 = 0;
+        }
+        g_chase_n++;
+    }
+}
+
+static void chase_log(const uint8_t *base)
+{
+    for (uint32_t i = 0; i < g_chase_n; i++) {
+        const ChaseEnt *e = &g_chase[i];
+        const uint32_t *g = (const uint32_t *)(base + CHASE_AT + i * CHASE_ENT);
+        O2N_INFO("NVN chase %u: p1 0x%lx: CPU %s%08x %08x %08x %08x, GPU %08x %08x %08x %08x", i,
+                 (unsigned long)e->p1, e->have1 ? "" : "(none) ", e->c1[0], e->c1[1], e->c1[2],
+                 e->c1[3], g[0], g[1], g[2], g[3]);
+        if (e->p2) {
+            const uint32_t *c = e->c2, *w = g + 4;
+            O2N_INFO("NVN chase %u:   p2 0x%lx CPU %s%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                     i, (unsigned long)e->p2, e->have2 ? "" : "(none) ", c[0], c[1], c[2], c[3], c[4],
+                     c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
+            O2N_INFO("NVN chase %u:   p2 0x%lx GPU %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                     i, (unsigned long)e->p2, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9],
+                     w[10], w[11]);
+        }
+    }
+}
 
 static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t *g, uint64_t ind,
                       bool pre)
@@ -7701,6 +7810,7 @@ static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t
     }
     DkGpuAddr at = dkMemBlockGetGpuAddr(g_csrb) + (DkGpuAddr)i * CSRB_ENT;
     if (i == 0) {
+        chase_take(q, cb);
         /* The first entry: uniform buffers 0 and 1 whole (up to CSRB_UB0 and
            CSRB_UB1 bytes), after the entries. */
         for (uint32_t u = 0; u < 2; u++) {
@@ -7787,7 +7897,7 @@ static void csrb_ptrs(const uint8_t *base)
 /* The raw-memory table's pieces by CPU address (host != start) that
    overlap a piece by GPU address (host == start): where they do, the later
    piece wins and a GPU address goes to other memory. */
-static void gmem_overlaps(void)
+__attribute__((unused)) static void gmem_overlaps(void)
 {
     const O2nGmemList *l = &g_gmem_prev;
     if (!g_gmem_prev_valid) {
@@ -7834,11 +7944,11 @@ static void gmem_overlaps(void)
 
 static void csrb_log(void)
 {
-    gmem_overlaps();
     if (!g_csrb) {
         return;
     }
     const uint8_t *base = dkMemBlockGetCpuAddr(g_csrb);
+    chase_log(base);
     csrb_ptrs(base);
     if (g_csrb_n) {
         const CsrbEnt *e = &g_csrb_ent[0];

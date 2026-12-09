@@ -7643,6 +7643,95 @@ static uint64_t g_mrb_disp_addr[MRB_DISP_MAX], g_mrb_disp_key[MRB_DISP_MAX];
 static uint8_t g_mrb_disp_q[MRB_DISP_MAX];
 static uint32_t g_mrb_disp_n;
 
+/* Compute readback (a diagnostic): on a pass summary frame, the first
+   CSRB_MAX dispatches copy the first 64 bytes of each storage and uniform
+   buffer bound to the compute stage, after the dispatch (and the first
+   CSRB_PRE of queue 2 also before it); logged with the mesh readback. */
+#define CSRB_MAX 48u
+#define CSRB_PRE 4u
+#define CSRB_ENT 0x800u /* 16 storage buffers, then 16 uniform buffers, 64 bytes each */
+typedef struct {
+    uint64_t key;
+    uint64_t addr[32], size[32];
+    uint32_t g[3];
+    uint8_t q, pre, ind;
+} CsrbEnt;
+static DkMemBlock g_csrb;
+static bool g_csrb_failed;
+static CsrbEnt g_csrb_ent[CSRB_MAX];
+static uint32_t g_csrb_n, g_csrb_pre;
+
+static void csrb_take(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint32_t *g, uint64_t ind,
+                      bool pre)
+{
+    if (!g_pass_on || g_mrb_done || g_csrb_n >= CSRB_MAX || g_csrb_failed) {
+        return;
+    }
+    uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (pre && (qi != 1 || g_csrb_pre >= CSRB_PRE)) {
+        return;
+    }
+    if (!g_csrb) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, CSRB_MAX * CSRB_ENT);
+        g_csrb = memblock_create(&mm);
+        if (!g_csrb) {
+            g_csrb_failed = true;
+            return;
+        }
+        memset(dkMemBlockGetCpuAddr(g_csrb), 0xEE, CSRB_MAX * CSRB_ENT);
+    }
+    g_csrb_pre += pre;
+    uint32_t i = g_csrb_n++;
+    CsrbEnt *e = &g_csrb_ent[i];
+    memset(e, 0, sizeof(*e));
+    e->key = key;
+    e->q = (uint8_t)(qi + 1);
+    e->pre = pre;
+    e->ind = ind != 0;
+    if (g) {
+        memcpy(e->g, g, sizeof(e->g));
+    }
+    if (!pre) {
+        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    }
+    DkGpuAddr at = dkMemBlockGetGpuAddr(g_csrb) + (DkGpuAddr)i * CSRB_ENT;
+    for (uint32_t s = 0; s < 32; s++) {
+        const uint64_t *b = s < 16 ? q->rs.ssbo[5][s] : q->rs.ubo[5][s - 16];
+        if (!b[0] || !b[1]) {
+            continue;
+        }
+        e->addr[s] = b[0];
+        e->size[s] = b[1];
+        dkCmdBufCopyBuffer(cb, b[0], at + s * 64u, b[1] < 64 ? (uint32_t)b[1] : 64u);
+    }
+}
+
+static void csrb_log(void)
+{
+    if (!g_csrb) {
+        return;
+    }
+    const uint8_t *base = dkMemBlockGetCpuAddr(g_csrb);
+    for (uint32_t i = 0; i < g_csrb_n; i++) {
+        const CsrbEnt *e = &g_csrb_ent[i];
+        O2N_INFO("NVN cs rb %u: q%u shader %016lx, groups %s%u %u %u, %s", i, e->q,
+                 (unsigned long)e->key, e->ind ? "indirect " : "", e->g[0], e->g[1], e->g[2],
+                 e->pre ? "before it" : "after it");
+        for (uint32_t s = 0; s < 32; s++) {
+            if (!e->addr[s]) {
+                continue;
+            }
+            const uint32_t *w = (const uint32_t *)(base + i * CSRB_ENT + s * 64u);
+            O2N_INFO("NVN cs rb %u %s%u 0x%lx+0x%lx: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
+                     "%08x %08x %08x %08x %08x %08x",
+                     i, s < 16 ? "sb" : "ub", s & 15, (unsigned long)e->addr[s],
+                     (unsigned long)e->size[s], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8],
+                     w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+        }
+    }
+}
+
 static void sync_note(const char *what, uint32_t qslot, uint32_t s, int state)
 {
     if (!g_pass_on || g_sync_lines >= SYNC_LINES_MAX) {
@@ -7844,6 +7933,7 @@ static void mrb_log(uint64_t n)
              (unsigned long)g_off_drops[2], (unsigned long)g_pg_dropped);
     O2N_INFO("NVN mesh rb: %lu waits left out so far (their sync never fenced)",
              (unsigned long)g_wait_unfenced);
+    csrb_log();
     for (uint32_t i = 0; i < g_mrb_disp_n; i++) {
         const uint32_t *d = (const uint32_t *)(base + MRB_DISP_AT + i * 16u);
         O2N_INFO("NVN mesh rb: indirect dispatch %u on q%u: shader %016lx, workgroups at 0x%lx: %u %u %u",
@@ -13441,10 +13531,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         compute_order_cs(q, cs ? cs->key : 0);
         fp_dispatch(q, cs ? cs->key : 0, r->words);
         bool oq = oq_start(q, cs ? cs->key : 0);
+        csrb_take(q, cb, cs ? cs->key : 0, r->words, 0, true);
         dkCmdBufDispatchCompute(cb, r->words[0], r->words[1], r->words[2]);
         if (oq) {
             oq_end(q);
         }
+        csrb_take(q, cb, cs ? cs->key : 0, r->words, 0, false);
         q->draws++;
         compute_open(q, cs ? cs->key : 0);
         break;
@@ -13782,6 +13874,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (oq) {
             oq_end(q);
         }
+        csrb_take(q, cb, cs ? cs->key : 0, NULL, r->addr, false);
         q->draws++;
         compute_open(q, cs ? cs->key : 0);
         break;

@@ -3283,6 +3283,7 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     e->mb = mb;
     e->gpu = dkMemBlockGetGpuAddr(mb);
     e->image = image;
+    e->fine = fine;
     /* In the index before any window names it; it stays mapped (and in the
        index) until the pool goes, also once a larger block covers it. */
     o2n_nvn_gpu_span_add(slot, e->gpu, hi - lo);
@@ -6478,7 +6479,11 @@ static uint64_t g_gmem_builds, g_gmem_reuses;
 static uint32_t g_gmem_logged_top, g_gmem_fail_lines;
 
 /* The table's pieces in the order they always went in (later ones win where
-   they overlap). *tex counts the pieces of ranges with textures in them. */
+   they overlap). A texture's own block is left out (*tex counts them): no
+   buffer or address the game is told lies in one (buffers and the game's
+   addresses get windows, range_get), so no raw-memory shader reads through
+   it, and with thousands of them (one per texture) the table outgrew the
+   shaders' 8191 rows at the same scene in every run (EVT57). */
 static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot, uint32_t *tex)
 {
     if (!h->used) {
@@ -6501,7 +6506,10 @@ static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot,
         if (!r->mb || !r->gpu || !size) {
             continue;
         }
-        uint32_t before = map->n;
+        if (r->fine) {
+            (*tex)++;
+            continue;
+        }
         if (!o2n_gmem_list_add(map, r->gpu, size, r->gpu)) {
             return false;
         }
@@ -6511,9 +6519,6 @@ static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot,
         if ((h->flags & NVN_POOL_SHADER_CODE) &&
             !o2n_gmem_list_add(map, NVN_SHADER_POOL_GPU(slot) + r->lo, size, r->gpu)) {
             return false;
-        }
-        if (r->image || r->ximg) {
-            *tex += map->n - before;
         }
     }
     return true;
@@ -6640,15 +6645,15 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
                   o2n_gmem_write(&map, g_gmem_words, O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS);
         if (!ok && (g_gmem_prev_ok || !g_gmem_prev_valid) && g_gmem_fail_lines < 16) {
             g_gmem_fail_lines++;
-            O2N_ERR("NVN: the global-address table needs %u ranges (from %u pieces, %u of them for "
-                      "pool ranges with textures); the shaders' table holds %u: raw-memory draws are "
+            O2N_ERR("NVN: the global-address table needs %u ranges (from %u pieces; %u texture "
+                      "blocks left out); the shaders' table holds %u: raw-memory draws are "
                       "skipped while so (built %lu times, reused %lu)",
                       needed, g_gmem_list.n, tex, O2N_GMEM_MAX_ENTRIES - 1,
                       (unsigned long)g_gmem_builds, (unsigned long)g_gmem_reuses);
-        } else if (ok && needed >= g_gmem_logged_top + 1024) {
+        } else if (ok && (g_gmem_builds == 1 || needed >= g_gmem_logged_top + 1024)) {
             g_gmem_logged_top = needed;
-            O2N_INFO("NVN: the global-address table has %u ranges (from %u pieces, %u of them for "
-                     "pool ranges with textures; the shaders' table holds %u; built %lu times, "
+            O2N_INFO("NVN: the global-address table has %u ranges (from %u pieces; %u texture "
+                     "blocks left out; the shaders' table holds %u; built %lu times, "
                      "reused %lu)", needed, g_gmem_list.n, tex, O2N_GMEM_MAX_ENTRIES - 1,
                      (unsigned long)g_gmem_builds, (unsigned long)g_gmem_reuses);
         }

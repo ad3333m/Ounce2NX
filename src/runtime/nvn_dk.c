@@ -635,6 +635,7 @@ static bool g_nv_oom;
 static uint32_t g_space_pool;
 static void space_note_at(uint32_t what, uint32_t slot, uint64_t gpu, uint64_t size, uint64_t ra,
                           bool gone);
+static void own_note(uint64_t gpu, uint64_t size, uint64_t ra);
 
 /* dkMemBlockCreate that returns NULL on failure, as its prototype says; ra
    is the call site, for the address space list. */
@@ -668,6 +669,9 @@ static __attribute__((noinline)) DkMemBlock memblock_make(const DkMemBlockMaker 
     if (mb) {
         space_note_at(O2N_SPACE_BLOCK, pool, dkMemBlockGetGpuAddr(mb), dkMemBlockGetSize(mb), ra,
                       false);
+        if (!pool) {
+            own_note(dkMemBlockGetGpuAddr(mb), dkMemBlockGetSize(mb), ra);
+        }
     }
     return mb;
 }
@@ -3860,11 +3864,89 @@ static struct {
 } g_space[SPACE_N];
 static uint32_t g_space_n;
 
+/* The runtime's own deko3d blocks (memblock_make with no pool), kept apart
+   from g_space: pool blocks come and go by the thousand, and a block made
+   early (a ring, shader code) is soon out of its last SPACE_N entries; and
+   the lowest and highest GPU addresses ever noted. EVT99 and EVT100 faulted
+   at addresses nothing near was noted at: whether they lie by a block of
+   the runtime's or past everything ever mapped tells a stale block from a
+   wild address. A block destroyed later stays listed. */
+#define OWN_N 1024
+static struct {
+    uint64_t gpu, size, ra, submits;
+} g_own[OWN_N];
+static uint32_t g_own_n;
+static uint64_t g_space_lo = UINT64_MAX, g_space_hi;
+
+static void own_note(uint64_t gpu, uint64_t size, uint64_t ra)
+{
+    uint32_t k = __atomic_fetch_add(&g_own_n, 1, __ATOMIC_RELAXED) % OWN_N;
+    g_own[k].gpu = gpu;
+    g_own[k].size = size;
+    g_own[k].ra = ra;
+    g_own[k].submits = submits_all();
+}
+
+static void own_line(const char *rel, uint32_t k, uint64_t now)
+{
+    char where[48];
+    o2n_gate_describe(g_own[k].ra, where, sizeof(where));
+    O2N_ERR("NVN:   %s: the runtime's block 0x%lx..0x%lx (0x%lx bytes, made at %s, %lu submits "
+            "before)",
+            rel, (unsigned long)g_own[k].gpu, (unsigned long)(g_own[k].gpu + g_own[k].size),
+            (unsigned long)g_own[k].size, where, (unsigned long)(now - g_own[k].submits));
+}
+
+/* The runtime's own blocks holding addr or nearest below and above it,
+   whatever the distance, and the range of every GPU address ever noted. */
+static void own_log(uint64_t addr)
+{
+    uint32_t top = g_own_n < OWN_N ? g_own_n : OWN_N;
+    uint64_t now = submits_all();
+    int hold = -1, below = -1, above = -1;
+    for (uint32_t j = 0; j < top; j++) {
+        const uint64_t g = g_own[j].gpu, e = g + g_own[j].size;
+        if (addr >= g && addr < e) {
+            hold = (int)j;
+        } else if (e <= addr && (below < 0 || e > g_own[below].gpu + g_own[below].size)) {
+            below = (int)j;
+        } else if (g > addr && (above < 0 || g < g_own[above].gpu)) {
+            above = (int)j;
+        }
+    }
+    O2N_ERR("NVN:   GPU addresses ever noted: 0x%lx..0x%lx; the runtime made %u blocks of its own "
+            "(the last %u kept)",
+            (unsigned long)g_space_lo, (unsigned long)g_space_hi, g_own_n, top);
+    char rel[64];
+    if (hold >= 0) {
+        snprintf(rel, sizeof(rel), "held at +0x%lx", (unsigned long)(addr - g_own[hold].gpu));
+        own_line(rel, (uint32_t)hold, now);
+    }
+    if (below >= 0) {
+        snprintf(rel, sizeof(rel), "0x%lx past the end of",
+                 (unsigned long)(addr - g_own[below].gpu - g_own[below].size));
+        own_line(rel, (uint32_t)below, now);
+    }
+    if (above >= 0) {
+        snprintf(rel, sizeof(rel), "0x%lx below the start of",
+                 (unsigned long)(g_own[above].gpu - addr));
+        own_line(rel, (uint32_t)above, now);
+    }
+}
+
 static void space_note_at(uint32_t what, uint32_t slot, uint64_t gpu, uint64_t size, uint64_t ra,
                           bool gone)
 {
     if (!size || gpu == DK_GPU_ADDR_INVALID) {
         return;
+    }
+    if (!gone) {
+        if (gpu < g_space_lo) {
+            g_space_lo = gpu;
+        }
+        if (gpu + size > g_space_hi) {
+            g_space_hi = gpu + size;
+        }
     }
     uint32_t k = __atomic_fetch_add(&g_space_n, 1, __ATOMIC_RELAXED) % SPACE_N;
     g_space[k].gpu = gpu;
@@ -3984,6 +4066,7 @@ static void space_log(uint64_t addr)
     } else if (near > shown) {
         O2N_ERR("NVN:   (%u more of the last %u near it not listed)", near - shown, top);
     }
+    own_log(addr);
 }
 
 /* Logs the texture images nearest addr (any texture the runtime still
@@ -8572,62 +8655,80 @@ static void mesh_skip(NvnQueueHost *q, const NvnProgHost *p, const char *why)
     }
 }
 
-/* The task trail. EVT96 to EVT98 stopped the GPU at Zelda's first task-fed
-   mesh draw: the GPU driver refused the submissions after it (0xd5c), deko3d
-   saw no channel error, and bounding every loop of the task and mesh shaders
-   (EVT98) did not change it, while EVT78 to EVT95's indirect mesh draws
-   without a task shader ran on. A GPU timestamp after each step of the first
-   TT_DRAWS task-fed draws (their existing barriers order them; no command is
-   added but the reports), read when a submission is refused
-   (gpu_refused_report), names the step the GPU did not get past. */
-#define TT_DRAWS 32u
+/* The mesh trail. EVT99 marked the first 32 task-fed mesh draws and showed
+   the GPU busy, not stopped, at EVT96 to EVT98's refused submissions (fixed
+   by EVT100's retry). EVT99 and EVT100 then ended in a GPU page fault at an
+   address no pool or texture holds (0x6994ca000, 0x69928a000), in the list
+   that held a task-fed mesh draw. Every mesh draw now takes the next of
+   TT_SLOTS slots (more than a few lists of them, as far as the GPU runs
+   behind): a GPU timestamp after each of its steps (their existing barriers
+   order them; no command is added but the reports), and its shaders and its
+   buffers' GPU addresses. Read at a refused submission and when a channel
+   fails (task_trail_log): the first draw whose steps did not all end, what it
+   ran and where its buffers lie. */
+#define TT_SLOTS 1024u
 #define TT_STEPS 6u
 static const char *const k_tt_step[TT_STEPS] = {"reached",       "task dispatch", "meshfix",
                                                 "mesh dispatch", "pass copy",     "draw"};
 typedef struct {
     uint64_t value, ts; /* a deko3d counter report: the counter, then the GPU timestamp */
 } TtMark;
+typedef struct {
+    uint64_t seq, rec, task_key, mesh_key, ps_key, ind;
+    uint64_t par, tpar, tb, out; /* GPU addresses: parameters, task parameters, payloads+map, outputs */
+    uint32_t present, prog, out_size, tb_size, n, tn;
+    uint8_t task, copy;
+} TtDraw;
 static DkMemBlock g_tt_mb;
 static DkGpuAddr g_tt_gpu;
-static const volatile TtMark *g_tt_cpu;
+static volatile TtMark *g_tt_cpu;
 static uint8_t g_tt_state; /* 0 not made yet, 1 ready, 2 failed */
-static uint32_t g_tt_n;    /* task-fed draws marked */
-static uint32_t g_tt_copy; /* those the pass diagnostics copied (bits) */
-static uint64_t g_tt_present[TT_DRAWS], g_tt_key[TT_DRAWS];
+static uint64_t g_tt_n;    /* mesh draws marked */
+static TtDraw g_tt_d[TT_SLOTS];
+#define TT_BYTES ((TT_SLOTS * TT_STEPS * sizeof(TtMark) + DK_MEMBLOCK_ALIGNMENT - 1) & \
+                  ~(size_t)(DK_MEMBLOCK_ALIGNMENT - 1))
 
-/* The trail slot of a task-fed draw with task shader key, TT_DRAWS when it
-   is not marked. Service thread. */
-static uint32_t tt_take(uint64_t key)
+/* The trail slot of the next mesh draw, TT_SLOTS when there is no trail. Its
+   marks are cleared: the GPU is far past the draw that held it TT_SLOTS
+   draws ago. Service thread. */
+static uint32_t tt_take(void)
 {
     if (!g_tt_state) {
         g_tt_state = 2;
         DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, DK_MEMBLOCK_ALIGNMENT);
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, TT_BYTES);
         mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
         g_tt_mb = memblock_create(&mm);
         if (!g_tt_mb) {
-            O2N_ERR("NVN: task trail: no memory block for its timestamps; no trail");
-            return TT_DRAWS;
+            O2N_ERR("NVN: mesh trail: no memory block for its timestamps; no trail");
+            return TT_SLOTS;
         }
-        memset(dkMemBlockGetCpuAddr(g_tt_mb), 0, DK_MEMBLOCK_ALIGNMENT);
+        memset(dkMemBlockGetCpuAddr(g_tt_mb), 0, TT_BYTES);
         g_tt_cpu = dkMemBlockGetCpuAddr(g_tt_mb);
         g_tt_gpu = dkMemBlockGetGpuAddr(g_tt_mb);
         g_tt_state = 1;
-        O2N_INFO("NVN: task trail: a GPU timestamp after each step of the first %u task-fed mesh "
-                 "draws, read if the GPU driver refuses a submission",
-                 TT_DRAWS);
+        O2N_INFO("NVN: mesh trail: a GPU timestamp after each step of the last %u mesh draws, read "
+                 "if a submission is refused or a GPU channel fails (block 0x%lx..0x%lx)",
+                 TT_SLOTS, (unsigned long)g_tt_gpu, (unsigned long)(g_tt_gpu + TT_BYTES));
     }
-    if (g_tt_state != 1 || g_tt_n >= TT_DRAWS) {
-        return TT_DRAWS;
+    if (g_tt_state != 1) {
+        return TT_SLOTS;
     }
-    g_tt_present[g_tt_n] = g_presents_seen;
-    g_tt_key[g_tt_n] = key;
-    return g_tt_n++;
+    uint32_t d = (uint32_t)(g_tt_n % TT_SLOTS);
+    for (uint32_t s = 0; s < TT_STEPS; s++) {
+        g_tt_cpu[d * TT_STEPS + s].value = 0;
+        g_tt_cpu[d * TT_STEPS + s].ts = 0;
+    }
+    memset(&g_tt_d[d], 0, sizeof(g_tt_d[d]));
+    g_tt_d[d].seq = g_tt_n++;
+    g_tt_d[d].present = (uint32_t)g_presents_seen;
+    g_tt_d[d].rec = g_rec_index;
+    return d;
 }
 
 static void tt_mark(DkCmdBuf cb, uint32_t d, uint32_t step)
 {
-    if (d < TT_DRAWS) {
+    if (d < TT_SLOTS) {
         dkCmdBufReportCounter(cb, DkCounter_Timestamp,
                               g_tt_gpu + ((DkGpuAddr)d * TT_STEPS + step) * sizeof(TtMark));
     }
@@ -8704,7 +8805,15 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                        : p->mi.verts == 2 ? DkPrimitive_Lines
                                           : DkPrimitive_Triangles;
     draw_pools(q, cb, rs);
-    uint32_t td = ts ? tt_take(ts->key) : TT_DRAWS;
+    uint32_t td = tt_take();
+    if (td < TT_SLOTS) {
+        g_tt_d[td].task = ts != NULL;
+        g_tt_d[td].task_key = ts ? ts->key : 0;
+        g_tt_d[td].mesh_key = ms->key;
+        g_tt_d[td].ps_key = ps ? ps->key : 0;
+        g_tt_d[td].ind = r->ind;
+        g_tt_d[td].prog = rs->mprog;
+    }
     uint32_t ms_ns = NVN_STAGE_TESS_EVALUATION; /* nvn.c res_stage */
     uint32_t done = 0, total = r->ind ? 1u : r->count;
     bool ok = true;
@@ -8738,6 +8847,14 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         DkBufExtents bpay = {0, 0}, bmap = {0, 0};
         GmemSnapshot *raw = NULL;
         bool raw_tried = false;
+        if (td < TT_SLOTS) {
+            g_tt_d[td].par = par;
+            g_tt_d[td].out = out;
+            g_tt_d[td].out_size = vsz + n * iper;
+            g_tt_d[td].n = n;
+            g_tt_d[td].tn = tn;
+        }
+        tt_mark(cb, td, 0);
         if (ts) {
             /* The task shader's workgroups: their payloads and the mesh
                workgroups they launch (tools/shaders/o2n_mesh.py wrap_task). */
@@ -8755,7 +8872,11 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             bpay = (DkBufExtents){tb, nt * tpw * 4u};
             bmap = (DkBufExtents){tb + psz, cap * 8u};
             DkBufExtents btp = {tpar, MESH_PAR};
-            tt_mark(cb, td, 0);
+            if (td < TT_SLOTS) {
+                g_tt_d[td].tpar = tpar;
+                g_tt_d[td].tb = tb;
+                g_tt_d[td].tb_size = psz + cap * 8u;
+            }
             if (r->ind) {
                 /* The game's record {tasks, first} to the task dispatch. */
                 meshfix_run(cb, r->ind, tpar);
@@ -8787,6 +8908,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         } else if (r->ind) {
             /* The game's record {workgroups, first} to the arguments. */
             meshfix_run(cb, r->ind, par);
+            tt_mark(cb, td, 2);
         }
         /* The mesh shader's workgroups. */
         const DkShader *c = &ms->shader;
@@ -8814,8 +8936,8 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         tt_mark(cb, td, 3);
         if (g_pass_on && !g_mrb_done && g_mrb_n < MRB_MAX && !g_mrb_failed) {
             mrb_copy(cb, ms->key, r, p, cap, par, bvtx, bidx);
-            if (td < TT_DRAWS) {
-                g_tt_copy |= 1u << td;
+            if (td < TT_SLOTS) {
+                g_tt_d[td].copy = 1;
             }
         }
         tt_mark(cb, td, 4);
@@ -18828,52 +18950,86 @@ static void gpu_channel_log(const char *who, DkQueue dq)
     }
 }
 
-/* How far the GPU got through the first task-fed mesh draws (tt_take). */
+/* Whether step s is one mesh trail draw d makes: the task dispatch only with
+   a task shader, meshfix with one or with the game's indirect record. */
+static bool tt_step_made(const TtDraw *t, uint32_t s)
+{
+    return s == 1 ? t->task : s == 2 ? (t->task || t->ind) : true;
+}
+
+static void tt_draw_log(uint32_t d)
+{
+    const TtDraw *t = &g_tt_d[d];
+    char line[256];
+    int at = snprintf(line, sizeof(line), "#%lu (present %u, record %lu, program %u%s):",
+                      (unsigned long)t->seq, t->present, (unsigned long)t->rec, t->prog,
+                      t->copy ? ", pass copy" : "");
+    uint64_t t0 = g_tt_cpu[d * TT_STEPS].ts;
+    for (uint32_t s = 0; s < TT_STEPS && at > 0 && (size_t)at < sizeof(line); s++) {
+        uint64_t v = g_tt_cpu[d * TT_STEPS + s].ts;
+        if (!tt_step_made(t, s)) {
+            continue;
+        } else if (!v) {
+            at += snprintf(line + at, sizeof(line) - (size_t)at, " %s -", k_tt_step[s]);
+        } else {
+            at += snprintf(line + at, sizeof(line) - (size_t)at, " %s +%lu us", k_tt_step[s],
+                           (unsigned long)(v >= t0 ? (v - t0) / 1000u : 0));
+        }
+    }
+    O2N_ERR("NVN: mesh trail:   %s", line);
+    O2N_ERR("NVN: mesh trail:     task %016lx mesh %016lx pixel %016lx; %u workgroups, %u tasks; "
+            "parameters 0x%lx, outputs 0x%lx..0x%lx, task parameters 0x%lx, payloads and map "
+            "0x%lx..0x%lx, game record 0x%lx",
+            (unsigned long)t->task_key, (unsigned long)t->mesh_key, (unsigned long)t->ps_key, t->n,
+            t->tn, (unsigned long)t->par, (unsigned long)t->out,
+            (unsigned long)(t->out + t->out_size), (unsigned long)t->tpar, (unsigned long)t->tb,
+            (unsigned long)(t->tb + t->tb_size), (unsigned long)t->ind);
+}
+
+/* How far the GPU got through the last mesh draws (tt_take); at refused
+   submission k, or at a channel failure when k is 0. */
 static void task_trail_log(uint32_t k)
 {
+    char when[48];
+    if (k) {
+        snprintf(when, sizeof(when), "at refused submission %u", k);
+    } else {
+        snprintf(when, sizeof(when), "at the channel failure");
+    }
     if (g_tt_state != 1) {
-        O2N_ERR("NVN: task trail at refused submission %u: %s", k,
-                g_tt_state ? "its block could not be made" : "no task-fed mesh draw yet");
+        O2N_ERR("NVN: mesh trail %s: %s", when,
+                g_tt_state ? "its block could not be made" : "no mesh draw yet");
         return;
     }
-    uint32_t n = g_tt_n, miss_d = n, miss_s = 0;
-    for (uint32_t d = 0; d < n && miss_d == n; d++) {
+    uint64_t n = g_tt_n, first = n > TT_SLOTS ? n - TT_SLOTS : 0, miss = n;
+    uint32_t miss_s = 0;
+    for (uint64_t q = first; q < n && miss == n; q++) {
+        const uint32_t d = (uint32_t)(q % TT_SLOTS);
         for (uint32_t s = 0; s < TT_STEPS; s++) {
-            if (!g_tt_cpu[d * TT_STEPS + s].ts) {
-                miss_d = d;
+            if (tt_step_made(&g_tt_d[d], s) && !g_tt_cpu[d * TT_STEPS + s].ts) {
+                miss = q;
                 miss_s = s;
                 break;
             }
         }
     }
-    if (miss_d == n) {
-        O2N_ERR("NVN: task trail at refused submission %u: the GPU got through all %u task-fed "
-                "mesh draws marked (%lu task-fed draws in all)",
-                k, n, (unsigned long)g_mesh_task_draws);
+    if (miss == n) {
+        O2N_ERR("NVN: mesh trail %s: the GPU got through all of the last %lu mesh draws (%lu in "
+                "all, %lu with a task shader)",
+                when, (unsigned long)(n - first), (unsigned long)n,
+                (unsigned long)g_mesh_task_draws);
     } else {
-        O2N_ERR("NVN: task trail at refused submission %u: the GPU did not get to the end of "
-                "task-fed mesh draw %u's %s step (%u marked, %lu task-fed draws in all)",
-                k, miss_d, k_tt_step[miss_s], n, (unsigned long)g_mesh_task_draws);
+        O2N_ERR("NVN: mesh trail %s: the GPU did not get to the end of mesh draw #%lu's %s step; "
+                "%lu draws after it marked (%lu in all, %lu with a task shader)",
+                when, (unsigned long)miss, k_tt_step[miss_s], (unsigned long)(n - 1 - miss),
+                (unsigned long)n, (unsigned long)g_mesh_task_draws);
     }
-    for (uint32_t d = 0; d < n; d++) {
-        if (d >= 4 && !(d + 1 >= miss_d && d <= miss_d + 2) && d + 1 != n) {
-            continue;
-        }
-        char line[256];
-        int at = snprintf(line, sizeof(line), "draw %u (present %lu, task shader %016lx%s):", d,
-                          (unsigned long)g_tt_present[d], (unsigned long)g_tt_key[d],
-                          (g_tt_copy >> d) & 1u ? ", pass copy" : "");
-        uint64_t t0 = g_tt_cpu[d * TT_STEPS].ts;
-        for (uint32_t s = 0; s < TT_STEPS && at > 0 && (size_t)at < sizeof(line); s++) {
-            uint64_t t = g_tt_cpu[d * TT_STEPS + s].ts;
-            if (!t) {
-                at += snprintf(line + at, sizeof(line) - (size_t)at, " %s -", k_tt_step[s]);
-            } else {
-                at += snprintf(line + at, sizeof(line) - (size_t)at, " %s +%lu us", k_tt_step[s],
-                               (unsigned long)(t >= t0 ? (t - t0) / 1000u : 0));
-            }
-        }
-        O2N_ERR("NVN: task trail:   %s", line);
+    uint64_t lo = miss >= first + 2 ? miss - 2 : first;
+    for (uint64_t q = lo; q < n && q <= miss + 1; q++) {
+        tt_draw_log((uint32_t)(q % TT_SLOTS));
+    }
+    if (n && miss + 1 < n - 1) {
+        tt_draw_log((uint32_t)((n - 1) % TT_SLOTS));
     }
 }
 
@@ -19001,6 +19157,11 @@ static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
         char who[16];
         snprintf(who, sizeof(who), "queue %u", i + 1);
         gpu_channel_log(who, q->q);
+        static bool trail_logged;
+        if (!trail_logged) {
+            trail_logged = true;
+            task_trail_log(0);
+        }
         /* Only what was submitted can have failed: the records of the
            submits before this one, not the ones this submit would send.
            The newest list whose progress report is in brackets it from

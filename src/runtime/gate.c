@@ -128,6 +128,84 @@ static uint32_t g_threads[O2N_GATE_MAX_THREADS];
 static uint64_t g_thread_arg[O2N_GATE_MAX_THREADS]; /* CreateThread's argument */
 static uint32_t g_threads_full; /* a game thread the list could not hold */
 
+/* The core a game thread was pinned to (a one-core mask, or CreateThread's
+   core), by thread id, for cores 3 and up, which fold onto 0..2: svc
+   GetCurrentProcessorNumber answers that core for the thread. The game's
+   workers hop between cores 4 and 5 and keep per-core data by the core's
+   number; folded onto cores 1 and 2 they shared the numbers of the threads
+   there, and every run that got that far crashed in the game's draw-list
+   code (EVT57 to EVT63). -1: not pinned to a folded core. */
+#define VCORE_MAX 256u
+static uint64_t g_vc_tid[VCORE_MAX];
+static int32_t g_vc_core[VCORE_MAX];
+static uint32_t g_vc_used;
+static uint64_t g_vc_answers;
+static uint32_t g_vc_full;
+
+static void vcore_set(uint64_t tid, int32_t core)
+{
+    if (!tid) {
+        return;
+    }
+    for (uint32_t i = 0; i < VCORE_MAX; i++) {
+        uint64_t t = __atomic_load_n(&g_vc_tid[i], __ATOMIC_ACQUIRE);
+        if (t == tid) {
+            __atomic_store_n(&g_vc_core[i], core, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    if (core < 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < VCORE_MAX; i++) {
+        uint64_t z = 0;
+        if (__atomic_load_n(&g_vc_tid[i], __ATOMIC_ACQUIRE) == 0 &&
+            __atomic_compare_exchange_n(&g_vc_tid[i], &z, tid, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_vc_core[i], core, __ATOMIC_RELEASE);
+            if (__atomic_fetch_add(&g_vc_used, 1, __ATOMIC_RELAXED) == 0) {
+                O2N_INFO("game threads pinned to core 3 or up run folded on cores 0-2; "
+                         "GetCurrentProcessorNumber answers them the core the game named");
+            }
+            return;
+        }
+    }
+    if (!__atomic_exchange_n(&g_vc_full, 1, __ATOMIC_RELAXED)) {
+        O2N_ERR("game thread %lu pinned to core %d: no room to keep it (%u threads kept); "
+                "GetCurrentProcessorNumber answers its real core",
+                (unsigned long)tid, (int)core, VCORE_MAX);
+    }
+}
+
+/* The game's core for the calling thread, or -1. */
+static int32_t vcore_self(void)
+{
+    if (!__atomic_load_n(&g_vc_used, __ATOMIC_RELAXED)) {
+        return -1;
+    }
+    u64 tid = 0;
+    if (R_FAILED(svcGetThreadId(&tid, CUR_THREAD_HANDLE))) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < VCORE_MAX; i++) {
+        if (__atomic_load_n(&g_vc_tid[i], __ATOMIC_ACQUIRE) == tid) {
+            return __atomic_load_n(&g_vc_core[i], __ATOMIC_ACQUIRE);
+        }
+    }
+    return -1;
+}
+
+/* A core mask the game asked for: its core if it names just one at 3 or
+   up, else -1. */
+static int32_t vcore_of_mask(uint64_t mask)
+{
+    if (mask && !(mask & (mask - 1))) {
+        int32_t k = __builtin_ctzll(mask);
+        return k >= 3 ? k : -1;
+    }
+    return -1;
+}
+
 static void note_thread_arg(uint32_t handle, uint64_t arg)
 {
     for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
@@ -1610,6 +1688,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         }
         if (r[0] == 0) {
             svcGetThreadId(&tid, (Handle)r[1]);
+            if (core >= 3) {
+                vcore_set(tid, core);
+            }
             o2n_gate_note_thread((uint32_t)r[1]);
             note_thread_arg((uint32_t)r[1], in[2]);
             /* -2: the process's default core, which the kernel makes the
@@ -1672,10 +1753,27 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
             o2n_svc_invoke(r, 0x0F);
             u64 tid = 0;
             svcGetThreadId(&tid, (Handle)in[0]);
+            if ((uint32_t)r[0] == 0) {
+                vcore_set(tid, vcore_of_mask(in[2]));
+            }
             O2N_INFO("game thread %lu: core mask 0x%lx, ideal core %d -> mask 0x%lx, ideal %d: "
                      "0x%x",
                      (unsigned long)tid, (unsigned long)in[2], (int32_t)in[1],
                      (unsigned long)sent_mask, sent_core, (uint32_t)r[0]);
+        }
+        break;
+    }
+    case 0x10: { /* GetCurrentProcessorNumber */
+        o2n_svc_invoke(r, 0x10);
+        int32_t vc = vcore_self();
+        if (vc >= 0) {
+            if (__atomic_fetch_add(&g_vc_answers, 1, __ATOMIC_RELAXED) == 0) {
+                O2N_INFO("GetCurrentProcessorNumber: first answer of a folded core: %d (on core "
+                         "%u)",
+                         (int)vc, (uint32_t)r[0]);
+            }
+            r[0] = (uint32_t)vc;
+            note = "(the core the game named)";
         }
         break;
     }

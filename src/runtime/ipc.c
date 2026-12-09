@@ -640,8 +640,14 @@ static const Xarg k_xarg[] = {
        nn::applet::SetCpuBoostMode accepts only 0 and 2. On
        hardware, Switch 1 am rejected 2 with 128-506 and the SDK aborted on
        it (run 10). Switch 1's FastLoad (boost the CPU) is 1, as libnx names
-       it (ApmCpuBoostMode_FastLoad); its 2 is a power-saving mode. */
-    {O2N_IF_AM_COMMON_STATE, 66, 0, 2, 1, "SetCpuBoostMode FastLoad"},
+       it (ApmCpuBoostMode_FastLoad); its 2 is a power-saving mode.
+       It is sent as 0 (Disabled), not 1: Switch 1's boost mode runs the CPU
+       at 1785 MHz and the GPU at 76.8 MHz. Zelda: Ocarina of Time asks for
+       it at boot; the runtime's frame pacing reports then read the GPU at
+       77 MHz (EVT60 to EVT70), while sys-clk had 921 MHz for the title and
+       the CPU at 1785 MHz already. Without a clock tool, loads lose the
+       CPU boost. */
+    {O2N_IF_AM_COMMON_STATE, 66, 0, 2, 0, "SetCpuBoostMode FastLoad"},
 };
 
 static uint32_t g_xarg_logged; /* bit per k_xarg entry */

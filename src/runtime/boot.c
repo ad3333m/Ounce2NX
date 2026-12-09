@@ -983,6 +983,8 @@ static void sup_census(void)
        a scene's (EVT67: once, at frame 164). */
     extern void o2n_nvn_s2_report(void);
     o2n_nvn_s2_report();
+    extern void o2n_nvn_clocks_log(void);
+    o2n_nvn_clocks_log();
 }
 
 static void __attribute__((unused)) sup_wd_start(void)

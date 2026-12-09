@@ -15818,6 +15818,19 @@ static void fp_clocks(uint32_t mhz[3])
     }
 }
 
+/* The clocks now, for the supervisor's census (boot.c, every 10 s): the
+   frame pacing report reads them only every 600 frames (EVT70: none in the
+   3D scene). Runtime threads only. */
+void o2n_nvn_clocks_log(void)
+{
+    if (!g_clk_open) {
+        return;
+    }
+    uint32_t mhz[3];
+    fp_clocks(mhz);
+    O2N_INFO("clocks now: CPU %u MHz, GPU %u MHz, memory %u MHz", mhz[0], mhz[1], mhz[2]);
+}
+
 /* CPU time in the frames of a report (o2n/cpuload.h): each core's busy time
    (its idle time, which the kernel reads only for the caller's core, so the
    service thread visits cores 0..2 and goes back to its own mask), the CPU

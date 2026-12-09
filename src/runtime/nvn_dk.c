@@ -7601,6 +7601,31 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
 static DkShader g_meshfix;
 static uint8_t g_meshfix_state; /* 0 not made yet, 1 ready, 2 failed */
 static uint64_t g_pass_first; /* the pass summaries' start (below, pass_frame) */
+static bool g_pass_on;        /* this frame is a pass summary frame (below) */
+
+/* Mesh output readback (a diagnostic): on a pass summary frame, the first
+   MRB_MAX mesh draws copy their parameter block, the start of their
+   vertex words and of their indices to a CPU-visible block; logged
+   MRB_WAIT presents later (the GPU is done with them by then). */
+#define MRB_MAX 16u
+#define MRB_ENT 0x400u
+#define MRB_PAR 0x40u   /* parameter words 0..15 at +0 */
+#define MRB_VTX 0x200u  /* vertex words at +MRB_PAR */
+#define MRB_IDX 0x100u  /* index words after them */
+#define MRB_WAIT 8u
+typedef struct {
+    uint64_t key, ind;
+    uint32_t count, words, max_v, pv, cap;
+} MrbEnt;
+static DkMemBlock g_mrb;
+static bool g_mrb_failed, g_mrb_done;
+static MrbEnt g_mrb_ent[MRB_MAX];
+static uint32_t g_mrb_n;
+static uint64_t g_mrb_present;
+/* Skipped mesh draws by reason (mesh_skip), logged with the readback. */
+#define MESH_WHY_MAX 8u
+static const char *g_mesh_why[MESH_WHY_MAX];
+static uint64_t g_mesh_why_n[MESH_WHY_MAX];
 /* The first mesh draw set g_pass_first: one pass summary and readback,
    with the diagnostics setting off too (mesh_draw). */
 static bool g_pass_mesh;
@@ -7719,10 +7744,84 @@ static void mesh_restore(NvnQueueHost *q)
     rs->dirty |= NVN_DIRTY_GFX | NVN_DIRTY_COMPUTE;
 }
 
+/* One mesh draw's outputs to the readback block (mesh_draw, on a pass
+   summary frame). */
+static void mrb_copy(DkCmdBuf cb, uint64_t key, const RecMeshDraw *r, const NvnProgHost *p,
+                     uint32_t cap, DkGpuAddr par, DkBufExtents vtx, DkBufExtents idx)
+{
+    if (!g_mrb) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, MRB_MAX * MRB_ENT);
+        g_mrb = memblock_create(&mm);
+        if (!g_mrb) {
+            g_mrb_failed = true;
+            O2N_INFO("NVN mesh rb: no memory block for the readback");
+            return;
+        }
+        memset(dkMemBlockGetCpuAddr(g_mrb), 0xEE, MRB_MAX * MRB_ENT);
+    }
+    uint32_t i = g_mrb_n++;
+    DkGpuAddr at = dkMemBlockGetGpuAddr(g_mrb) + (DkGpuAddr)i * MRB_ENT;
+    dkCmdBufCopyBuffer(cb, par, at, MRB_PAR);
+    dkCmdBufCopyBuffer(cb, vtx.addr, at + MRB_PAR, vtx.size < MRB_VTX ? vtx.size : MRB_VTX);
+    dkCmdBufCopyBuffer(cb, idx.addr, at + MRB_PAR + MRB_VTX, idx.size < MRB_IDX ? idx.size : MRB_IDX);
+    g_mrb_ent[i] = (MrbEnt){key, r->ind, r->count, p->mi.words, p->mi.max_v,
+                            (uint32_t)p->mi.max_p * p->mi.verts, cap};
+    g_mrb_present = g_presents_seen;
+}
+
+/* At each present: the readback's lines, once the GPU is past them. */
+static void mrb_log(uint64_t n)
+{
+    if (g_mrb_done || !g_mrb_n || n < g_mrb_present + MRB_WAIT) {
+        return;
+    }
+    g_mrb_done = true;
+    const uint8_t *base = dkMemBlockGetCpuAddr(g_mrb);
+    O2N_INFO("NVN mesh rb: %u mesh draws of the frame after present %lu; %lu mesh draws so far, "
+             "%lu skipped",
+             g_mrb_n, (unsigned long)g_mrb_present, (unsigned long)g_mesh_draws,
+             (unsigned long)g_mesh_skipped);
+    for (uint32_t k = 0; k < MESH_WHY_MAX && g_mesh_why[k]; k++) {
+        O2N_INFO("NVN mesh rb:   skipped %lu: %s", (unsigned long)g_mesh_why_n[k], g_mesh_why[k]);
+    }
+    for (uint32_t i = 0; i < g_mrb_n; i++) {
+        const MrbEnt *e = &g_mrb_ent[i];
+        const uint32_t *w = (const uint32_t *)(base + i * MRB_ENT);
+        const uint32_t *v = w + MRB_PAR / 4;
+        const uint32_t *x = w + (MRB_PAR + MRB_VTX) / 4;
+        O2N_INFO("NVN mesh rb %u: shader %016lx, %s 0x%lx; %u words, %u vertices, %u indices a "
+                 "workgroup, room %u; params first %u, indices %u, room %u, game count %u, "
+                 "dispatch %u %u %u, draw %u %u %u %u",
+                 i, (unsigned long)e->key, e->ind ? "record" : "workgroups",
+                 (unsigned long)(e->ind ? e->ind : e->count), e->words, e->max_v, e->pv, e->cap,
+                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[8], w[9], w[10], w[11]);
+        uint32_t nw = e->words < 32 ? e->words : 32;
+        for (uint32_t k = 0; k < 2 && (k + 1) * nw * 4 <= MRB_VTX; k++) {
+            char t[400];
+            size_t len = 0;
+            for (uint32_t c = 0; c < nw && len + 16 < sizeof(t); c++) {
+                len += (size_t)snprintf(t + len, sizeof(t) - len, " %08x", v[k * nw + c]);
+            }
+            O2N_INFO("NVN mesh rb %u:   vertex %u:%s", i, k, t);
+        }
+        O2N_INFO("NVN mesh rb %u:   indices %u %u %u %u %u %u (last of the first 64: %u)", i, x[0],
+                 x[1], x[2], x[3], x[4], x[5], x[63]);
+    }
+}
+
 static void mesh_skip(NvnQueueHost *q, const NvnProgHost *p, const char *why)
 {
     q->skipped_draws++;
     g_mesh_skipped++;
+    uint32_t w = 0;
+    while (w < MESH_WHY_MAX && g_mesh_why[w] && g_mesh_why[w] != why) {
+        w++;
+    }
+    if (w < MESH_WHY_MAX) {
+        g_mesh_why[w] = why;
+        g_mesh_why_n[w]++;
+    }
     if (g_mesh_skip_logged < 16) {
         g_mesh_skip_logged++;
         O2N_INFO("NVN: mesh draw skipped (program with mesh shader %016lx): %s (%u of at most "
@@ -7832,6 +7931,9 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             dkCmdBufDispatchCompute(cb, n, 1, 1);
         }
         dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+        if (g_pass_on && !g_mrb_done && g_mrb_n < MRB_MAX && !g_mrb_failed) {
+            mrb_copy(cb, ms->key, r, p, cap, par, bvtx, bidx);
+        }
         /* Its primitives: the pass-through vertex shader and the pixel
            shader. */
         const DkShader *pair[2] = {&vs->shader, ps ? &ps->shader : NULL};
@@ -9663,6 +9765,7 @@ typedef struct {
     uint32_t tw, th;             /* colour 0's size, else the depth target's */
     uint32_t vp_over;            /* draws whose viewport 0 reaches past tw x th */
     int32_t over_w, over_h;      /* the largest such extent (x + width, y + height) */
+    uint32_t mesh;               /* of the draws, NVN2 mesh draws */
 } PassSum;
 static PassSum g_pass[PASS_QUEUES];
 static bool g_pass_on;
@@ -10079,10 +10182,10 @@ static void pass_flush(uint32_t qi)
                  p->vp_over, p->tw, p->th, p->over_w, p->over_h);
     }
     O2N_INFO("NVN pass q%u: %u colour, tex %u (%ux%u fmt 0x%x), depth tex %u; viewport %dx%d: "
-             "%u draws (%lu skipped), %u clears, %u dispatches, %u copies%s",
+             "%u draws (%u mesh; %lu skipped), %u clears, %u dispatches, %u copies%s",
              qi + 1, p->ncolor, p->tex, p->w, p->h, p->fmt, p->depth, p->vw, p->vh, p->draws,
-             (unsigned long)(q->skipped_draws - p->skipped0), p->clears, p->dispatches, p->copies,
-             over);
+             p->mesh, (unsigned long)(q->skipped_draws - p->skipped0), p->clears, p->dispatches,
+             p->copies, over);
 }
 
 /* Adds the ids of the first n handles to a pass's list of 4 (no repeats). */
@@ -10135,6 +10238,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
                        0,
                        0,
                        0,
+                       0,
                        0};
         for (uint32_t i = 0; i < r->ncolor && i < 8; i++) {
             p->color[i] = r->color[i];
@@ -10148,7 +10252,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     if (!p->open) {
         /* Work before the frame's first bind: a pass without targets. */
         *p = (PassSum){true, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, q->skipped_draws, {{0}}, {0}, 0,
-                       {0}, 0, {0}, 0, 0, 0, 0, 0};
+                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0};
     }
     switch (op) {
     case OP_VIEWPORTS: {
@@ -10163,10 +10267,12 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_DRAW_IDX:
     case OP_DRAW_INDIRECT:
     case OP_DRAW_IDX_INDIRECT:
+    case OP_MESH_DRAW:
         if (!p->draws) {
             pass_ids(p->tin_id, &p->ntin, q->rs.tex[1], 1); /* fragment stage */
         }
         p->draws++;
+        p->mesh += op == OP_MESH_DRAW;
         if (p->tw && p->th) {
             /* A viewport larger than the targets is clipped, not scaled:
                what it draws lands bigger and offset. */
@@ -10225,6 +10331,7 @@ static void pass_present(uint64_t n)
                  g_pass_count, g_pass_lines > PASS_MAX_LINES ? g_pass_lines - PASS_MAX_LINES : 0);
     }
     rb_read(n);
+    mrb_log(n);
     g_pass_on = pass_frame(n);
     /* Without diagnostics the replay's record hooks are off: a pass frame
        armed by the first mesh draw turns on the pass summary's alone. */

@@ -11,8 +11,79 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Pokopia
 - Mario Tennis Fever
 - Fast Fusion
+- Zelda: Ocarina of Time (this fork, experimental: see below)
 
 Other games are untested.
+
+## Zelda: Ocarina of Time (this fork)
+
+This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
+version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
+Each test build on the console is an "EVT" with its own version, and the
+commits are named after it. The latest is EVT106, version `0.1.56-evt106`.
+
+### Where it stands (2026-12-09)
+
+- The game boots to its title menu, and its movies play.
+- For a new save, the intro movie plays. The game then gets well past the
+  point where save loading used to stop. That run is still being tested.
+- Loading an existing save stops on a GPU write fault on the game's compute
+  queue, at an address the runtime never handed out. EVT106 runs that
+  queue's compute work one dispatch at a time between GPU timestamps, so the
+  next fault names the shader at fault.
+
+### What it took
+
+Memory:
+
+- The game asks for more memory than a Switch 1 has. It gets a 9.5 GiB
+  lazy heap, backed in 64 KiB chunks as it touches them. Chunks that read
+  all zero are given back when memory runs short.
+- The game's GPU memory pools are mapped in parts (`gpu_pool_parts`). Only
+  the windows where textures, buffers and descriptors lie get mapped.
+- A texture cut rewrites the game's 11,589 texture files with smaller
+  textures. It also lowers the game's resource size table to match. The
+  texture data goes from 2710 MiB to 603 MiB. While a save loads, the least
+  free memory went from 0 to 476 MiB.
+
+RomFS:
+
+- The RomFS, about 18 GiB, is served from an image on the SD card in five
+  parts.
+- An overlay pack (`movies.pack`) replaces byte ranges of RomFS files: the
+  re-encoded movies, the texture cut and the lowered size table. It serves
+  every range or none, and since EVT105 it holds up to 16,384 ranges.
+
+Shaders:
+
+- NVN2 mesh and task shaders are translated and drawn on the Switch 1. The
+  task shader runs as a compute dispatch before its mesh shader. The mesh
+  shader's outputs go through a ring buffer.
+- Shaders that read and write memory by GPU address, such as the GPU
+  culling, go through a table of the game's memory pools.
+- The game builds some shaders at run time. The console dumps them, and
+  they are translated into a fix pack (`shaders.fix.pack`).
+
+GPU work:
+
+- A submission refused because the GPU's command ring is full is retried
+  instead of dropped (EVT100).
+- A mesh draw's outputs and task payloads come from one piece of the ring
+  (EVT102). This fixed the GPU fault at save loading in EVT100 and EVT101.
+- For diagnostics there are:
+  - a flight recorder of each queue's commands;
+  - a mesh-draw trail and a compute trail, both with GPU timestamps;
+  - GPU fault reports that bracket the work that failed.
+
+### Settings it runs with
+
+- `render = 960x540` (`dynamic_floor = 768x432`) and `texture_size = 256`
+- `memory = lazy` and `gpu_pool_parts = 64`
+- `memory_pack = own`: packing the lazy heap gave the game stale data
+- `diagnostics = off`: with it on, the game stops at boot
+
+The RomFS image, the shader fix pack and the overlay pack are still made by
+hand. The desktop app does not make them yet.
 
 ## What you need
 

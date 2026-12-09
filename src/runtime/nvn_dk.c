@@ -524,12 +524,69 @@ void diagAbortWithResult(Result res)
 static uint32_t g_kick_rc, g_kick_entries, g_kick_flags, g_kick_n, g_kick_logged;
 static void gpu_refused_report(uint32_t k);
 
+/* The GPU driver refuses a submission at once when the channel's command
+   list ring (2048 entries) has no room for it: nvgpu leaves the retry to its
+   caller, and neither libnx nor deko3d makes one. The error then stops the
+   service call, and the rest of the game's submit is dropped with the syncs
+   in it. With Zelda's task-fed mesh draws, a list holds about 870 entries
+   and a third one in flight does not fit. EVT96 to EVT98 froze waiting on
+   those syncs; EVT99's task trail showed the GPU still working and later
+   through every draw, and the dropped commands ended in a page fault. A
+   refusal for want of room (Timeout or Busy) is tried again while the GPU
+   works the ring down: every KICK_RETRY_NS, for at most KICK_RETRY_MAX_NS,
+   and not once the channel reports an error. */
+#define KICK_RETRY_NS 200000ll           /* 0.2 ms */
+#define KICK_RETRY_MAX_NS 3000000000ull  /* 3 s */
+static uint64_t g_kick_waits, g_kick_wait_ns_max;
+
+static bool kick_room_refusal(Result rc)
+{
+    return R_FAILED(rc) && R_MODULE(rc) == Module_LibnxNvidia &&
+           (R_DESCRIPTION(rc) == LibnxNvidiaError_Timeout ||
+            R_DESCRIPTION(rc) == LibnxNvidiaError_Busy);
+}
+
 Result __real_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u32 num_entries,
                                        u32 flags, nvioctl_fence *fence_inout);
 Result __wrap_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u32 num_entries,
                                        u32 flags, nvioctl_fence *fence_inout)
 {
+    nvioctl_fence f0 = {0};
+    if (fence_inout) {
+        f0 = *fence_inout;
+    }
     Result rc = __real_nvioctlChannel_KickoffPb(fd, entries, num_entries, flags, fence_inout);
+    if (kick_room_refusal(rc)) {
+        uint64_t t0 = armGetSystemTick();
+        uint32_t tries = 0;
+        while (kick_room_refusal(rc) && armTicksToNs(armGetSystemTick() - t0) < KICK_RETRY_MAX_NS) {
+            svcSleepThread(KICK_RETRY_NS);
+            if ((++tries & 15u) == 0) {
+                NvError e = {0};
+                if (R_SUCCEEDED(nvioctlChannel_GetErrorInfo(fd, &e)) && e.type != 0) {
+                    break; /* a failed channel: no room comes */
+                }
+            }
+            if (fence_inout) {
+                *fence_inout = f0;
+            }
+            rc = __real_nvioctlChannel_KickoffPb(fd, entries, num_entries, flags, fence_inout);
+        }
+        uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+        if (R_SUCCEEDED(rc)) {
+            uint64_t w = ++g_kick_waits;
+            if (ns > g_kick_wait_ns_max) {
+                g_kick_wait_ns_max = ns;
+            }
+            if (w <= 8 || !(w & (w - 1))) {
+                O2N_INFO("NVN: the GPU's command list ring was full: a submission of %u entries "
+                         "went in after %lu us (%u tries; %lu such waits so far, the longest %lu "
+                         "us)",
+                         num_entries, (unsigned long)(ns / 1000u), tries + 1, (unsigned long)w,
+                         (unsigned long)(g_kick_wait_ns_max / 1000u));
+            }
+        }
+    }
     if (R_FAILED(rc)) {
         g_kick_rc = rc;
         g_kick_entries = num_entries;

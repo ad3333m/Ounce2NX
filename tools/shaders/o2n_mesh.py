@@ -158,7 +158,7 @@ def wrap_task(glsl, i):
         raise ValueError("shared_memory holds %d words, the stage memory needs %d bytes" % (words, size))
     if len(_MAIN.findall(glsl)) != 1:
         raise ValueError("not one main() in the translated body")
-    body = _MAIN.sub("void o2n_task_body()", glsl)
+    body = bound_loops(_MAIN.sub("void o2n_task_body()", glsl))
     threads, pw = i["threads"], i["payload"] // 4
     out, base_at = lay[2] >> 2, (lay[3] >> 2) + 2
     return body + f"""
@@ -259,6 +259,23 @@ def words_of(i):
 
 _MAIN = re.compile(r"^void main\(\)\s*$", re.M)
 _SHARED = re.compile(r"^shared uint shared_memory\[(\d+)\];\s*$", re.M)
+_LOCAL_SIZE = re.compile(r"^layout \(local_size_x = .*\) in;\s*$", re.M)
+_DO_WHILE_END = re.compile(r"^(\s*)while \((.*)\);\s*$", re.M)
+# The most loop iterations one invocation of a wrapped body runs, all its loops together. The
+# translator writes every loop as do { } while (cond); the task shaders' longest walk a grid of at
+# most 4096 cells (a 64 KiB uniform buffer of vec4s), the mesh shaders' are the 8-bit shared store's
+# compare-and-swap retries. A loop bound read from memory that holds something else (a wrong
+# binding, data not written yet) then ends there instead of running on and stopping the GPU (EVT97:
+# the first task-fed mesh draw stopped it, no channel error, the command ring full behind it).
+LOOP_MAX = 1 << 16
+
+
+def bound_loops(glsl):
+    """The translated body with every do-while loop bounded by LOOP_MAX iterations in all."""
+    if len(_LOCAL_SIZE.findall(glsl)) != 1:
+        raise ValueError("not one local_size layout in the translated body")
+    glsl = _LOCAL_SIZE.sub(lambda m: m[0].rstrip() + "\n\nuint o2n_iters = 0u;", glsl)
+    return _DO_WHILE_END.sub(lambda m: "%swhile ((%s) && ++o2n_iters < %du);" % (m[1], m[2], LOOP_MAX), glsl)
 
 
 def wrap_compute(glsl, i):
@@ -274,7 +291,7 @@ def wrap_compute(glsl, i):
         raise ValueError("shared_memory holds %d words, the stage memory needs %d bytes" % (words, size))
     if len(_MAIN.findall(glsl)) != 1:
         raise ValueError("not one main() in the translated body")
-    body = _MAIN.sub("void o2n_mesh_body()", glsl)
+    body = bound_loops(_MAIN.sub("void o2n_mesh_body()", glsl))
     nw, max_v, max_p, verts, threads = words_of(i), i["max_v"], i["max_p"], i["verts"], i["threads"]
     out, prim = lay[2] >> 2, lay[3]
     copies = "".join("            o2n_mv[o + %du] = shared_memory[b + %du];\n" % (k, k * BLOCK) for k in range(nw))

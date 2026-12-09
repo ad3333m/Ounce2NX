@@ -1116,3 +1116,13 @@ bool o2n_nvn_view(uint32_t tex, const NvnView *v, DkImageView *out);
 
 /* Mapped virtual-pool runs, for the raw-address table (service thread). */
 bool o2n_nvn_vpool_gmem(uint32_t slot, O2nGmemList *map);
+/* Bumped (atomic add, after the change) by every change to what the
+   raw-address table is made of: a pool's whole block made, a partial block
+   that is not a texture's own made, a pool's blocks destroyed, a
+   virtual-pool run mapped or taken out. While it stays the same, a draw
+   reuses the table its command buffer had (nvn_dk.c gmem_table). */
+extern uint64_t g_o2n_gmem_gen;
+static inline void o2n_nvn_gmem_changed(void)
+{
+    __atomic_add_fetch(&g_o2n_gmem_gen, 1, __ATOMIC_RELEASE);
+}

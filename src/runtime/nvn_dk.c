@@ -3334,6 +3334,9 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     o2n_nvn_gpu_span_add(slot, e->gpu, hi - lo);
     e->next = h->ranges;
     h->ranges = e;
+    if (!fine) {
+        o2n_nvn_gmem_changed(); /* a texture's own block is not in the table */
+    }
     if (fine) {
         g_nvn_blocks_made++;
         g_fine_blocks++;
@@ -3987,6 +3990,7 @@ static void ranges_destroy(NvnPoolHost *h)
     h->nwin = h->nranges = 0;
     h->range_bytes = 0;
     h->win_bytes = 0;
+    o2n_nvn_gmem_changed();
 }
 
 static uint32_t pool_block(uint32_t slot, bool destroy);
@@ -4480,6 +4484,7 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
         h->mb = NULL;
         h->gpu = 0;
         __atomic_store_n(&h->state, 0, __ATOMIC_RELEASE);
+        o2n_nvn_gmem_changed();
         return 0;
     }
     if (h->state != 0) {
@@ -4570,6 +4575,7 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     pool_attr_check(slot, h->cpu, h->size, mm.flags);
     h->mb = mb;
     h->gpu = dkMemBlockGetGpuAddr(mb);
+    o2n_nvn_gmem_changed();
     o2n_nvn_gpu_span_add(slot, h->gpu, h->size);
     g_nvn.pool_bytes += h->size;
     g_nvn.pools_made++;
@@ -6509,7 +6515,16 @@ typedef struct GmemContext {
     DkCmdBuf cb;
     O2nGmemCache cache;
     struct GmemContext *next;
+    /* g_o2n_gmem_gen when cache.current was last found right for it (valid
+       set): while the generation stays, a draw takes cache.current as it is. */
+    uint64_t gen;
+    bool gen_valid;
 } GmemContext;
+
+uint64_t g_o2n_gmem_gen = 1;
+/* Table lookups (raw-memory draws and dispatches) since the last frame pacing
+   summary, and those that walked the pools (the rest reused the table). */
+static uint64_t g_gmem_lookups, g_gmem_walks;
 
 static GmemContext *g_gmem_contexts;
 static O2nGmemRange *g_gmem_ranges;
@@ -6660,6 +6675,21 @@ static void gmem_drop(DkCmdBuf cb)
 
 static GmemSnapshot *gmem_table(DkCmdBuf cb)
 {
+    /* No pool change since this command buffer's table was last found right:
+       the same table (EVT73). Walking every pool's blocks (7000 pieces) and
+       comparing the piece list and the table's words took about 100 us for
+       each raw-memory draw: some 30 ms of replay a frame in one scene. */
+    g_gmem_lookups++;
+    const uint64_t gen = __atomic_load_n(&g_o2n_gmem_gen, __ATOMIC_ACQUIRE);
+    for (GmemContext *c = g_gmem_contexts; c; c = c->next) {
+        if (c->cb == cb) {
+            if (c->gen_valid && c->gen == gen && c->cache.current) {
+                return (GmemSnapshot *)c->cache.current;
+            }
+            break;
+        }
+    }
+    g_gmem_walks++;
     if (!g_gmem_ranges) {
         g_gmem_ranges = calloc(O2N_GMEM_MAX_ENTRIES - 1, sizeof(*g_gmem_ranges));
     }
@@ -6740,8 +6770,11 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
         ctx->next = g_gmem_contexts;
         g_gmem_contexts = ctx;
     }
-    return (GmemSnapshot *)o2n_gmem_cache_get(&ctx->cache, g_gmem_words,
-                                            (uint32_t)(words * 4), &g_gmem_ops, ctx);
+    GmemSnapshot *got = (GmemSnapshot *)o2n_gmem_cache_get(&ctx->cache, g_gmem_words,
+                                                           (uint32_t)(words * 4), &g_gmem_ops, ctx);
+    ctx->gen = gen;
+    ctx->gen_valid = got != NULL;
+    return got;
 }
 
 static bool shader_raw(const NvnShader *shader)
@@ -16214,6 +16247,16 @@ static void fp_window_log(void)
                           "it waiting for command ring slices), most first: %s",
                           (unsigned long)(all10 / 10), (unsigned long)(all10 % 10),
                           (unsigned long)(rw10 / 10), (unsigned long)(rw10 % 10), line);
+            static uint64_t gl0, gw0;
+            uint64_t gl = g_gmem_lookups - gl0, gw = g_gmem_walks - gw0;
+            gl0 = g_gmem_lookups;
+            gw0 = g_gmem_walks;
+            O2N_INFO("frame pacing: raw-address table: %lu.%lu lookups a frame (raw-memory draws "
+                     "and dispatches), %lu.%lu of them walked the pools (a pool changed); "
+                     "generation %lu",
+                     (unsigned long)(gl * 10 / nf / 10), (unsigned long)(gl * 10 / nf % 10),
+                     (unsigned long)(gw * 10 / nf / 10), (unsigned long)(gw * 10 / nf % 10),
+                     (unsigned long)__atomic_load_n(&g_o2n_gmem_gen, __ATOMIC_RELAXED));
         }
 #undef X10
         uint64_t gs = g_fp.w.gap_n ? fp_gpu_x10(g_fp.w.gap_split / g_fp.w.gap_n) : 0;

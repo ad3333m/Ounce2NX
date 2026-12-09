@@ -90,6 +90,9 @@ void o2n_pack_locks(uint32_t *lock, uint32_t *pausing, uint32_t *droppers);
 
 /* Diagnostics. */
 void o2n_pack_log(bool final);
+/* The crash log: what packing did to the chunk at addr (nothing outside the
+   packable spaces). Safe in the exception handler: takes no lock. */
+void o2n_pack_crash_note(const char *name, uint64_t addr);
 /* One reclaim pass's packing stage (rate-limited). */
 void o2n_pack_log_stage(uint64_t ns, uint64_t scanned, uint64_t read, uint32_t ready,
                         uint64_t packed_bytes, uint32_t pauses, bool store_full);

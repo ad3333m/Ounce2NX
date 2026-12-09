@@ -39,10 +39,12 @@ typedef struct {
     uint32_t ref;    /* store unit + 1, or 0 */
     uint16_t len;    /* compressed bytes */
     uint8_t backn;   /* times it came back */
-    uint8_t pad;
+    uint8_t packn;   /* times it was packed (crash notes) */
     uint32_t until;  /* not packed again before this (seconds) */
     uint32_t seen_s; /* since when seen holds (seconds), 0 never read */
     uint64_t seen;   /* the hash an earlier read found */
+    uint32_t packed_s; /* when it was last packed (seconds), 0 never */
+    uint32_t back_s;   /* when it last came back or was dropped (seconds), 0 never */
 } Slot;
 
 static uint32_t g_lock;
@@ -650,6 +652,8 @@ bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
     }
     g_st.packed_now++;
     g_st.packs++;
+    s->packn = (uint8_t)(s->packn < 255 ? s->packn + 1 : 255);
+    s->packed_s = now_s() | 1;
     g_st.raw += CHUNK;
     g_st.comp += s->len;
     unlock();
@@ -805,6 +809,7 @@ static uint32_t restore(uint64_t chunk, bool fault)
     units_free(s->ref, s->len);
     s->ref = 0;
     s->seen_s = 0;
+    s->back_s = now_s() | 1;
     /* Mapped before no longer packed: a zero fill (o2n_commit_zero_fill)
        that reads neither bit would skip a chunk that is about to hold data. */
     if (w.own) {
@@ -926,6 +931,7 @@ static uint32_t discard_one(uint64_t chunk)
         units_free(w.s->ref, w.s->len);
         w.s->ref = 0;
         w.s->seen_s = 0;
+        w.s->back_s = now_s() | 1;
         bit_clr(w.bits, w.idx);
         g_st.packed_now--;
         if (w.own) {
@@ -935,6 +941,32 @@ static uint32_t discard_one(uint64_t chunk)
     }
     unlock();
     return 0;
+}
+
+/* The crash log's note on a register that points into a packable space:
+   what packing did to its chunk. No lock (the crashed thread may hold it):
+   the fields are read as they are. */
+void o2n_pack_crash_note(const char *name, uint64_t addr)
+{
+    Where w;
+    if (!g_on || !where(addr & ~(uint64_t)(CHUNK - 1), false, &w)) {
+        return;
+    }
+    const Slot *s = w.s;
+    uint32_t now = now_s();
+    bool packed = bit_get(w.bits, w.idx);
+    if (!packed && !s->packn) {
+        O2N_ERR("  pack: %s 0x%lx (%s chunk) was never packed", name, (unsigned long)addr,
+                w.own ? "own" : "lazy");
+        return;
+    }
+    O2N_ERR("  pack: %s 0x%lx (%s chunk 0x%lx): %s; packed %u times, last %ld s ago; came back "
+            "%u times, last %ld s ago; read for packing %ld s ago (now %u s)",
+            name, (unsigned long)addr, w.own ? "own" : "lazy",
+            (unsigned long)(addr & ~(uint64_t)(CHUNK - 1)), packed ? "PACKED NOW" : "mapped",
+            s->packn, s->packed_s ? (long)(now - s->packed_s) : -1L, s->backn,
+            s->back_s ? (long)(now - s->back_s) : -1L, s->seen_s ? (long)(now - s->seen_s) : -1L,
+            now);
 }
 
 static uint64_t g_drop_zf;

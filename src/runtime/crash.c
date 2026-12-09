@@ -15,6 +15,7 @@
 #include "o2n/gate.h"
 #include "o2n/giveback.h"
 #include "o2n/log.h"
+#include "o2n/pack.h"
 #include "o2n/util.h"
 
 alignas(16) u8 __nx_exception_stack[0x8000];
@@ -155,6 +156,27 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
                 o2n_gate_describe(s[k + 3], w3, sizeof(w3));
                 O2N_ERR("  [[x0]+0x%02x] %s %s %s %s", k * 8, w0, w1, w2, w3);
             }
+        }
+        /* What memory packing did to the chunks the registers point into
+           (stale data after a restore, EVT60b): one note per chunk. */
+        static const char *const k_rn[29] = {
+            "x0",  "x1",  "x2",  "x3",  "x4",  "x5",  "x6",  "x7",  "x8",  "x9",
+            "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19",
+            "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28"};
+        uint64_t noted[30];
+        uint32_t nn = 0;
+        for (int r = 0; r < 30; r++) {
+            uint64_t v = r < 29 ? ctx->cpu_gprs[r].x : ctx->far.x;
+            uint64_t ch = v & ~0xffffull;
+            bool dup = false;
+            for (uint32_t i = 0; i < nn && !dup; i++) {
+                dup = noted[i] == ch;
+            }
+            if (dup || v < 0x10000) {
+                continue;
+            }
+            noted[nn++] = ch;
+            o2n_pack_crash_note(r < 29 ? k_rn[r] : "far", v);
         }
     }
 

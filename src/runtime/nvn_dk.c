@@ -8596,8 +8596,9 @@ static void cap_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint3
 #define RX_DD 4u    /* the draw dump reads every record (dd_record, dd_gate) */
 #define RX_DD_VB 8u /* the draw dump is armed: it keeps the vertex buffer bindings */
 #define RX_FR 16u   /* the log takes info lines: the flight recorder keeps records */
+#define RX_PASS 32u /* a pass summary frame armed without diagnostics (mesh_draw) */
 /* The extras done out of line (rec_extras). */
-#define RX_SLOW (RX_DIAG | RX_FIRST | RX_DD)
+#define RX_SLOW (RX_DIAG | RX_FIRST | RX_DD | RX_PASS)
 static struct {
     uint32_t bits;
     uint8_t pad[60];
@@ -9705,7 +9706,7 @@ static bool pass_frame(uint64_t after_present)
     }
     uint64_t d = after_present - g_pass_first;
     if (!g_o2n_gfx.diagnostics) {
-        return g_pass_mesh && d == 300;
+        return g_pass_mesh && (d == 300 || d == 1200);
     }
     return after_present >= g_pass_first &&
            (d < PASS_FRAMES || d == 300 || d == 1200 || diag_index(after_present));
@@ -10224,6 +10225,9 @@ static void pass_present(uint64_t n)
     }
     rb_read(n);
     g_pass_on = pass_frame(n);
+    /* Without diagnostics the replay's record hooks are off: a pass frame
+       armed by the first mesh draw turns on the pass summary's alone. */
+    rx_set(RX_PASS, g_pass_on && !g_o2n_gfx.diagnostics);
     if (g_pass_on) {
         g_pass_lines = g_pass_count = 0;
         memset(g_pass, 0, sizeof(g_pass));
@@ -12673,9 +12677,9 @@ static __attribute__((noinline)) void rec_extras(NvnQueueHost *q, uint32_t rx, u
         if (g_cap_on) {
             cap_record(q, op, pl, size);
         }
-        if (g_pass_on) {
-            pass_note(q, op, pl);
-        }
+    }
+    if ((rx & (RX_DIAG | RX_PASS)) && g_pass_on) {
+        pass_note(q, op, pl);
     }
 }
 

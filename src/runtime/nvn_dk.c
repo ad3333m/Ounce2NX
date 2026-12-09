@@ -14618,6 +14618,8 @@ _Static_assert(NC_GPU_BENCH < NC_OPS, "service call counters");
 #define FP_CONTROL_EVERY 16u /* one frame in this many without pass timestamps */
 #define FP_NO_SET 0xFFu      /* the set of a timestamp in such a frame: none */
 #define FP_WINDOW 600u
+#define FP_WINDOW_MIN 60u
+#define FP_WINDOW_TICKS (20ull * 19200000ull) /* 20 s of the 19.2 MHz system tick */
 #define FP_PARTIAL_MIN 60u /* the fewest frames o2n_nvn_window_flush sums up */
 #define FP_HITCH_MS 100u
 #define FP_HITCH_LINES 16u /* long-frame lines in each FP_WINDOW */
@@ -16747,8 +16749,19 @@ static void fp_read(uint64_t r)
                  (unsigned long)fp_ms(d_ldr), (unsigned long)d_blocks,
                  (unsigned long)fp_ms(d_blk));
     }
-    if (g_fp.w.frames >= FP_WINDOW) {
+    /* A window also ends after FP_WINDOW_TICKS with at least FP_WINDOW_MIN
+       frames: a scene at 10 fps took a minute to fill one, and the Zelda
+       scene that ran out of memory after about a minute in it never got
+       its own (EVT74). */
+    static uint64_t w_start;
+    const uint64_t now = armGetSystemTick();
+    if (!w_start) {
+        w_start = now;
+    }
+    if (g_fp.w.frames >= FP_WINDOW ||
+        (g_fp.w.frames >= FP_WINDOW_MIN && now - w_start >= FP_WINDOW_TICKS)) {
         fp_window_log();
+        w_start = now;
     }
 }
 

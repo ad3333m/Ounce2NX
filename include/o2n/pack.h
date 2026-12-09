@@ -42,6 +42,11 @@ extern uint64_t *g_o2n_pack_own_bits;
    reserved at [store, store + store_size). False if not. */
 bool o2n_pack_init(uint64_t store, uint64_t store_size);
 bool o2n_pack_on(void);
+/* memory_pack = own: the lazy heap is never packed, only the memory the game
+   maps itself (set before o2n_pack_init). o2n_pack_lazy_on: packing is on
+   and covers the lazy heap. */
+void o2n_pack_lazy_off(void);
+bool o2n_pack_lazy_on(void);
 /* Packs the memory the game maps itself too (after own-memory reclaims are
    on: the give-back covers it). True if on. */
 bool o2n_pack_own_init(void);

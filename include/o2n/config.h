@@ -488,12 +488,16 @@ typedef struct {
        refuses. */
     uint32_t pool_parts_mib;
     uint32_t pool_parts_bad_line;
-    /* memory_pack = on | off: whether lazy memory keeps cold 64 KiB chunks
+    /* memory_pack = on | off | own: whether lazy memory keeps cold 64 KiB chunks
        LZ4-packed when the process runs short (src/runtime/pack.c). 1: off.
        One title read stale data from its lazy heap at the same scene in
        three runs while packing was active. An invalid line sets
        memory_pack_bad_line; the boot refuses. */
     uint32_t memory_pack_off;
+    /* memory_pack = own: only the memory the game maps itself is packed,
+       never the lazy heap (which of the two spaces the stale data comes
+       from). 1: own only. */
+    uint32_t memory_pack_own;
     uint32_t memory_pack_bad_line;
     /* gpu_max_anisotropy = [@<option>] 1 | 2 | 4 | 8 | 16: the most
        anisotropic filtering a sampler gets; 0 (no line): what the game asks

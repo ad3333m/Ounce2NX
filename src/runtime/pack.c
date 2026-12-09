@@ -132,6 +132,18 @@ bool o2n_pack_on(void)
     return g_on;
 }
 
+static bool g_lazy_off;
+
+void o2n_pack_lazy_off(void)
+{
+    g_lazy_off = true;
+}
+
+bool o2n_pack_lazy_on(void)
+{
+    return g_on && !g_lazy_off;
+}
+
 /* ---- the store: 64 KiB pages of 512-byte units, a blob in one page */
 
 static bool run_find(uint64_t p, uint32_t k, uint32_t *at)
@@ -474,6 +486,10 @@ bool o2n_pack_init(uint64_t store, uint64_t store_size)
              "chunks of the lazy heap outside the NVN pools are kept LZ4-packed while unused, "
              "when the process runs short",
              (unsigned long)store, (unsigned long)(store_size >> 20), (unsigned long)g_tmp);
+    if (g_lazy_off) {
+        O2N_INFO("memory packing: the lazy heap is left out (memory_pack = own): only the "
+                 "memory the game maps itself is packed");
+    }
     return true;
 }
 
@@ -508,7 +524,8 @@ bool o2n_pack_own_init(void)
 bool o2n_pack_candidate(uint64_t chunk)
 {
     Where w;
-    if (!g_on || !where(chunk, true, &w) || bit_get(w.bits, w.idx) || w.s->ref) {
+    if (!g_on || !where(chunk, true, &w) || (!w.own && g_lazy_off) || bit_get(w.bits, w.idx) ||
+        w.s->ref) {
         return false;
     }
     return w.s->backn < BACKOFF_GIVE_UP && now_s() >= w.s->until;

@@ -1023,6 +1023,11 @@ static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *
        run 44, own memory only below 1 GiB, did not). */
     bool own_stage = g_pack_own && free_bytes() < PACK_OWN_BELOW && own_spans();
     g_spans_for_pack = false;
+    /* memory_pack = own: no lazy turns, and no stage without own memory. */
+    bool lazy_stage = o2n_pack_lazy_on();
+    if (!lazy_stage && !own_stage) {
+        return 0;
+    }
     /* Reading and compressing at a low priority on any application core
        (prescan_low); the pauses at the supervisor's. */
     s32 prio = -1, ideal = 0;
@@ -1038,7 +1043,7 @@ static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *
                    R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_SCAN_PRIORITY));
         bool wide = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3,
                                                                   RECLAIM_SCAN_CORES));
-        bool own = own_stage && (g_pack_turn++ & 1);
+        bool own = own_stage && (!lazy_stage || (g_pack_turn++ & 1));
         uint32_t n = own ? pack_pick_own(&scanned, total) : pack_pick(&scanned, total);
         if (wide) {
             svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, mask);

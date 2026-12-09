@@ -10626,6 +10626,7 @@ static uint64_t cs_key(const NvnReplayState *rs);
    indirect records). */
 #define PASS_DISP_MAX 160u
 static uint32_t g_pass_disp_lines;
+static bool g_tex_lines_done; /* the texture lines of the first 24 dispatches */
 
 static void pass_dispatch_line(const NvnQueueHost *q, uint32_t qi, uint32_t op, const void *pl)
 {
@@ -10754,7 +10755,21 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         /* The compute images and textures bound (NVN stage 5): read back
            with the targets. */
         pass_ids(p->img_id, &p->nimg, q->rs.img[5], 2);
-        pass_ids(p->tin_id, &p->ntin, q->rs.tex[5], 2);
+        /* All 16 texture slots: the culling dispatches sample their depth
+           pyramids at slots 8 and 10. */
+        pass_ids(p->tin_id, &p->ntin, q->rs.tex[5], 16);
+        if (g_pass_disp_lines <= PASS_DISP_MAX && !g_tex_lines_done) {
+            char t[200];
+            size_t len = 0;
+            for (uint32_t k = 0; k < 16 && len + 24 < sizeof(t); k++) {
+                if (q->rs.tex[5][k]) {
+                    len += (size_t)snprintf(t + len, sizeof(t) - len, " %u:0x%lx", k,
+                                            (unsigned long)q->rs.tex[5][k]);
+                }
+            }
+            O2N_INFO("NVN pass dispatch q%u textures:%s", qi + 1, len ? t : " none");
+            g_tex_lines_done = g_pass_disp_lines >= 24;
+        }
         break;
     case OP_COPY_BUF:
     case OP_COPY_B2T:

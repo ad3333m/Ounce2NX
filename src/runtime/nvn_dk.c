@@ -8438,7 +8438,10 @@ static void meshfix_run(DkCmdBuf cb, DkGpuAddr rec, DkGpuAddr par)
 }
 
 /* size bytes of q's mesh ring (256-byte aligned). When the ring comes round,
-   a full barrier waits for the draws that read its start. */
+   a full barrier waits for the draws that read its start. That holds only
+   when each draw takes all it uses in one call: a draw whose pieces lie on
+   both sides of the barrier is not waited for, and the ring reaches its
+   older piece again before the next barrier (mesh_draw). */
 static bool mesh_take(NvnQueueHost *q, uint32_t size, DkGpuAddr *at)
 {
     if (!q->mesh_mem) {
@@ -8665,7 +8668,10 @@ static void mesh_skip(NvnQueueHost *q, const NvnProgHost *p, const char *why)
    order them; no command is added but the reports), and its shaders and its
    buffers' GPU addresses. Read at a refused submission and when a channel
    fails (task_trail_log): the first draw whose steps did not all end, what it
-   ran and where its buffers lie. */
+   ran and where its buffers lie. The block is uncached on the GPU side too:
+   in L2, a report stays out of the CPU's sight until the next L2 flush (the
+   task-fed draws' barriers), so EVT101's trail named the step before the
+   last flush that ran, not the last step the GPU ended. */
 #define TT_SLOTS 1024u
 #define TT_STEPS 6u
 static const char *const k_tt_step[TT_STEPS] = {"reached",       "task dispatch", "meshfix",
@@ -8697,7 +8703,7 @@ static uint32_t tt_take(void)
         g_tt_state = 2;
         DkMemBlockMaker mm;
         dkMemBlockMakerDefaults(&mm, g_nvn.dev, TT_BYTES);
-        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
         g_tt_mb = memblock_create(&mm);
         if (!g_tt_mb) {
             O2N_ERR("NVN: mesh trail: no memory block for its timestamps; no trail");
@@ -8837,12 +8843,23 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         w[14] = nt;
         DkGpuAddr par = mesh_params(cb, w, 15);
         uint32_t vsz = (n * vper + 0xFFu) & ~0xFFu;
+        /* The outputs and the task shader's payloads and map are one piece
+           of the ring. Taken apart, the outputs could end the ring and the
+           payloads start it again; the ring's barrier then came before this
+           draw, and the next draw's payloads, taken past its outputs' start,
+           landed on them while this draw's primitives still read them:
+           EVT99 to EVT101's GPU page fault, about 200 task-fed draws in,
+           where the outputs of draw #195 ended the ring. */
+        uint32_t osz = (vsz + n * iper + 0xFFu) & ~0xFFu;
+        uint32_t psz = ts ? (nt * tpw * 4u + 0xFFu) & ~0xFFu : 0u;
+        uint32_t tsz = ts ? psz + cap * 8u : 0u;
         DkGpuAddr out;
-        if (!par || !mesh_take(q, vsz + n * iper, &out)) {
+        if (!par || !mesh_take(q, osz + tsz, &out)) {
             mesh_skip(q, p, "no room for its parameters or outputs");
             ok = false;
             break;
         }
+        const DkGpuAddr tb = out + osz;
         DkBufExtents bpar = {par, MESH_PAR}, bvtx = {out, n * vper}, bidx = {out + vsz, n * iper};
         DkBufExtents bpay = {0, 0}, bmap = {0, 0};
         GmemSnapshot *raw = NULL;
@@ -8862,10 +8879,8 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             tw[14] = cap;
             tw[15] = tpw;
             DkGpuAddr tpar = mesh_params(cb, tw, 16);
-            uint32_t psz = (nt * tpw * 4u + 0xFFu) & ~0xFFu;
-            DkGpuAddr tb;
-            if (!tpar || !mesh_take(q, psz + cap * 8u, &tb)) {
-                mesh_skip(q, p, "no room for its task's parameters or payloads");
+            if (!tpar) {
+                mesh_skip(q, p, "no room for its task's parameters");
                 ok = false;
                 break;
             }
@@ -8875,7 +8890,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             if (td < TT_SLOTS) {
                 g_tt_d[td].tpar = tpar;
                 g_tt_d[td].tb = tb;
-                g_tt_d[td].tb_size = psz + cap * 8u;
+                g_tt_d[td].tb_size = tsz;
             }
             if (r->ind) {
                 /* The game's record {tasks, first} to the task dispatch. */

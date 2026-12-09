@@ -19154,85 +19154,111 @@ static void list_table_log(uint32_t qi, const QueueRing *r)
    submit, or when the game has stopped: o2n_nvn_gpu_stop_report). */
 static bool g_trail_logged;
 
+/* Queue i's channel has signalled its error, found before a submit of
+   queue at: bracket the work that failed. At queue i's own submit its
+   newest list is not sent yet; at another queue's, it is (EVT103: queue
+   2's compute work faulted and queue 2 sent nothing after it, so its own
+   submits never found it; queue 1 went on submitting). */
+static void gpu_fault_report(uint32_t i, uint32_t at)
+{
+    const bool own = at == i;
+    NvnQueueHost *q = &g_nvn.queues[i];
+    g_gpu_err_submit[i] = q->submits + 1;
+    g_gpu_err_recs[i][0] = g_gpu_last_recs[i][0];
+    g_gpu_err_recs[i][1] = g_gpu_last_recs[i][1];
+    if (own) {
+        O2N_ERR("NVN: queue %u: its GPU channel has signalled an error, seen before submit %lu "
+                "(the one before held records %lu-%lu)",
+                i + 1, (unsigned long)(q->submits + 1), (unsigned long)g_gpu_err_recs[i][0],
+                (unsigned long)g_gpu_err_recs[i][1]);
+    } else {
+        O2N_ERR("NVN: queue %u: its GPU channel has signalled an error, seen before a submit of "
+                "queue %u (queue %u's last submit, %lu, held records %lu-%lu)",
+                i + 1, at + 1, i + 1, (unsigned long)q->submits,
+                (unsigned long)g_gpu_err_recs[i][0], (unsigned long)g_gpu_err_recs[i][1]);
+    }
+    if (g_cap_on) {
+        cap_stop("the GPU channel signalled an error");
+    }
+    char who[16];
+    snprintf(who, sizeof(who), "queue %u", i + 1);
+    gpu_channel_log(who, q->q);
+    if (!g_trail_logged) {
+        g_trail_logged = true;
+        task_trail_log(0);
+    }
+    /* Only what was submitted can have failed: the records of the
+       submits sent, not the ones a submit about to go would send.
+       The newest list whose progress report is in brackets it from
+       below: the failed work comes after that list's last record. */
+    const QueueRing *r = &g_rings[i];
+    uint64_t hi = g_gpu_last_recs[i][1], done = 0;
+    uint32_t dseq = 0, ahead = 0;
+    bool known = false, all = false;
+    for (uint32_t back = own ? 2 : 1; back <= PROG_N && back <= r->seq; back++) {
+        uint32_t s = r->seq - back; /* own: r->seq - 1 is this list, not sent */
+        if (list_passed(r, s) == 1) {
+            done = r->list_rec[s % PROG_N];
+            dseq = s;
+            known = done < hi;
+            all = !known;
+            break;
+        }
+        ahead++;
+    }
+    if (all) {
+        O2N_ERR("NVN: queue %u: the GPU had finished every list sent (the last, list %u, "
+                "ends at record %lu) by its progress reports: the fault came after its last "
+                "report",
+                i + 1, dseq, (unsigned long)done);
+        fr_dump_writes(i, hi, "the last records submitted before the GPU channel signalled "
+                       "its error");
+    } else if (known) {
+        uint64_t end = hi - done > FR_FAULT_MAX ? done + FR_FAULT_MAX : hi;
+        O2N_ERR("NVN: queue %u: the GPU had finished list %u (records up to %lu) by its last "
+                "progress report, %u lists before this one; the failed work is in records "
+                "%lu-%lu%s",
+                i + 1, dseq, (unsigned long)done, ahead + 1, (unsigned long)(done + 1),
+                (unsigned long)hi, end < hi ? " (the first part dumped)" : "");
+        O2N_ERR("NVN: queue %u: before the fault the GPU was at most %u lists behind at a "
+                "submit (submit %lu)",
+                i + 1, g_lag_max[i], (unsigned long)g_lag_max_at[i]);
+        list_table_log(i, r);
+        wlog_dump(i, done + 1, g_fault_addr);
+        fr_dump_range(i, done + 1, end, "the records submitted after the last list the GPU "
+                      "finished; the failed one is among them", FR_FAULT_MAX, true);
+    } else {
+        fr_dump_writes(i, hi,
+                       "the last records submitted before the GPU channel signalled its "
+                       "error (no progress report brackets it); the GPU runs behind, so the "
+                       "failed one is among them");
+    }
+    if (!known) {
+        list_table_log(i, r);
+        wlog_dump(i, hi > 4000 ? hi - 4000 : 1, g_fault_addr);
+    }
+}
+
 /* Before each submit: whether the queue's channel has signalled its error
-   event, without clearing it (deko3d reads it only when a kickoff fails).
-   The first submit that finds it set brackets the work that failed. */
+   event, without clearing it (deko3d reads it only when a kickoff fails),
+   and whether another game queue's has. The first submit that finds one
+   set brackets the work that failed (gpu_fault_report). */
 static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
 {
     uint32_t i = (uint32_t)(q - g_nvn.queues);
+    for (uint32_t j = 0; j < NVN_MAX_QUEUES; j++) {
+        const NvnQueueHost *o = &g_nvn.queues[j];
+        if (j != i && o->q && !g_gpu_err_submit[j] && gpu_channel_signalled(o->q)) {
+            gpu_fault_report(j, i);
+        }
+    }
     if (g_gpu_err_submit[i]) {
         g_gpu_last_recs[i][0] = rec_lo;
         g_gpu_last_recs[i][1] = q->records;
         return;
     }
     if (gpu_channel_signalled(q->q)) {
-        g_gpu_err_submit[i] = q->submits + 1;
-        g_gpu_err_recs[i][0] = g_gpu_last_recs[i][0];
-        g_gpu_err_recs[i][1] = g_gpu_last_recs[i][1];
-        O2N_ERR("NVN: queue %u: its GPU channel has signalled an error, seen before submit %lu "
-                "(the one before held records %lu-%lu)",
-                i + 1, (unsigned long)(q->submits + 1), (unsigned long)g_gpu_err_recs[i][0],
-                (unsigned long)g_gpu_err_recs[i][1]);
-        if (g_cap_on) {
-            cap_stop("the GPU channel signalled an error");
-        }
-        char who[16];
-        snprintf(who, sizeof(who), "queue %u", i + 1);
-        gpu_channel_log(who, q->q);
-        if (!g_trail_logged) {
-            g_trail_logged = true;
-            task_trail_log(0);
-        }
-        /* Only what was submitted can have failed: the records of the
-           submits before this one, not the ones this submit would send.
-           The newest list whose progress report is in brackets it from
-           below: the failed work comes after that list's last record. */
-        const QueueRing *r = &g_rings[i];
-        uint64_t hi = g_gpu_last_recs[i][1], done = 0;
-        uint32_t dseq = 0, ahead = 0;
-        bool known = false, all = false;
-        for (uint32_t back = 2; back <= PROG_N && back <= r->seq; back++) {
-            uint32_t s = r->seq - back; /* r->seq - 1: this list, not sent */
-            if (list_passed(r, s) == 1) {
-                done = r->list_rec[s % PROG_N];
-                dseq = s;
-                known = done < hi;
-                all = !known;
-                break;
-            }
-            ahead++;
-        }
-        if (all) {
-            O2N_ERR("NVN: queue %u: the GPU had finished every list sent (the last, list %u, "
-                    "ends at record %lu) by its progress reports: the fault came after its last "
-                    "report",
-                    i + 1, dseq, (unsigned long)done);
-            fr_dump_writes(i, hi, "the last records submitted before the GPU channel signalled "
-                           "its error");
-        } else if (known) {
-            uint64_t end = hi - done > FR_FAULT_MAX ? done + FR_FAULT_MAX : hi;
-            O2N_ERR("NVN: queue %u: the GPU had finished list %u (records up to %lu) by its last "
-                    "progress report, %u lists before this one; the failed work is in records "
-                    "%lu-%lu%s",
-                    i + 1, dseq, (unsigned long)done, ahead + 1, (unsigned long)(done + 1),
-                    (unsigned long)hi, end < hi ? " (the first part dumped)" : "");
-            O2N_ERR("NVN: queue %u: before the fault the GPU was at most %u lists behind at a "
-                    "submit (submit %lu)",
-                    i + 1, g_lag_max[i], (unsigned long)g_lag_max_at[i]);
-            list_table_log(i, r);
-            wlog_dump(i, done + 1, g_fault_addr);
-            fr_dump_range(i, done + 1, end, "the records submitted after the last list the GPU "
-                          "finished; the failed one is among them", FR_FAULT_MAX, true);
-        } else {
-            fr_dump_writes(i, hi,
-                           "the last records submitted before the GPU channel signalled its "
-                           "error (no progress report brackets it); the GPU runs behind, so the "
-                           "failed one is among them");
-        }
-        if (!known) {
-            list_table_log(i, r);
-            wlog_dump(i, hi > 4000 ? hi - 4000 : 1, g_fault_addr);
-        }
+        gpu_fault_report(i, i);
     } else {
         uint32_t behind = lists_behind(&g_rings[i], 32);
         if (behind > g_lag_max[i]) {

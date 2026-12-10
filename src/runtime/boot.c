@@ -1514,6 +1514,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_tiled_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->tiled_cache_bad_line);
     }
+    if (gi->zcull_bad_line) {
+        FAIL("%s line %u: gpu_zcull must be on or off", O2N_GAME_INFO_NAME, gi->zcull_bad_line);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -2165,6 +2168,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME,
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "" : ", in turns (alternate)",
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "on" : "alternate");
+    }
+    o2n_nvn_set_zcull(!gi->zcull_off);
+    if (gi->zcull_off) {
+        O2N_INFO("%s: the game's queues are made without Zcull (gpu_zcull off)",
+                 O2N_GAME_INFO_NAME);
     }
     o2n_nvn_set_cached_pools(gi->cached_pools);
     O2N_INFO("%s: the game's CPU-cached memory pools are %s for the CPU in their GPU memory "

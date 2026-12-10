@@ -465,6 +465,13 @@ typedef struct {
        boot refuses. */
     uint32_t tiled_cache;
     uint32_t tiled_cache_bad_line;
+    /* gpu_zcull = on | off: whether the game's queues use the GPU's Zcull
+       (coarse depth culling by screen tile; on, the default, 0, as deko3d
+       does) or are made without it (off, 1: no Zcull context, no Zcull
+       region; per-pixel depth tests are unchanged). An invalid line sets
+       zcull_bad_line; the boot refuses. */
+    uint32_t zcull_off;
+    uint32_t zcull_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU
        (O2N_CACHED_POOLS_*). The Switch 2's nvnMemoryPoolFlushMappedRange

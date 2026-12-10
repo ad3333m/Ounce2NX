@@ -507,6 +507,18 @@ def read_tiled_cache(path):
     return v
 
 
+def read_zcull(path):
+    """The profile's 'gpu_zcull = on|off' value, or None."""
+    lines = read_key_lines(path, "gpu_zcull")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: gpu_zcull must be on or off" % at)
+    return v
+
+
 def read_cached_pools(path):
     """The profile's 'gpu_cached_pools = uncached|cached' value, or None."""
     lines = read_key_lines(path, "gpu_cached_pools")
@@ -1248,6 +1260,11 @@ def ini_text(profile):
         info += "# Whether the game's tiled cache actions reach the GPU (docs/profile.md).\n"
         info += "gpu_tiled_cache = %s\n" % tc
         print("game.ini: gpu_tiled_cache = %s" % tc)
+    zc = read_zcull(profile)
+    if zc:
+        info += "# Whether the game's queues use the GPU's Zcull (o2n/config.h).\n"
+        info += "gpu_zcull = %s\n" % zc
+        print("game.ini: gpu_zcull = %s" % zc)
     cp = read_cached_pools(profile)
     if cp:
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"

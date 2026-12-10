@@ -1141,6 +1141,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->tiled_cache_bad_line) {
                 gi->tiled_cache_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_zcull") == 0) {
+            static const char *const k_zc[] = {"on", "off"};
+            int i2 = lookup(val, k_zc, 2);
+            if (i2 >= 0) {
+                gi->zcull_off = (uint32_t)i2;
+            } else if (!gi->zcull_bad_line) {
+                gi->zcull_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_cached_pools") == 0) {
             static const char *const k_cp[] = {"uncached", "cached"};
             int i2 = lookup(val, k_cp, 2);

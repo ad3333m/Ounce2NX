@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT128, version `0.1.78-evt128`.
+commits are named after it. The latest is EVT129, version `0.1.79-evt129`.
 
 ### Where it stands (2026-12-10)
 
@@ -264,6 +264,24 @@ commits are named after it. The latest is EVT128, version `0.1.78-evt128`.
   the task and mesh dispatches, and drops every L2 invalidation in the
   mesh steps. The game's own barriers have never had one
   (`gpu_barrier_l2 off`).
+- EVT128 drew better textures, but it still flickers and is still slow:
+  - In the timed frame (922 MHz), the mesh emulation took 26.8 ms
+    instead of 27.8 ms. The task steps fell from 5.5 to 2.6 ms, and
+    meshfix rose from 0.4 to 1.6 ms.
+  - Gameplay frames ran at about 111 ms. The GPU dropped from 922 to
+    614 MHz as gameplay started, as it did in EVT127.
+
+  The flicker hides whole screen-aligned blocks of terrain and cliff. The
+  sky shows through them, and they change from frame to frame. The colour
+  pass draws with depth EQUAL against a copy of the prepass depth, which
+  the copy engine makes. Zcull, the GPU's coarse depth culling by screen
+  tile, does not see copy-engine writes. The runtime also drops the
+  game's Zcull save and restore calls, and some of the game's depth
+  clears are conditional.
+
+  EVT129 adds a `gpu_zcull = on | off` game setting (on by default) and
+  turns it off for Zelda. The game's queues are then made without Zcull,
+  and only the exact per-pixel depth test decides.
 
 ### What it took
 

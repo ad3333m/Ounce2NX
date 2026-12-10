@@ -6051,6 +6051,8 @@ static void ts_poll(void)
     }
 }
 
+static bool g_zcull_off; /* gpu_zcull, o2n_nvn_set_zcull below */
+
 static uint32_t queue_init(uint32_t slot, uint32_t flags)
 {
     (void)flags;
@@ -6108,6 +6110,9 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     uint32_t scratch = main_taken ? SMALL_SCRATCH_PER_WARP : g_queue_scratch;
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, g_nvn.dev);
+    if (g_zcull_off) {
+        qm.flags |= DkQueueFlags_DisableZcull;
+    }
     qm.perWarpScratchMemorySize = scratch;
     qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
     qm.flushThreshold = qm.commandMemorySize;
@@ -6121,10 +6126,11 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     q->main = q->q && !main_taken;
     if (q->q) {
         uint32_t sms = g_gpu_sms ? g_gpu_sms : 2, warps = g_gpu_warps ? g_gpu_warps : 128;
-        O2N_INFO("NVN: deko3d queue %u: scratch 0x%x per warp (%lu KiB), command ring %u KiB%s",
+        O2N_INFO("NVN: deko3d queue %u: scratch 0x%x per warp (%lu KiB), command ring %u KiB%s%s",
                  slot, scratch, (unsigned long)(((uint64_t)scratch * sms * warps) >> 10),
                  r->nslices * RING_SLICE >> 10,
-                 main_taken ? "; the first queue has scratch for every shader" : "");
+                 main_taken ? "; the first queue has scratch for every shader" : "",
+                 g_zcull_off ? "; no Zcull (gpu_zcull off: per-pixel depth tests only)" : "");
         if (nv_ok && o2n_nv_status(nv1, &nv_err) == 0) {
             O2N_INFO("NVN: deko3d queue %u: its GPU command list ring holds %u entries (asked "
                      "for %u; %s); GPU driver memory free %u -> %u KiB",
@@ -6628,6 +6634,25 @@ void o2n_nvn_set_tiled_cache(uint32_t mode)
     g_tc_mode = mode;
     g_tc_on = mode == O2N_TILED_CACHE_ON;
     g_tc_gen++;
+}
+
+/* gpu_zcull (o2n/config.h). Zcull keeps a coarse depth range per screen tile
+   of the bound depth target and rejects a tile's fragments from it. Its state
+   follows the 3D engine's clears and depth writes only: copy-engine copies
+   into a depth target do not reach it, the runtime drops the game's
+   nvnCommandBufferSaveZCullData / RestoreZCullData, and the invalidation the
+   runtime sends after copies (deko3d's InvalidateZcullNoWfi) is a method
+   deko3d's own notes call theoretical. In Zelda the colour pass tests depth
+   EQUAL against a copy-engine copy of the prepass's depth, and its conditional
+   depth clears may be left out; EVT127-128 showed whole screen tiles of
+   terrain missing (the sky through them), changing from frame to frame. With
+   gpu_zcull off the game's queues are made with DkQueueFlags_DisableZcull, as
+   the runtime's own compute queue is: no Zcull context, deko3d's queue setup
+   sets no Zcull region, and only the exact per-pixel depth test decides.
+   g_zcull_off is above queue_init. */
+void o2n_nvn_set_zcull(bool on)
+{
+    g_zcull_off = !on;
 }
 
 /* Sends Enable (on) or Disable to the queue's commands, unless it already did. */

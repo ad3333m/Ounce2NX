@@ -8096,6 +8096,10 @@ static const char *g_mesh_why[MESH_WHY_MAX];
 static uint64_t g_mesh_why_n[MESH_WHY_MAX];
 /* Commands the render (0), compute (1) and copy (2) enables left out. */
 static uint64_t g_off_drops[3];
+/* Runs of copy-engine commands ordered with full barriers (replay_rec), and
+   whether each queue's last command was in one. */
+static uint64_t g_ce_runs;
+static bool g_ce_run[NVN_MAX_QUEUES];
 /* Queue and command buffer waits left out because their sync was never
    fenced, and on a pass summary frame the order of fences, waits and
    submits (sync_note). */
@@ -8871,6 +8875,8 @@ static void mrb_log(uint64_t n)
              (unsigned long)g_off_drops[2], (unsigned long)g_pg_dropped);
     O2N_INFO("NVN mesh rb: %lu waits left out so far (their sync never fenced)",
              (unsigned long)g_wait_unfenced);
+    O2N_INFO("NVN mesh rb: %lu runs of copies so far, each between two full barriers",
+             (unsigned long)g_ce_runs);
     csrb_log();
     for (uint32_t i = 0; i < g_mrb_disp_n; i++) {
         const uint32_t *d = (const uint32_t *)(base + MRB_DISP_AT + i * 16u);
@@ -11223,8 +11229,12 @@ typedef struct {
     int32_t over_w, over_h;      /* the largest such extent (x + width, y + height) */
     uint32_t mesh;               /* of the draws, NVN2 mesh draws */
     uint32_t pt0;                /* the pass time mark at its start + 1, 0 for none (pt_mark) */
+    DkDepthStencilState ds0;     /* the depth state at its first draw */
+    bool have_ds0;
 } PassSum;
 static PassSum g_pass[PASS_QUEUES];
+static const char *const k_cmp_name[9] = {"?",       "never",     "less",   "equal",  "lequal",
+                                          "greater", "not equal", "gequal", "always"};
 static bool g_pass_on;
 static uint64_t g_pass_first; /* the present count when the first image was seen */
 
@@ -11895,11 +11905,19 @@ static void pass_flush(uint32_t qi)
         snprintf(over, sizeof(over), "; %u draws with a viewport past the %ux%u target (up to %dx%d)",
                  p->vp_over, p->tw, p->th, p->over_w, p->over_h);
     }
+    char dss[64] = "";
+    if (p->draws && p->depth && p->have_ds0) {
+        uint32_t f = p->ds0.depthCompareOp;
+        snprintf(dss, sizeof(dss), "; first draw: depth test %s%s, depth %s",
+                 p->ds0.depthTestEnable ? "on, " : "off",
+                 p->ds0.depthTestEnable ? k_cmp_name[f < 9 ? f : 0] : "",
+                 p->ds0.depthWriteEnable ? "written" : "not written");
+    }
     O2N_INFO("NVN pass q%u: %u colour, tex %u (%ux%u fmt 0x%x), depth tex %u; viewport %dx%d: "
-             "%u draws (%u mesh; %lu skipped), %u clears, %u dispatches, %u copies%s",
+             "%u draws (%u mesh; %lu skipped), %u clears, %u dispatches, %u copies%s%s",
              qi + 1, p->ncolor, p->tex, p->w, p->h, p->fmt, p->depth, p->vw, p->vh, p->draws,
              p->mesh, (unsigned long)(q->skipped_draws - p->skipped0), p->clears, p->dispatches,
-             p->copies, over);
+             p->copies, over, dss);
 }
 
 /* Adds the ids of the first n handles to a pass's list of 4 (no repeats). */
@@ -12009,6 +12027,56 @@ static void pass_dispatch_line(const NvnQueueHost *q, uint32_t qi, uint32_t op, 
              len ? sb : " none");
 }
 
+/* The copies and depth clears of a summarized frame, one line each (EVT125:
+   two depth targets a frame were cleared and then copied into, and read
+   back as the clear value only). */
+#define PASS_COPY_MAX 64u
+static uint32_t g_pass_copy_lines;
+
+static void pass_copy_line(uint32_t qi, uint32_t op, const void *pl)
+{
+    if (g_pass_copy_lines >= PASS_COPY_MAX) {
+        return;
+    }
+    g_pass_copy_lines++;
+    const unsigned long pass = (unsigned long)g_pass_count;
+    if (op == OP_COPY_T2T) {
+        const RecCopyT2T *r = pl;
+        const NvnTexHost *s = nvn_tex_host(r->src.tex), *d = nvn_tex_host(r->dst.tex);
+        uint32_t sf = copy_format(&r->src), df = copy_format(&r->dst);
+        bool engine2d = (r->flags & NVN_COPY_ENGINE_2D) || sf != df ||
+                        r->sr.width != r->dr.width || r->sr.height != r->dr.height;
+        O2N_INFO("NVN pass copy q%u pass %lu: texture %u (%ux%u fmt 0x%x) %d,%d %dx%d -> texture "
+                 "%u (%ux%u fmt 0x%x) %d,%d %dx%d, flags 0x%x, mark %u (%s)",
+                 qi + 1, pass, r->src.tex, s ? s->width : 0, s ? s->height : 0, sf, r->sr.x,
+                 r->sr.y, r->sr.width, r->sr.height, r->dst.tex, d ? d->width : 0,
+                 d ? d->height : 0, df, r->dr.x, r->dr.y, r->dr.width, r->dr.height, r->flags,
+                 r->mark, engine2d ? "2D engine" : "copy engine");
+    } else if (op == OP_COPY_BUF) {
+        const RecCopyBuf *r = pl;
+        O2N_INFO("NVN pass copy q%u pass %lu: buffer 0x%lx -> 0x%lx, 0x%lx bytes", qi + 1, pass,
+                 (unsigned long)r->src, (unsigned long)r->dst, (unsigned long)r->size);
+    } else if (op == OP_CLEAR_BUF) {
+        const RecClearBuf *r = pl;
+        O2N_INFO("NVN pass copy q%u pass %lu: buffer clear 0x%lx, 0x%lx bytes of 0x%x", qi + 1,
+                 pass, (unsigned long)r->dst, (unsigned long)r->size, r->value);
+    } else if (op == OP_COPY_B2T) {
+        const RecCopyB2T *r = pl;
+        O2N_INFO("NVN pass copy q%u pass %lu: buffer 0x%lx -> texture %u %d,%d %dx%d", qi + 1,
+                 pass, (unsigned long)r->src, r->dst.tex, r->r.x, r->r.y, r->r.width,
+                 r->r.height);
+    } else if (op == OP_COPY_T2B) {
+        const RecCopyT2B *r = pl;
+        O2N_INFO("NVN pass copy q%u pass %lu: texture %u %d,%d %dx%d -> buffer 0x%lx", qi + 1,
+                 pass, r->src.tex, r->r.x, r->r.y, r->r.width, r->r.height,
+                 (unsigned long)r->dst);
+    } else if (op == OP_RESOLVE) {
+        const RecResolve *r = pl;
+        O2N_INFO("NVN pass copy q%u pass %lu: resolve texture %u -> %u", qi + 1, pass,
+                 r->src.tex, r->dst.tex);
+    }
+}
+
 static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
 {
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
@@ -12046,7 +12114,9 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
                        0,
                        0,
                        0,
-                       0};
+                       0,
+                       {0},
+                       false};
         p->pt0 = pt_mark(q->cb);
         for (uint32_t i = 0; i < r->ncolor && i < 8; i++) {
             p->color[i] = r->color[i];
@@ -12060,7 +12130,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     if (!p->open) {
         /* Work before the frame's first bind: a pass without targets. */
         *p = (PassSum){true, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, q->skipped_draws, {{0}}, {0}, 0,
-                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0, 0};
+                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0, 0, {0}, false};
         p->pt0 = pt_mark(q->cb);
     }
     switch (op) {
@@ -12079,6 +12149,8 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_MESH_DRAW:
         if (!p->draws) {
             pass_ids(p->tin_id, &p->ntin, q->rs.tex[1], 1); /* fragment stage */
+            p->ds0 = q->rs.ds;
+            p->have_ds0 = q->rs.have_ds != 0;
         }
         p->draws++;
         p->mesh += op == OP_MESH_DRAW;
@@ -12132,9 +12204,20 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_CLEAR_BUF:
     case OP_RESOLVE:
         p->copies++;
+        pass_copy_line(qi, op, pl);
         break;
     default:
         break;
+    }
+    if (op == OP_CLEAR_DS && g_pass_copy_lines < PASS_COPY_MAX) {
+        const RecClearDs *r = pl;
+        g_pass_copy_lines++;
+        uint32_t bits; /* o2n_vsnprintf has no %f */
+        memcpy(&bits, &r->depth, 4);
+        O2N_INFO("NVN pass clear q%u pass %lu: depth bits 0x%08x (%s), stencil %u (mask 0x%x); "
+                 "depth tex %u",
+                 qi + 1, (unsigned long)g_pass_count, bits, r->depth_mask ? "written" : "kept",
+                 r->stencil & 0xFF, r->stencil_mask & 0xFF, p->depth);
     }
 }
 
@@ -14957,6 +15040,48 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         dd_gate(q, op, false);
     }
     DkCmdBuf cb = q->cb;
+    /* EVT125: copies wait for the work before them, and the work after
+       them waits for the copies. deko3d sends texture and buffer copies to
+       the copy engine, which runs beside the 3D and compute work of its
+       queue: nothing orders them unless a barrier does. The Switch 1 driver
+       copies textures with the 2D engine, which the 3D pipeline orders,
+       and a game written for NVN expects its copies after the work it
+       recorded before them. EVT124 read back, at frames 1312 and 2212, the
+       depth target of the 289-draw colour pass (the same draws as the
+       depth prepass): it held the clear value (1.0) at all 16 points
+       after the pass, and the colour target was as the pass found it, as
+       if every draw failed its depth test. That target gets its depth in
+       a pass with one depth clear, one copy and no draws, right after the
+       prepass; a half-size depth target filled the same way later in the
+       frame also read back as 1.0. A copy that runs before the clear has
+       landed, or before the prepass's draws have written the depth it
+       reads, leaves the target as cleared. A run of copies starts with a
+       full barrier (the earlier work done, the tiled cache flushed) and
+       the next command after it waits for the copies, with the texture
+       and Zcull caches invalidated: a depth target the copy engine wrote
+       is not in the Zcull state its clear left. About three copies a
+       frame in gameplay. The pass summary now logs each pass's depth test
+       at its first draw, and the copies and depth clears of the frame. */
+    {
+        const bool ce = op == OP_COPY_BUF || op == OP_COPY_B2T || op == OP_COPY_T2B ||
+                        op == OP_COPY_T2T || op == OP_CLEAR_BUF;
+        if (ce != g_ce_run[qi]) {
+            g_ce_run[qi] = ce;
+            if (ce) {
+                tc_flush(cb, rs);
+                dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+                if (g_ce_runs++ == 0) {
+                    O2N_INFO("NVN: first run of copies (queue %u, record %lu): copies wait for "
+                             "the queue's earlier work, and its later work for them (full "
+                             "barriers)",
+                             qi + 1, (unsigned long)q->records);
+                }
+            } else {
+                dkCmdBufBarrier(cb, DkBarrier_Full,
+                                DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
+            }
+        }
+    }
     switch (op) {
     case OP_RENDER_TARGETS: {
         const RecRenderTargets *r = pl;

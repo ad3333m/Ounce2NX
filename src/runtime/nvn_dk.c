@@ -6846,10 +6846,70 @@ static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot,
     return true;
 }
 
+/* Probe words of a probed fix-pack shader (EVT108, work/evt108-probe.py:
+   raw-memory shader a039399e6336de1b). EVT107 found no table row sending
+   an address where that shader wrote (near 46 GiB). Its probed build skips
+   every raw write it would make outside 0x400000000..0x800000000 and
+   records the first, with the table row as the GPU read it, past the row
+   bitmap of the table's log. Read when the table is freed: the fence that
+   retired it flushes the GPU's L2 before it signals. */
+#define PROBE_WORDS 17u
+#define PROBE_LINES_MAX 16u
+static uint32_t g_probe_lines, g_probe_tables;
+static uint64_t g_probe_skips, g_probe_groups;
+
+static void gmem_probe_read(const GmemSnapshot *s)
+{
+    const uint32_t *w = s->snapshot.data;
+    if (!w || s->snapshot.bytes < 32 || !s->log.addr || s->log.addr < s->map.addr) {
+        return;
+    }
+    const uint32_t bitmap = (w[7] + 31) / 32;
+    if ((uint64_t)(bitmap + PROBE_WORDS) * 4 > s->log.size) {
+        return;
+    }
+    const volatile uint32_t *p =
+        (const volatile uint32_t *)((const uint8_t *)w + (s->log.addr - s->map.addr)) + bitmap;
+    const uint32_t skips = p[0], groups = p[1];
+    if (!skips && !groups) {
+        return;
+    }
+    g_probe_tables++;
+    g_probe_skips += skips;
+    g_probe_groups += groups;
+    /* Every table with a skip, up to the cap; the first two that ran clean. */
+    if (g_probe_lines >= PROBE_LINES_MAX || (!skips && g_probe_tables > 2)) {
+        return;
+    }
+    g_probe_lines++;
+    O2N_ERR("NVN probe: table 0x%lx: a039399e6336de1b ran %u workgroups and skipped %u raw writes "
+            "outside 0x400000000..0x800000000 (in the run: %lu tables, %lu workgroups, %lu "
+            "skipped)",
+            (unsigned long)s->map.addr, groups, skips, (unsigned long)g_probe_tables,
+            (unsigned long)g_probe_groups, (unsigned long)g_probe_skips);
+    if (!skips) {
+        return;
+    }
+    O2N_ERR("NVN probe:   the first: %s at 0x%08x%08x (value 0x%x, thread %u), found in row %u "
+            "(the GPU read %u in the count word, the CPU wrote %u)",
+            p[2] == 1 ? "store" : p[2] == 2 ? "atomic add" : p[2] == 3 ? "atomic max" : "site ?",
+            p[4], p[3], p[16], p[14], p[5], p[15], w[7]);
+    O2N_ERR("NVN probe:   row %u as the GPU read it: 0x%08x%08x..0x%08x%08x, delta 0x%08x%08x; "
+            "the write was going to 0x%08x%08x",
+            p[5], p[7], p[6], p[9], p[8], p[11], p[10], p[13], p[12]);
+    if (p[5] < w[7] && (uint64_t)(p[5] + 1) * 32 <= s->snapshot.bytes) {
+        const uint32_t *e = w + (size_t)p[5] * O2N_GMEM_ENTRY_WORDS;
+        O2N_ERR("NVN probe:   row %u as the CPU wrote it: 0x%08x%08x..0x%08x%08x, delta "
+                "0x%08x%08x",
+                p[5], e[1], e[0], e[3], e[2], e[5], e[4]);
+    }
+}
+
 static void gmem_snapshot_free(void *ctx, O2nGmemSnapshot *node)
 {
     (void)ctx;
     GmemSnapshot *snapshot = (GmemSnapshot *)node;
+    gmem_probe_read(snapshot);
     dkMemBlockDestroy(snapshot->mem);
     free(snapshot);
 }
@@ -19573,6 +19633,19 @@ static void gmem_fault_log(uint64_t addr, const CtDispatch *at)
     O2N_ERR("NVN: raw table audit: %lu pieces checked at pool walks, %lu outside their block or "
             "past 40 bits (each logged when first seen)",
             (unsigned long)g_gmem_audit_pieces, (unsigned long)g_gmem_audit_bad);
+    /* EVT108: the live tables' probe words too (the GPU's L2 may still hold
+       some of them), then the run's totals. */
+    for (const GmemContext *c = g_gmem_contexts; c; c = c->next) {
+        for (const O2nGmemSnapshot *n = c->cache.current; n; n = NULL) {
+            gmem_probe_read((const GmemSnapshot *)n);
+        }
+        for (const O2nGmemSnapshot *n = c->cache.retired; n; n = n->next) {
+            gmem_probe_read((const GmemSnapshot *)n);
+        }
+    }
+    O2N_ERR("NVN probe: in the run: %u tables where a039399e6336de1b ran, %lu workgroups, %lu raw "
+            "writes skipped",
+            g_probe_tables, (unsigned long)g_probe_groups, (unsigned long)g_probe_skips);
     /* A shader code pool's made-up address, (1 << 40) + (slot << 32), is
        (slot & 0xff) << 32 to the GPU, which drops the bits past 40. */
     uint32_t pools = 0;

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT124, version `0.1.74-evt124`.
+commits are named after it. The latest is EVT125, version `0.1.75-evt125`.
 
 ### Where it stands (2026-12-10)
 
@@ -203,6 +203,21 @@ commits are named after it. The latest is EVT124, version `0.1.74-evt124`.
   addresses when the whole table does not fit. The game's raw-memory
   shaders use GPU addresses. An address that no row holds is only
   skipped, never sent elsewhere.
+- EVT124's table fit: 4085 ranges without the CPU pieces, no more pool
+  walks, and replay back at about 4 ms a frame. The picture did not
+  change (white Link, a pale temple), and gameplay is GPU-bound at 72 to
+  126 ms a frame. A scene load ran out of memory at frame 2993. Its
+  readback shows why the objects are not drawn: the colour pass repeats
+  the depth prepass's 289 draws against a second depth target, and that
+  target held only the clear value (1.0), so no draw passed its depth
+  test. The game fills that target with a depth clear and then a copy of
+  the prepass's depth. deko3d sends copies to the copy engine, which
+  nothing orders with the 3D work around it.
+
+  EVT125 puts a full barrier before each run of copies and another after
+  it (with the texture and Zcull caches invalidated). The pass summary
+  also logs each pass's depth test and the frame's copies and depth
+  clears.
 
 ### What it took
 

@@ -358,7 +358,19 @@ diff --git a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp b/mesa-imported/cod
 index a3ff9a6..b655e50 100644
 --- a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
 +++ b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
-@@ -2591,9 +2591,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
+@@ -1688,6 +1688,11 @@ NVC0LoweringPass::handleATOM(Instruction *atom)
+       else if (targ->getChipset() < NVISA_GM107_CHIPSET)
+          handleSharedATOMNVE4(atom);
+       return true;
++   // Ounce2NX change: a raw global atomic (o2nGlobalAtomic*) already holds its
++   // whole 64-bit address. The default case below added storage buffer 0's
++   // base to it, and the atomic wrote elsewhere. Upstream Mesa returns here.
++   case FILE_MEMORY_GLOBAL:
++      return true;
+    default:
+       assert(atom->src(0).getFile() == FILE_MEMORY_BUFFER);
+       base = loadBufInfo64(ind, atom->getSrc(0)->reg.fileIndex * 16);
+@@ -2591,9 +2596,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
  {
     processSurfaceCoordsGM107(su);
  

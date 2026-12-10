@@ -37,6 +37,11 @@
       "id": "6f5c8745a605bd60",
       "what": "uam --o2n-id prints the source id",
       "rule": []
+    },
+    {
+      "id": "843bbceb695087ca",
+      "what": "a raw global atomic (o2nGlobalAtomic*) keeps its 64-bit address: nvc0's lowering added storage buffer 0's base to it, and the atomic wrote past the GPU's memory (Zelda, EVT103-EVT108)",
+      "rule": [{"glsl": "o2nGlobalAtomic"}]
     }
   ]
 }

@@ -25,8 +25,15 @@
 #include "o2n/stall.h"
 #include "o2n/util.h"
 
-#define STALL_FIRST_NS (15ull * 1000000000ull)
-#define STALL_AGAIN_NS (60ull * 1000000000ull)
+/* EVT118, EVT122 and EVT129 stopped 25 presents into Zelda's gameplay: the
+   GPU paused about 12 s between two of queue 1's mesh draws, then ran its
+   backlog at full speed. The graphics service gave up at 20 s. The report at
+   15 s came after the GPU had moved on, so it could not show what the GPU
+   waited on: the oldest list it had not passed already held nothing. The
+   first report now comes at 5 s, inside such a pause, and the second at
+   15 s. */
+#define STALL_FIRST_NS (5ull * 1000000000ull)
+#define STALL_AGAIN_NS (10ull * 1000000000ull)
 #define STALL_MAX_REPORTS 4
 #define STALL_FRAMES 16
 #define STALL_THREADS (O2N_GATE_MAX_THREADS + 1)
@@ -1537,7 +1544,8 @@ void o2n_stall_tick(void)
     uint64_t idle = armTicksToNs(now - g_last_change);
     uint64_t due = STALL_FIRST_NS + STALL_AGAIN_NS * g_reports_this_stall;
     if (idle >= due) {
-        O2N_INFO("stall: no frame presented for %lu s (%u frames since game entry); report %u",
+        O2N_INFO("stall: no frame presented for %lu s (%u frames since game entry); report %u "
+                 "(a stall is reported at 5 s and 15 s)",
                  (unsigned long)(idle / 1000000000ull), f - g_base_frames, g_reports + 1);
         report();
         g_reports_this_stall++;

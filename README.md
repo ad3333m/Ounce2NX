@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT129, version `0.1.79-evt129`.
+commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
 
 ### Where it stands (2026-12-10)
 
@@ -282,6 +282,16 @@ commits are named after it. The latest is EVT129, version `0.1.79-evt129`.
   EVT129 adds a `gpu_zcull = on | off` game setting (on by default) and
   turns it off for Zelda. The game's queues are then made without Zcull,
   and only the exact per-pixel depth test decides.
+- EVT129 stopped 25 presents into gameplay, like EVT118 and EVT122 did.
+  - The GPU paused for 12.3 s between two mesh draws of queue 1, then
+    ran its backlog at full speed. Nothing was refused, and no channel
+    reported an error.
+  - The graphics service gave up after 20 s, and the game stopped.
+  - The stall report at 15 s came after the GPU had moved on, so it
+    could not show what the GPU had waited on.
+
+  EVT130 changes only diagnostics, and Zcull stays off. The stall report
+  now comes at 5 s, inside such a pause, and again at 15 s.
 
 ### What it took
 

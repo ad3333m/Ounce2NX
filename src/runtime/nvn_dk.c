@@ -8886,6 +8886,10 @@ static uint8_t g_ct_state; /* 0 not made yet, 1 ready, 2 failed */
 static uint64_t g_ct_n[NVN_MAX_QUEUES];
 static CtDispatch g_ct_d[NVN_MAX_QUEUES][CT_SLOTS];
 static bool g_ct_logged[NVN_MAX_QUEUES];
+/* The records from the last dispatch the GPU ended to the first it did not,
+   as ct_log found them (0 when it found none): ev_trail_log logs the events
+   between. */
+static uint64_t g_ct_hole[NVN_MAX_QUEUES][2];
 /* EVT110: after the timestamps, 16 bytes a slot: the grid size an indirect
    dispatch read, copied by the GPU just before the dispatch (CT_GRID_NONE
    until then). EVT109 hung with queue 2 behind, past the dispatches whose raw
@@ -13085,11 +13089,87 @@ static void drawfix_post(DkCmdBuf cb, NvnReplayState *rs, const RecDrawIdx *r)
     }
 }
 
+/* Event trail (EVT111, diagnostic). In EVT110 queue 2 stopped at a wait
+   for the event at 0x554a60048 to reach 0x480, which queue 1 signals at the
+   start of its frame, and queue 1 stopped before that frame's first mesh
+   draw (#1633). The flight recorder reads a record's payload from the
+   game's command memory when it logs it, and by then the game has reused
+   that memory. So each event signal and wait is kept here as it is
+   replayed, the last EV_RING a queue, and logged at the first refused
+   submission with the value the event's memory holds then
+   (ev_trail_log). The game also makes about one queue wait on a sync a
+   frame: the sync fences and waits (command buffer and queue ones) are
+   kept with them, a wait with the fence it waited on, to tell then whether
+   that fence was signalled. */
+#define EV_RING 256u
+enum { EV_EVENT, EV_CB_FENCE, EV_CB_WAIT, EV_Q_FENCE, EV_Q_WAIT };
+typedef struct {
+    uint64_t rec, gpu;
+    uint32_t value, present;
+    uint16_t sync;
+    uint8_t kind, wait, mode, loc, in_block, from;
+    DkFence fence; /* a sync wait: the fence it waited on */
+} EvEntry;
+static EvEntry g_ev[NVN_MAX_QUEUES][EV_RING];
+static uint64_t g_ev_n[NVN_MAX_QUEUES];
+static uint8_t g_sync_from[NVN_MAX_SYNCS]; /* the queue that last fenced a sync, from 1 */
+
+static EvEntry *ev_take(uint32_t qi, uint8_t kind)
+{
+    if (qi >= NVN_MAX_QUEUES) {
+        return NULL;
+    }
+    EvEntry *e = &g_ev[qi][g_ev_n[qi]++ % EV_RING];
+    memset(e, 0, sizeof(*e));
+    e->rec = g_nvn.queues[qi].records;
+    e->present = (uint32_t)g_presents_seen;
+    e->kind = kind;
+    return e;
+}
+
+static void ev_keep(NvnQueueHost *q, const RecEvent *r, bool in_block)
+{
+    EvEntry *e = ev_take((uint32_t)(q - g_nvn.queues), EV_EVENT);
+    if (e) {
+        e->gpu = r->gpu;
+        e->value = r->value;
+        e->wait = (uint8_t)r->wait;
+        e->mode = (uint8_t)r->mode;
+        e->loc = (uint8_t)r->loc;
+        e->in_block = (uint8_t)in_block;
+    }
+}
+
+/* A sync fence or wait of queue qi (from 0); fenced: for a wait, whether
+   the sync had a fence to wait on. */
+static void ev_keep_sync(uint32_t qi, uint8_t kind, uint32_t s, bool fenced)
+{
+    const bool ok = s && s <= NVN_MAX_SYNCS;
+    if (ok && (kind == EV_CB_FENCE || kind == EV_Q_FENCE) && qi < NVN_MAX_QUEUES) {
+        g_sync_from[s - 1] = (uint8_t)(qi + 1);
+    }
+    EvEntry *e = ev_take(qi, kind);
+    if (!e) {
+        return;
+    }
+    e->sync = (uint16_t)s;
+    e->wait = kind == EV_CB_WAIT || kind == EV_Q_WAIT;
+    e->in_block = (uint8_t)fenced;
+    if (ok) {
+        e->from = g_sync_from[s - 1];
+        if (e->wait && fenced) {
+            e->fence = g_nvn.syncs[s - 1].fence;
+        }
+    }
+}
+
 static void event_op(NvnQueueHost *q, const RecEvent *r)
 {
     DkMemBlock mb;
     uint32_t off;
-    if (!gpu_block(r->gpu, 4, &mb, &off)) {
+    const bool in_block = gpu_block(r->gpu, 4, &mb, &off);
+    ev_keep(q, r, in_block);
+    if (!in_block) {
         ONCE("NVN: an event's memory at 0x%lx is in no GPU block; its signals and waits are "
              "skipped",
              (unsigned long)r->gpu);
@@ -14752,6 +14832,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             list_ents(q, LIST_ENTS_DISPATCH);
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
         }
+        ev_keep_sync((uint32_t)(q - g_nvn.queues), EV_CB_FENCE, s, true);
         sync_note("command buffer fence", (uint32_t)(q - g_nvn.queues) + 1, s, -1);
         break;
     }
@@ -14765,6 +14846,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         } else {
             g_wait_unfenced++;
         }
+        ev_keep_sync((uint32_t)(q - g_nvn.queues), EV_CB_WAIT, s, fenced);
         sync_note("command buffer wait", (uint32_t)(q - g_nvn.queues) + 1, s, fenced);
         break;
     }
@@ -19243,11 +19325,17 @@ static void tt_draw_log(uint32_t d)
             (unsigned long)(t->tb + t->tb_size), (unsigned long)t->ind);
 }
 
+/* The records of queue 1 from the last mesh draw the GPU got through to the
+   first it did not get to, as the last task_trail_log found them (0 when
+   it found none): ev_trail_log logs the events between. */
+static uint64_t g_tt_hole[2];
+
 /* How far the GPU got through the last mesh draws (tt_take); at refused
    submission k, at a channel failure when k is 0, or at the game's stop
    with no channel failure found when k is UINT32_MAX. */
 static void task_trail_log(uint32_t k)
 {
+    g_tt_hole[0] = g_tt_hole[1] = 0;
     char when[48];
     if (k == UINT32_MAX) {
         snprintf(when, sizeof(when), "at the game's stop");
@@ -19283,6 +19371,10 @@ static void task_trail_log(uint32_t k)
                 "%lu draws after it marked (%lu in all, %lu with a task shader)",
                 when, (unsigned long)miss, k_tt_step[miss_s], (unsigned long)(n - 1 - miss),
                 (unsigned long)n, (unsigned long)g_mesh_task_draws);
+        if (miss > first) {
+            g_tt_hole[0] = g_tt_d[(miss - 1) % TT_SLOTS].rec;
+            g_tt_hole[1] = g_tt_d[miss % TT_SLOTS].rec;
+        }
     }
     uint64_t lo = miss >= first + 2 ? miss - 2 : first;
     for (uint64_t q = lo; q < n && q <= miss + 1; q++) {
@@ -19298,6 +19390,128 @@ static void task_trail_log(uint32_t k)
    error): what each queue's GPU channel recorded, read whether or not
    deko3d flagged it, and the task trail. Service thread. */
 static const CtDispatch *ct_log(uint32_t qi);
+
+/* One kept event operation, with the value its memory holds now. The line
+   is cleaned and invalidated from the CPU's cache first: a pool the CPU
+   caches would show an old value. */
+static void ev_line(uint32_t qi, const EvEntry *e)
+{
+    static const char *const k_loc[3] = {"top", "vertex pipe", "bottom"};
+    char now[80];
+    DkMemBlock mb;
+    uint32_t off;
+    if (e->kind != EV_EVENT) {
+        const char *what = e->kind == EV_CB_FENCE  ? "command buffer fence"
+                           : e->kind == EV_Q_FENCE ? "queue fence"
+                           : e->kind == EV_CB_WAIT ? "command buffer wait"
+                                                   : "queue wait";
+        char from[24] = "never fenced";
+        if (e->from) {
+            snprintf(from, sizeof(from), "last fenced on q%u", e->from);
+        }
+        if (!e->wait) {
+            O2N_ERR("NVN: event trail q%u:   record %lu (present %u): %s of sync %u", qi + 1,
+                    (unsigned long)e->rec, e->present, what, e->sync);
+        } else if (!e->in_block) {
+            O2N_ERR("NVN: event trail q%u:   record %lu (present %u): %s on sync %u (%s): it had no "
+                    "fence, the wait was left out",
+                    qi + 1, (unsigned long)e->rec, e->present, what, e->sync, from);
+        } else {
+            static DkFence f; /* static: read after a guard longjmp */
+            f = e->fence;
+            const uint32_t *w = (const uint32_t *)&e->fence;
+            char state[48] = "empty: it was never filled in";
+            if (w[0] || w[1] || w[2] || w[3]) {
+                NvnGuard g;
+                if (GUARD_TRY(&g)) {
+                    snprintf(state, sizeof(state), "deko3d could not check it (0x%x)",
+                             g_guard_rc);
+                } else {
+                    const DkResult res = dkFenceWait(&f, 0);
+                    GUARD_END(&g);
+                    snprintf(state, sizeof(state), "%s now (%d)",
+                             res == DkResult_Success ? "signalled" : "NOT signalled", (int)res);
+                }
+            }
+            O2N_ERR("NVN: event trail q%u:   record %lu (present %u): %s on sync %u (%s), fence "
+                    "%08x %08x %08x %08x: %s",
+                    qi + 1, (unsigned long)e->rec, e->present, what, e->sync, from, w[0], w[1],
+                    w[2], w[3], state);
+        }
+        return;
+    }
+    if (!e->in_block || !gpu_block(e->gpu, 4, &mb, &off)) {
+        snprintf(now, sizeof(now), "in no GPU block (skipped at replay)");
+    } else {
+        uint8_t *cpu = dkMemBlockGetCpuAddr(mb);
+        if (!cpu) {
+            snprintf(now, sizeof(now), "its block is not CPU-visible");
+        } else if (!o2n_gate_readable((uint64_t)(uintptr_t)(cpu + off), 4)) {
+            snprintf(now, sizeof(now), "its memory is not readable now");
+        } else {
+            armDCacheFlush(cpu + off, 4);
+            const uint32_t v = *(const volatile uint32_t *)(cpu + off);
+            if (e->wait) {
+                snprintf(now, sizeof(now), "it holds 0x%x now: %s", v,
+                         (int32_t)(v - e->value) >= 0 ? "met" : "NOT met");
+            } else {
+                snprintf(now, sizeof(now), "it holds 0x%x now", v);
+            }
+        }
+    }
+    if (e->wait) {
+        O2N_ERR("NVN: event trail q%u:   record %lu (present %u): wait for 0x%lx to reach 0x%x "
+                "(%s); %s",
+                qi + 1, (unsigned long)e->rec, e->present, (unsigned long)e->gpu, e->value,
+                e->mode ? "greater or equal" : "equal, run as greater or equal", now);
+    } else {
+        O2N_ERR("NVN: event trail q%u:   record %lu (present %u): signal 0x%lx: %s 0x%x at the "
+                "%s; %s",
+                qi + 1, (unsigned long)e->rec, e->present, (unsigned long)e->gpu,
+                e->mode ? "add" : "set to", e->value, e->loc < 3 ? k_loc[e->loc] : "?", now);
+    }
+}
+
+/* At the first refused submission, after the mesh and compute trails: each
+   queue's events between the last draw or dispatch the GPU got through and
+   the first it did not (the mesh trail for queue 1, the compute trail for
+   the others), then the last few it replayed. */
+static void ev_trail_log(void)
+{
+    for (uint32_t qi = 0; qi < NVN_MAX_QUEUES; qi++) {
+        const uint64_t n = g_ev_n[qi];
+        if (!n) {
+            continue;
+        }
+        const uint64_t lo = n > EV_RING ? n - EV_RING : 0;
+        const uint64_t *hole = qi ? g_ct_hole[qi] : g_tt_hole;
+        if (hole[1]) {
+            const EvEntry *oldest = &g_ev[qi][lo % EV_RING];
+            O2N_ERR("NVN: event trail q%u: the events from record %lu (the last %s the GPU got "
+                    "through) to %lu (the first it did not)%s:",
+                    qi + 1, (unsigned long)hole[0], qi ? "dispatch" : "mesh draw",
+                    (unsigned long)hole[1],
+                    oldest->rec > hole[0] ? " (the trail no longer holds the first of them)" : "");
+            uint32_t shown = 0;
+            for (uint64_t i = lo; i < n; i++) {
+                const EvEntry *e = &g_ev[qi][i % EV_RING];
+                if (e->rec >= hole[0] && e->rec <= hole[1]) {
+                    ev_line(qi, e);
+                    shown++;
+                }
+            }
+            if (!shown) {
+                O2N_ERR("NVN: event trail q%u:   none", qi + 1);
+            }
+        }
+        const uint64_t from = n - lo > 8 ? n - 8 : lo;
+        O2N_ERR("NVN: event trail q%u: the last %lu of its %lu event operations:", qi + 1,
+                (unsigned long)(n - from), (unsigned long)n);
+        for (uint64_t i = from; i < n; i++) {
+            ev_line(qi, &g_ev[qi][i % EV_RING]);
+        }
+    }
+}
 
 static void gpu_refused_report(uint32_t k)
 {
@@ -19338,6 +19552,8 @@ static void gpu_refused_report(uint32_t k)
                 ct_log(i);
             }
         }
+        /* EVT111: the events each queue waited on and signalled there. */
+        ev_trail_log();
     }
 }
 
@@ -19497,6 +19713,8 @@ static const CtDispatch *ct_log(uint32_t qi)
         return NULL;
     }
     const uint32_t d = (uint32_t)(first % CT_SLOTS);
+    g_ct_hole[qi][0] = first > lo ? g_ct_d[qi][(first - 1) % CT_SLOTS].rec : 0;
+    g_ct_hole[qi][1] = g_ct_d[qi][d].rec;
     const bool started = g_ct_cpu[((size_t)qi * CT_SLOTS + d) * 2].ts != 0;
     ct_line(qi, first,
             started ? "this is the dispatch the GPU started and did not end: the one at fault"
@@ -20261,6 +20479,7 @@ static uint32_t service_call(NvnCall *c)
                so the fence is sent now. */
             queue_flush(g_nvn.queues[q - 1].q);
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
+            ev_keep_sync(q - 1, EV_Q_FENCE, s, true);
         }
         sync_note("queue fence", q, s, -1);
         break;
@@ -20290,6 +20509,9 @@ static uint32_t service_call(NvnCall *c)
             dkQueueWaitFence(g_nvn.queues[q - 1].q, &g_nvn.syncs[s - 1].fence);
         } else if (!fenced) {
             g_wait_unfenced++;
+        }
+        if (qok) {
+            ev_keep_sync(q - 1, EV_Q_WAIT, s, fenced);
         }
         sync_note("queue wait", q, s, fenced);
         break;

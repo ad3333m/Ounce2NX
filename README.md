@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT110, version `0.1.60-evt110`.
+commits are named after it. The latest is EVT111, version `0.1.61-evt111`.
 
 ### Where it stands (2026-12-10)
 
@@ -44,9 +44,16 @@ commits are named after it. The latest is EVT110, version `0.1.60-evt110`.
   submissions time out, and the game's compute queue has lists the GPU has
   not finished. Then presenting stops, and the game crashes on a null
   pointer.
-- Next: EVT110 logs the compute trail when a submission is refused. That is
-  the dispatch the GPU started and did not end, with the group counts each
-  indirect dispatch read.
+- EVT110's compute trail shows that the compute queue did not hang in a
+  dispatch. The GPU ended every dispatch of the frame before. It stopped
+  before the first dispatch of the next frame, behind a wait on an event
+  that the main queue signals each frame. The main queue had stopped too,
+  before that frame's first mesh draw. The two queues may be waiting on
+  each other.
+- Next: EVT111 logs, at the first refused submission, the event signals and
+  waits and the sync fences and waits of each queue around where it
+  stopped. Each comes with its state then: the value the event holds, and
+  whether the fence was signalled.
 
 ### What it took
 

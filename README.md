@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT120, version `0.1.70-evt120`.
+commits are named after it. The latest is EVT121, version `0.1.71-evt121`.
 
 ### Where it stands (2026-12-10)
 
@@ -143,6 +143,19 @@ commits are named after it. The latest is EVT120, version `0.1.70-evt120`.
   small neural network: 194 tensor-core matrix products per thread group,
   emulated through shared memory. EVT120 replaces that dispatch with a
   linear 2D engine blit from the texture it reads to the image it writes.
+- EVT120 crashed while the save loaded, 28 presents after the first mesh
+  draw. It hit the same GPU page fault as EVT117: a read in the mesh
+  dispatch of a draw fed by task shader a5288d0a6c4971fd.
+  - The faulting addresses are game addresses plus 4 GiB: 0x68abf7000 in
+    EVT120, 0x6741c5000 in EVT117.
+  - When none of a draw's tasks launches a mesh workgroup, the mesh dispatch
+    still runs one. It reads task 0's payload, which no task wrote, so it
+    gets whatever the mesh ring held before. That can be 0xffffffff, an
+    unused primitive's index from an earlier draw.
+  - The payload's first word picks the meshlet, an index into the game's
+    storage buffer, and uam reads it with no bounds check.
+
+  EVT121 zeroes task 0's payload before each task dispatch.
 
 ### What it took
 

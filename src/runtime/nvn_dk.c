@@ -9229,6 +9229,28 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             }
             bpay = (DkBufExtents){tb, nt * tpw * 4u};
             bmap = (DkBufExtents){tb + psz, cap * 8u};
+            /* Task 0's payload starts zeroed. When no task launches a mesh
+               workgroup, the mesh dispatch still runs one (meshfix: a
+               dispatch of none is not known to be safe), and the mesh
+               wrapper gives it task 0's payload, which no task wrote: what
+               the ring held before. Its first word picks the meshlet, an
+               index into the game's storage buffer read with no bounds check
+               (deko3d's uam): an old 0xffffffff, an unused primitive's index
+               from an earlier draw's outputs, reads 4 GiB past the buffer.
+               EVT117 and EVT120 faulted on such reads (0x6741c5000,
+               0x68abf7000: a game address plus 4 GiB) in a task-fed draw's
+               mesh dispatch; EVT100's 0x69928a000 looks the same. */
+            static const uint32_t k_zero_payload[1024] = {0};
+            static bool zero_logged;
+            const uint32_t zsz = tpw < 1024u ? tpw * 4u : 4096u;
+            dkCmdBufPushData(cb, tb, k_zero_payload, zsz);
+            dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+            if (!zero_logged) {
+                zero_logged = true;
+                O2N_INFO("NVN: task-fed mesh draws: task 0's payload (%u bytes) is zeroed before "
+                         "each task dispatch, at present %lu",
+                         zsz, (unsigned long)g_presents_seen);
+            }
             DkBufExtents btp = {tpar, MESH_PAR};
             if (td < TT_SLOTS) {
                 g_tt_d[td].tpar = tpar;

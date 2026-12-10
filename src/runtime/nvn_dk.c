@@ -21923,66 +21923,89 @@ static void hw_print(int idx)
     }
 }
 /* A game the table of addresses below does not know (Donkey Kong Bananza: the
-   same heap library, sead, other addresses): its root heap is looked for where
-   sead puts it, at the start of the memory the game got for its heap, which
-   with lazy memory is the lazy heap's base. The first object in the first
-   64 KiB with a vtable in main, a name that reads as text, and a range of
-   64 MiB or more that starts in those 64 KiB and ends inside the heap; "RootHeap"
-   by name if one is. If none is found, the first words there are logged, so
-   that the layout can be read from the log. */
+   same heap library, sead, other addresses). Its root heaps are looked for
+   from main's own memory: sead keeps them in a static array, so some word of
+   main points at each. A root heap is an object in the lazy heap with a vtable
+   in main and, in its first 0x88 bytes, a pointer to the text "RootHeap". The
+   lazy heap's base does not hold one (BZ08: an allocator's own record lies
+   there). Each one found is logged with its first words, so that a layout
+   other than the one hw_add reads (name at +32, range at +40 and +48) can be
+   told from the log; with the name at +32 it is added as a root. */
+static bool hw_root_name(uint64_t p)
+{
+    static const char k_name[8] = {'R', 'o', 'o', 't', 'H', 'e', 'a', 'p'};
+    if (!p || !hw_readable(p, 8)) {
+        return false;
+    }
+    const volatile char *s = (const volatile char *)(uintptr_t)p;
+    for (int i = 0; i < 8; i++) {
+        if (s[i] != k_name[i]) {
+            return false;
+        }
+    }
+    return true;
+}
 static void heap_walk_generic(void)
 {
     const uint64_t base = g_o2n_commit.base, lim = g_o2n_commit.limit;
     if (!g_o2n_commit.enabled || !base || !lim) {
         return;
     }
-    uint64_t found = 0;
-    for (uint64_t a = base; a < base + 0x10000 && !hw_readable(a, 8); a += 0x1000) {
-        if (a + 0x1000 >= base + 0x10000) {
-            O2N_INFO("memory: game heaps: nothing mapped at the lazy heap's base 0x%lx",
-                     (unsigned long)base);
-            return;
-        }
-    }
-    for (uint64_t a = base; a < base + 0x10000; a += 8) {
-        uint64_t vt, namep, start, size;
-        if (!hw_rd64(a, &vt) || vt < g_hw_main || vt >= g_hw_main_end ||
-            !hw_rd64(a + 32, &namep) || !hw_rd64(a + 40, &start) || !hw_rd64(a + 48, &size) ||
-            start < base || start >= base + 0x10000 || size < (64ull << 20) ||
-            start + size > base + lim + (2ull << 20) || !hw_readable(namep, 8)) {
-            continue;
-        }
-        const volatile char *s = (const volatile char *)(uintptr_t)namep;
-        int n = 0;
-        while (n < 8 && s[n] >= 0x20 && s[n] < 0x7f) {
-            n++;
-        }
-        if (n < 3) {
-            continue;
-        }
-        if (!found) {
-            found = a;
-        }
-        if (s[0] == 'R' && s[1] == 'o' && s[2] == 'o' && s[3] == 't') {
-            found = a;
+    uint64_t roots[8];
+    uint32_t nroots = 0, offs[8], cand = 0;
+    for (uint64_t a = g_hw_main; a < g_hw_main_end && nroots < 8;) {
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || mi.size == 0) {
             break;
         }
-    }
-    if (found) {
-        hw_add(found, -1, 0);
-        return;
-    }
-    O2N_INFO("memory: game heaps: no heap object found at the lazy heap's base 0x%lx (main "
-             "0x%lx..0x%lx); its first words:",
-             (unsigned long)base, (unsigned long)g_hw_main, (unsigned long)g_hw_main_end);
-    for (uint64_t a = base; a < base + 0x200; a += 0x20) {
-        uint64_t w[4] = {0, 0, 0, 0};
-        for (int i = 0; i < 4; i++) {
-            (void)hw_rd64(a + 8ull * i, &w[i]);
+        uint64_t e = mi.addr + mi.size < g_hw_main_end ? mi.addr + mi.size : g_hw_main_end;
+        /* Data and bss only: code and constants hold no pointer to a heap. */
+        if (mi.type == MemType_Unmapped || !(mi.perm & Perm_R) || !(mi.perm & Perm_W)) {
+            a = e;
+            continue;
         }
-        O2N_INFO("memory:   +0x%03lx: %016lx %016lx %016lx %016lx", (unsigned long)(a - base),
-                 (unsigned long)w[0], (unsigned long)w[1], (unsigned long)w[2],
-                 (unsigned long)w[3]);
+        for (a = (a + 7) & ~7ull; a + 8 <= e && nroots < 8; a += 8) {
+            uint64_t p = *(const volatile uint64_t *)(uintptr_t)a, vt, w;
+            if (p < base || p >= base + lim || (p & 7)) {
+                continue;
+            }
+            bool seen = false;
+            for (uint32_t i = 0; i < nroots; i++) {
+                seen = seen || roots[i] == p;
+            }
+            if (seen || !hw_rd64(p, &vt) || vt < g_hw_main || vt >= g_hw_main_end) {
+                continue;
+            }
+            cand++;
+            for (uint32_t k = 8; k <= 0x80; k += 8) {
+                if (hw_rd64(p + k, &w) && hw_root_name(w)) {
+                    roots[nroots] = p;
+                    offs[nroots++] = k;
+                    break;
+                }
+            }
+        }
+        a = e;
+    }
+    O2N_INFO("memory: game heaps: %u root heap(s) found from main's data (%u objects with a "
+             "vtable in main looked at; lazy heap 0x%lx, main 0x%lx..0x%lx)",
+             nroots, cand, (unsigned long)base, (unsigned long)g_hw_main,
+             (unsigned long)g_hw_main_end);
+    for (uint32_t i = 0; i < nroots; i++) {
+        O2N_INFO("memory:   root heap at 0x%lx, its name pointer at +%u; first words:",
+                 (unsigned long)roots[i], offs[i]);
+        for (uint32_t r = 0; r < 0xc0; r += 0x20) {
+            uint64_t w[4] = {0, 0, 0, 0};
+            for (int j = 0; j < 4; j++) {
+                (void)hw_rd64(roots[i] + r + 8ull * j, &w[j]);
+            }
+            O2N_INFO("memory:   +0x%03x: %016lx %016lx %016lx %016lx", r, (unsigned long)w[0],
+                     (unsigned long)w[1], (unsigned long)w[2], (unsigned long)w[3]);
+        }
+        if (offs[i] != 32 || hw_add(roots[i], -1, 0) < 0) {
+            O2N_INFO("memory:   not walked: its fields are not where this census reads them");
+        }
     }
 }
 

@@ -21778,6 +21778,11 @@ typedef struct {
 static HwOk g_hw_ok;
 static bool hw_readable(uint64_t a, uint64_t n)
 {
+    /* An address whose end wraps past zero passed the test below (BZ09: a
+       word of all ones read as a name pointer, and the census faulted). */
+    if (a + n < a) {
+        return false;
+    }
     if (a >= g_hw_ok.lo && a + n <= g_hw_ok.hi) {
         return true;
     }

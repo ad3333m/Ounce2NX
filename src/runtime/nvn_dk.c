@@ -19920,6 +19920,106 @@ static void tt_draw_log(uint32_t d)
             (unsigned long)(t->tb + t->tb_size), (unsigned long)t->ind);
 }
 
+/* Where the GPU time of the last mesh draws went (EVT123). EVT122 stopped 25
+   presents into gameplay, as EVT118 had: the game's sync wait went
+   unanswered for 20 s, yet at the stall report the trail's scan found mesh
+   draw #2501 not drawn and its log, moments later, found it drawn and #2502
+   reached, so queue 1's GPU still moved: a frame that took tens of seconds,
+   not a GPU that stopped. Its per-draw times (74 us) say nothing of the time
+   between draws. So: the GPU time from the first to the last mark of these
+   draws, the longest draws (reached to last mark) and the longest gaps (a
+   draw's last mark to the next one's reached: the game's work between them,
+   whose records are logged), and at the stall report whether the GPU wrote
+   more of these marks in the half second after. */
+#define TT_TOP 4u
+
+static uint64_t tt_last_ts(uint32_t d)
+{
+    uint64_t last = 0;
+    for (uint32_t s = 0; s < TT_STEPS; s++) {
+        uint64_t v = g_tt_cpu[d * TT_STEPS + s].ts;
+        if (tt_step_made(&g_tt_d[d], s) && v > last) {
+            last = v;
+        }
+    }
+    return last;
+}
+
+static uint32_t tt_written(uint64_t first, uint64_t n)
+{
+    uint32_t w = 0;
+    for (uint64_t q = first; q < n; q++) {
+        const uint32_t d = (uint32_t)(q % TT_SLOTS);
+        for (uint32_t s = 0; s < TT_STEPS; s++) {
+            if (tt_step_made(&g_tt_d[d], s) && g_tt_cpu[d * TT_STEPS + s].ts) {
+                w++;
+            }
+        }
+    }
+    return w;
+}
+
+static void tt_time_log(uint64_t first, uint64_t n, bool moving)
+{
+    uint64_t dv[TT_TOP] = {0}, gv[TT_TOP] = {0};
+    uint32_t di[TT_TOP] = {0}, gi[TT_TOP] = {0}, nd = 0, ng = 0;
+    uint64_t t_first = 0, t_last = 0, q_first = 0, q_last = 0, prev_last = 0;
+    for (uint64_t q = first; q < n; q++) {
+        const uint32_t d = (uint32_t)(q % TT_SLOTS);
+        const uint64_t t0 = g_tt_cpu[d * TT_STEPS].ts;
+        const uint64_t tl = t0 ? tt_last_ts(d) : 0;
+        if (t0 && prev_last && t0 >= prev_last) {
+            pt_top(gi, gv, &ng, TT_TOP, d, t0 - prev_last);
+        }
+        if (t0 && tl >= t0) {
+            pt_top(di, dv, &nd, TT_TOP, d, tl - t0);
+            if (!t_first) {
+                t_first = t0;
+                q_first = q;
+            }
+            if (tl > t_last) {
+                t_last = tl;
+                q_last = q;
+            }
+        }
+        prev_last = tl;
+    }
+    if (!t_first) {
+        O2N_ERR("NVN: mesh trail: no GPU time: none of the last mesh draws was reached");
+    } else {
+        O2N_ERR("NVN: mesh trail: GPU time from #%lu's start to #%lu's last mark: %lu.%03lu ms",
+                (unsigned long)q_first, (unsigned long)q_last,
+                (unsigned long)((t_last - t_first) / 1000000u),
+                (unsigned long)((t_last - t_first) / 1000u % 1000u));
+    }
+    for (uint32_t i = 0; i < nd; i++) {
+        const TtDraw *t = &g_tt_d[di[i]];
+        O2N_ERR("NVN: mesh trail:   longest draw %u: #%lu (present %u, record %lu): %lu us; task "
+                "%016lx mesh %016lx, %u workgroups, %u tasks%s",
+                i + 1, (unsigned long)t->seq, t->present, (unsigned long)t->rec,
+                (unsigned long)(dv[i] / 1000u), (unsigned long)t->task_key,
+                (unsigned long)t->mesh_key, t->n, t->tn, t->ind ? ", indirect" : "");
+    }
+    for (uint32_t i = 0; i < ng; i++) {
+        const TtDraw *t = &g_tt_d[gi[i]];
+        const TtDraw *p = &g_tt_d[(gi[i] + TT_SLOTS - 1) % TT_SLOTS];
+        O2N_ERR("NVN: mesh trail:   longest gap %u: %lu us before #%lu (present %u), the game's "
+                "records %lu-%lu after #%lu",
+                i + 1, (unsigned long)(gv[i] / 1000u), (unsigned long)t->seq, t->present,
+                (unsigned long)p->rec, (unsigned long)t->rec, (unsigned long)p->seq);
+    }
+    if (moving && n) {
+        const uint64_t lo = n > 512u ? n - 512u : 0;
+        const uint32_t w0 = tt_written(lo > first ? lo : first, n);
+        svcSleepThread(500000000ll);
+        const uint32_t w1 = tt_written(lo > first ? lo : first, n);
+        O2N_ERR("NVN: mesh trail: in the half second after, the GPU wrote %u more marks of the "
+                "last %lu mesh draws (%u then, %u now): %s",
+                w1 > w0 ? w1 - w0 : 0u, (unsigned long)(n - (lo > first ? lo : first)), w0, w1,
+                w1 > w0 ? "it still moves" : "it did not move");
+    }
+}
+
 /* The records of queue 1 from the last mesh draw the GPU got through to the
    first it did not get to, as the last task_trail_log found them (0 when
    it found none): ev_trail_log logs the events between. */
@@ -19980,6 +20080,7 @@ static void task_trail_log(uint32_t k)
     if (n && miss + 1 < n - 1) {
         tt_draw_log((uint32_t)((n - 1) % TT_SLOTS));
     }
+    tt_time_log(first, n, k == TT_AT_STALL);
 }
 
 /* At the first and the fourth command submission the GPU driver refused

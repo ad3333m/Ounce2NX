@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT122, version `0.1.72-evt122`.
+commits are named after it. The latest is EVT123, version `0.1.73-evt123`.
 
 ### Where it stands (2026-12-10)
 
@@ -170,6 +170,22 @@ commits are named after it. The latest is EVT122, version `0.1.72-evt122`.
   the texture unit decodes the format, filters it bilinearly and writes
   the game's image. Only the image needs to be registered now, so both
   variants are replaced.
+- EVT122's resize ran from the first mesh draw (present 734). Then, 25
+  presents in, the game's sync wait went unanswered for 20 s, as EVT118's
+  did at the same point.
+  - No GPU fault, no refused submission, and every fenced sync had passed
+    by the stall report. The graphics service thread was idle, waiting
+    for work.
+  - The mesh trail's scan found mesh draw #2501 not drawn. Its log,
+    moments later, found it drawn and #2502 reached. So queue 1's GPU still
+    moved: a frame that took tens of seconds rather than a GPU that
+    stopped. The trail gives no time between draws, so where that time
+    went is not known.
+
+  EVT123 keeps the resize. Its stall report adds the GPU time of the last
+  mesh draws: the longest draws, the longest gaps between draws (with the
+  game's records between), and whether the GPU writes more marks in the
+  half second after.
 
 ### What it took
 

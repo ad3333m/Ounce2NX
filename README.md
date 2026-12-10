@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT117, version `0.1.67-evt117`.
+commits are named after it. The latest is EVT118, version `0.1.68-evt118`.
 
 ### Where it stands (2026-12-10)
 
@@ -108,8 +108,20 @@ commits are named after it. The latest is EVT117, version `0.1.67-evt117`.
   EVT117 records the pushed bytes, binds them as bank 24 to the compute
   shaders that read it, and ships those 63 entries as a fix pack over
   EVT115's pack.
-- The scene itself is also thin: only 11 mesh draws reach its 960x540
-  target, and its depth is never written. That comes next.
+- EVT117 shows the 3D world: the Desert Colossus with its sky, sand and
+  HUD, at about 10 frames a second (105 ms of GPU time a frame). It is
+  broken, though. Ground patches are missing, Link and most objects are
+  absent, and long thin triangles hang in the air. About 110 frames into
+  gameplay, a task-fed mesh draw reads unmapped GPU memory and the game
+  stops.
+- The "11 mesh draws, culling counts zero" finding of EVT113 to EVT117
+  was taken 5 frames after the first mesh draw, while the game's camera
+  was still at (0, 1.5, 3) and its GPU culling rightly kept nothing.
+  EVT118 adds no fix; it measures at a settled frame, 60 presents in. It
+  times every pass, every mesh draw step and every compute dispatch on
+  the GPU. It also reads back 48 mesh draws' counts against the room the
+  runtime gives them, and runs the culling shader with counters at each
+  of its exits (a fix pack entry).
 
 ### What it took
 

@@ -8020,8 +8020,9 @@ static bool g_pass_on;        /* this frame is a pass summary frame (below) */
 /* Mesh output readback (a diagnostic): on a pass summary frame, the first
    MRB_MAX mesh draws copy their parameter block, the start of their
    vertex words and of their indices to a CPU-visible block; logged
-   MRB_WAIT presents later (the GPU is done with them by then). */
-#define MRB_MAX 16u
+   MRB_WAIT presents later (the GPU is done with them by then). 48 since
+   EVT118: a gameplay frame's first 16 were all shadow and depth passes. */
+#define MRB_MAX 48u
 #define MRB_ENT 0x400u
 #define MRB_PAR 0x40u   /* parameter words 0..15 at +0 */
 #define MRB_VTX 0x200u  /* vertex words at +MRB_PAR */
@@ -9341,12 +9342,16 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     if (g_mesh_draws == 1 && !g_pass_first && g_presents_seen > 300) {
         /* A game that never registers an image (Zelda) starts its 3D world
            with its first mesh draw: the pass summary and readback that come
-           300 and 1200 presents after the start run 5 and 905 presents
-           after this draw (EVT81 ran out of memory and faulted the GPU 30
-           presents after it). With the diagnostics setting off too, for
-           those frames only (pass_frame): the setting's own boot self-tests
-           stop Zelda at its start (EVT71d, EVT79). */
-        g_pass_first = g_presents_seen - 295;
+           300 and 1200 presents after the start run 60 and 960 presents
+           after this draw. Up to EVT117 they ran 5 presents after it, when
+           the game's camera was still at (0, 1.5, 3) (its culling uniform
+           buffer) and its GPU culling rightly drew nothing; EVT117 showed
+           the 3D world later on and faulted the GPU 110 presents after it
+           (EVT81 ran out of memory 30 presents after it). With the
+           diagnostics setting off too, for those frames only (pass_frame):
+           the setting's own boot self-tests stop Zelda at its start (EVT71d,
+           EVT79). */
+        g_pass_first = g_presents_seen - 240;
         g_pass_mesh = true;
         O2N_INFO("NVN: no image registered yet: the first mesh draw (present %lu) starts the pass "
                  "diagnostics; their readback is after present %lu",
@@ -11142,6 +11147,7 @@ typedef struct {
     uint32_t vp_over;            /* draws whose viewport 0 reaches past tw x th */
     int32_t over_w, over_h;      /* the largest such extent (x + width, y + height) */
     uint32_t mesh;               /* of the draws, NVN2 mesh draws */
+    uint32_t pt0;                /* the pass time mark at its start + 1, 0 for none (pt_mark) */
 } PassSum;
 static PassSum g_pass[PASS_QUEUES];
 static bool g_pass_on;
@@ -11246,11 +11252,266 @@ static O2nDiagSeg g_rb_seg[1 + RB_MAX];
 static uint64_t g_rb_df_frame;
 static uint32_t g_rb_df_used;
 
+/* Pass GPU time (EVT118, diagnostic). EVT117's gameplay frames took about
+   105 ms of GPU time each, and nothing told which work took it. On the
+   readback frame: a GPU timestamp where each pass of the first PASS_QUEUES
+   queues starts, and one after a barrier where it ends (the readback's own
+   barrier comes right after it), logged with the readback, the slowest
+   passes first; then that frame's mesh draws step by step (the mesh
+   trail's timestamps) and the dispatches of queues 2 and up (the compute
+   trail's, each dispatch alone). A queue's last pass ends at the present,
+   after its work was submitted, and is not timed: queue 2's culling chain
+   is one such pass, and the compute trail times it. */
+#define PT_MARKS 1024u
+#define PT_PASSES 480u
+#define PT_TOP 24u
+#define PT_TOP_DRAWS 8u
+typedef struct {
+    uint32_t pass, m0, m1, draws, mesh, dispatches, tex, w, h, q;
+} PtPass;
+static DkMemBlock g_pt_mb;
+static volatile TtMark *g_pt_cpu;
+static DkGpuAddr g_pt_gpu;
+static bool g_pt_failed;
+static uint32_t g_pt_marks, g_pt_np, g_pt_lost;
+static PtPass g_pt[PT_PASSES];
+static uint64_t g_pt_us[PT_PASSES];
+static bool g_pt_used[PT_PASSES];
+
+/* A GPU timestamp into the next mark on the readback frame: its number + 1,
+   0 for none. */
+static uint32_t pt_mark(DkCmdBuf cb)
+{
+    if (g_rb_state != 1 || !cb || g_pt_failed) {
+        return 0;
+    }
+    if (!g_pt_mb) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev,
+                                O2N_ALIGN_UP(PT_MARKS * sizeof(TtMark), DK_MEMBLOCK_ALIGNMENT));
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+        g_pt_mb = memblock_create(&mm);
+        if (!g_pt_mb) {
+            g_pt_failed = true;
+            O2N_INFO("NVN pass time: no memory block for the timestamps; passes are not timed");
+            return 0;
+        }
+        g_pt_cpu = dkMemBlockGetCpuAddr(g_pt_mb);
+        g_pt_gpu = dkMemBlockGetGpuAddr(g_pt_mb);
+    }
+    if (g_pt_marks >= PT_MARKS) {
+        g_pt_lost++;
+        return 0;
+    }
+    uint32_t m = g_pt_marks++;
+    g_pt_cpu[m].value = 0;
+    g_pt_cpu[m].ts = 0;
+    dkCmdBufReportCounter(cb, DkCounter_Timestamp, g_pt_gpu + (DkGpuAddr)m * sizeof(TtMark));
+    return m + 1;
+}
+
+/* The end of pass number pass on queue qi (pass_flush, before its
+   readback). */
+static void pt_end(uint32_t qi, const PassSum *p, uint32_t pass)
+{
+    NvnQueueHost *q = &g_nvn.queues[qi];
+    if (!p->pt0 || g_rb_state != 1 || !q->cb) {
+        return;
+    }
+    if (g_pt_np >= PT_PASSES) {
+        g_pt_lost++;
+        return;
+    }
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    uint32_t m1 = pt_mark(q->cb);
+    if (m1) {
+        g_pt[g_pt_np++] = (PtPass){pass,     p->pt0 - 1, m1 - 1, p->draws, p->mesh,
+                                   p->dispatches, p->tex, p->w, p->h, qi + 1};
+    }
+}
+
+/* GPU time from t0 to t1 in us; UINT64_MAX when either was not reached. */
+static uint64_t pt_us(uint64_t t0, uint64_t t1)
+{
+    return t0 && t1 && t1 >= t0 ? (t1 - t0) / 1000u : UINT64_MAX;
+}
+
+static bool tt_step_made(const TtDraw *t, uint32_t s);
+
+/* Keeps the n largest of v (with their index i) in top/topv, largest first. */
+static void pt_top(uint32_t *top, uint64_t *topv, uint32_t *nt, uint32_t n, uint32_t i, uint64_t v)
+{
+    uint32_t at = *nt;
+    while (at > 0 && topv[at - 1] < v) {
+        at--;
+    }
+    if (at >= n) {
+        return;
+    }
+    uint32_t last = *nt < n ? *nt : n - 1;
+    for (uint32_t k = last; k > at; k--) {
+        top[k] = top[k - 1];
+        topv[k] = topv[k - 1];
+    }
+    top[at] = i;
+    topv[at] = v;
+    if (*nt < n) {
+        (*nt)++;
+    }
+}
+
+/* With the readback's lines (rb_read): the readback frame's GPU time. */
+static void pt_log(void)
+{
+    /* The readback frame's commands were recorded after this present. */
+    const uint32_t fp = (uint32_t)(g_rb_frame - 1);
+    if (g_pt_np) {
+        uint64_t sum[PASS_QUEUES] = {0}, first = UINT64_MAX, last = 0;
+        uint32_t cnt[PASS_QUEUES] = {0}, miss = 0;
+        for (uint32_t i = 0; i < g_pt_np; i++) {
+            const PtPass *e = &g_pt[i];
+            uint64_t t0 = g_pt_cpu[e->m0].ts, t1 = g_pt_cpu[e->m1].ts;
+            g_pt_us[i] = pt_us(t0, t1);
+            g_pt_used[i] = false;
+            if (g_pt_us[i] == UINT64_MAX) {
+                miss++;
+                continue;
+            }
+            sum[e->q - 1] += g_pt_us[i];
+            cnt[e->q - 1]++;
+            if (e->q == 1) {
+                first = t0 < first ? t0 : first;
+                last = t1 > last ? t1 : last;
+            }
+        }
+        uint64_t span = last > first ? (last - first) / 1000u : 0;
+        O2N_INFO("NVN pass time: frame %lu: %u passes timed (%u not reached, %u not marked); queue 1: "
+                 "%u passes, %lu.%03lu ms in them, %lu.%03lu ms from the first one's start to the last "
+                 "one's end; queues 2-4: %lu, %lu, %lu us in %u, %u, %u passes",
+                 (unsigned long)g_rb_frame, g_pt_np, miss, g_pt_lost, cnt[0],
+                 (unsigned long)(sum[0] / 1000u), (unsigned long)(sum[0] % 1000u),
+                 (unsigned long)(span / 1000u), (unsigned long)(span % 1000u), (unsigned long)sum[1],
+                 (unsigned long)sum[2], (unsigned long)sum[3], cnt[1], cnt[2], cnt[3]);
+        for (uint32_t k = 0; k < PT_TOP; k++) {
+            uint32_t best = UINT32_MAX;
+            for (uint32_t i = 0; i < g_pt_np; i++) {
+                if (!g_pt_used[i] && g_pt_us[i] != UINT64_MAX &&
+                    (best == UINT32_MAX || g_pt_us[i] > g_pt_us[best])) {
+                    best = i;
+                }
+            }
+            if (best == UINT32_MAX) {
+                break;
+            }
+            g_pt_used[best] = true;
+            const PtPass *e = &g_pt[best];
+            O2N_INFO("NVN pass time:   q%u pass %u: %lu.%03lu ms; %u draws (%u mesh), %u dispatches; "
+                     "colour tex %u (%ux%u)",
+                     e->q, e->pass, (unsigned long)(g_pt_us[best] / 1000u),
+                     (unsigned long)(g_pt_us[best] % 1000u), e->draws, e->mesh, e->dispatches, e->tex,
+                     e->w, e->h);
+        }
+    }
+    /* The frame's mesh draws, from the mesh trail. */
+    if (g_tt_state == 1) {
+        uint64_t step[TT_STEPS] = {0}, all = 0, topv[PT_TOP_DRAWS] = {0};
+        uint32_t nd = 0, nmiss = 0, top[PT_TOP_DRAWS] = {0}, nt = 0;
+        const uint64_t n = g_tt_n, lo = n > TT_SLOTS ? n - TT_SLOTS : 0;
+        for (uint64_t s = lo; s < n; s++) {
+            const uint32_t d = (uint32_t)(s % TT_SLOTS);
+            const TtDraw *t = &g_tt_d[d];
+            if (t->present != fp) {
+                continue;
+            }
+            uint64_t t0 = g_tt_cpu[d * TT_STEPS].ts, prev = t0, ds[TT_STEPS] = {0};
+            bool ok = t0 != 0;
+            for (uint32_t k = 1; k < TT_STEPS && ok; k++) {
+                if (!tt_step_made(t, k)) {
+                    continue;
+                }
+                uint64_t v = g_tt_cpu[d * TT_STEPS + k].ts;
+                if (!v || v < prev) {
+                    ok = false;
+                    break;
+                }
+                ds[k] = (v - prev) / 1000u;
+                prev = v;
+            }
+            if (!ok) {
+                nmiss++;
+                continue;
+            }
+            nd++;
+            uint64_t tot = (prev - t0) / 1000u;
+            all += tot;
+            for (uint32_t k = 1; k < TT_STEPS; k++) {
+                step[k] += ds[k];
+            }
+            pt_top(top, topv, &nt, PT_TOP_DRAWS, d, tot);
+        }
+        if (nd || nmiss) {
+            O2N_INFO("NVN mesh time: frame %lu: %u mesh draws, %lu us from reached to drawn (task "
+                     "dispatch %lu, meshfix %lu, mesh dispatch %lu, pass copy %lu, draw %lu); %u not "
+                     "reached",
+                     (unsigned long)g_rb_frame, nd, (unsigned long)all, (unsigned long)step[1],
+                     (unsigned long)step[2], (unsigned long)step[3], (unsigned long)step[4],
+                     (unsigned long)step[5], nmiss);
+        }
+        for (uint32_t k = 0; k < nt; k++) {
+            const TtDraw *t = &g_tt_d[top[k]];
+            O2N_INFO("NVN mesh time:   #%lu: %lu us; task %016lx mesh %016lx pixel %016lx, room for "
+                     "%u workgroups, %u tasks%s",
+                     (unsigned long)t->seq, (unsigned long)topv[k], (unsigned long)t->task_key,
+                     (unsigned long)t->mesh_key, (unsigned long)t->ps_key, t->n, t->tn,
+                     t->ind ? ", indirect" : "");
+        }
+    }
+    /* The dispatches of queues 2 and up, from the compute trail. */
+    if (g_ct_state == 1) {
+        for (uint32_t qi = 1; qi < NVN_MAX_QUEUES; qi++) {
+            uint64_t sum = 0, topv[PT_TOP_DRAWS] = {0};
+            uint32_t nd = 0, nmiss = 0, top[PT_TOP_DRAWS] = {0}, nt = 0;
+            const uint64_t n = g_ct_n[qi], lo = n > CT_SLOTS ? n - CT_SLOTS : 0;
+            for (uint64_t s = lo; s < n; s++) {
+                const uint32_t d = (uint32_t)(s % CT_SLOTS);
+                if (g_ct_d[qi][d].present != fp) {
+                    continue;
+                }
+                const volatile TtMark *m = g_ct_cpu + ((size_t)qi * CT_SLOTS + d) * 2;
+                uint64_t us = pt_us(m[0].ts, m[1].ts);
+                if (us == UINT64_MAX) {
+                    nmiss++;
+                    continue;
+                }
+                nd++;
+                sum += us;
+                pt_top(top, topv, &nt, PT_TOP_DRAWS, d, us);
+            }
+            if (!nd && !nmiss) {
+                continue;
+            }
+            O2N_INFO("NVN compute time: frame %lu: queue %u: %u dispatches, %lu.%03lu ms (each alone); "
+                     "%u not reached",
+                     (unsigned long)g_rb_frame, qi + 1, nd, (unsigned long)(sum / 1000u),
+                     (unsigned long)(sum % 1000u), nmiss);
+            for (uint32_t k = 0; k < nt; k++) {
+                const CtDispatch *c = &g_ct_d[qi][top[k]];
+                const volatile uint32_t *gr = ct_grid(qi, top[k]);
+                O2N_INFO("NVN compute time:   q%u %016lx: %lu us; groups %u %u %u%s", qi + 1,
+                         (unsigned long)c->key, (unsigned long)topv[k],
+                         c->ind ? gr[0] : c->groups[0], c->ind ? gr[1] : c->groups[1],
+                         c->ind ? gr[2] : c->groups[2], c->ind ? " (indirect, as the GPU read them)" : "");
+            }
+        }
+    }
+}
+
 static void rb_arm(uint64_t frame)
 {
     if (g_rb_state || g_rb_failed) {
         return;
     }
+    g_pt_marks = g_pt_np = g_pt_lost = 0;
     if (!g_rb) {
         DkMemBlockMaker mm;
         dkMemBlockMakerDefaults(&mm, g_nvn.dev, RB_SIZE); /* CPU uncached, GPU cached */
@@ -11536,6 +11797,7 @@ static void rb_read(uint64_t n)
                  e->h, e->fmt, e->sw, e->sh, bpp, zero, RB_SAMPLES,
                  distinct > 3 ? "over " : "", distinct > 3 ? 3 : distinct, v0, v1, v2);
     }
+    pt_log();
     rb_crops_write();
 }
 
@@ -11546,6 +11808,7 @@ static void pass_flush(uint32_t qi)
         return;
     }
     p->open = false;
+    pt_end(qi, p, g_pass_count);
     rb_pass(qi, p, g_pass_count);
     g_pass_count++;
     if (g_pass_lines++ >= PASS_MAX_LINES) {
@@ -11707,7 +11970,9 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
                        0,
                        0,
                        0,
+                       0,
                        0};
+        p->pt0 = pt_mark(q->cb);
         for (uint32_t i = 0; i < r->ncolor && i < 8; i++) {
             p->color[i] = r->color[i];
         }
@@ -11720,7 +11985,8 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     if (!p->open) {
         /* Work before the frame's first bind: a pass without targets. */
         *p = (PassSum){true, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, q->skipped_draws, {{0}}, {0}, 0,
-                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0};
+                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0, 0};
+        p->pt0 = pt_mark(q->cb);
     }
     switch (op) {
     case OP_VIEWPORTS: {

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT112, version `0.1.62-evt112`.
+commits are named after it. The latest is EVT113, version `0.1.63-evt113`.
 
 ### Where it stands (2026-12-10)
 
@@ -39,10 +39,11 @@ commits are named after it. The latest is EVT112, version `0.1.62-evt112`.
   table's address was the same game buffer address in both. The fix is in
   `tools/shaders/uam/o2n-uam.patch`. Two shaders of the fix pack use raw
   atomics, and EVT109 ships them rebuilt.
-- **It now hangs a few frames into gameplay**, at the same point in both
-  runs (mesh draw #1633). No GPU channel reports an error. The driver's
-  submissions time out, and the game's compute queue has lists the GPU has
-  not finished. Then presenting stops, and the game crashes on a null
+- **Gameplay runs** since EVT112, with no hang and no refused submission;
+  the test run went past frame 2000. EVT109 to EVT111 hung a few frames in
+  (mesh draw #1633). No GPU channel reported an error, but the driver's
+  submissions timed out and the game's compute queue had lists the GPU had
+  not finished. Then presenting stopped, and the game crashed on a null
   pointer.
 - EVT110's compute trail shows that the compute queue did not hang in a
   dispatch. The GPU ended every dispatch of the frame before. It stopped
@@ -58,7 +59,14 @@ commits are named after it. The latest is EVT112, version `0.1.62-evt112`.
   set the event, and after 3 s the rest of the submission was dropped. The
   dropped commands then led to the crash.
 - EVT112 asks the GPU driver for a ring of 8192 entries for the game's
-  queues. If the driver refuses, it asks for 4096, then 2048.
+  queues. If the driver refuses, it asks for 4096, then 2048. The driver
+  gave all seven game queues 8192 entries. The ring still filled a few
+  times, but each submission went in within 17 ms.
+- EVT113 adds 20 of the 23 vertex, pixel and compute shaders that
+  gameplay used and the fix pack lacked. The other 3 are compute shaders
+  that uam cannot build yet. Two need more registers than TGSI can index
+  (`7c511cc23ff85d14`, `fa3033d05c0a41d6`). One uses a texture offset that
+  is not a constant (`d17eefaff4f0bc23`).
 
 ### What it took
 

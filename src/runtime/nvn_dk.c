@@ -6095,7 +6095,8 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
             O2N_INFO("NVN: deko3d queue %u: its GPU command list ring holds %u entries (asked "
                      "for %u; %s); GPU driver memory free %u -> %u KiB",
                      slot, g_gpfifo_made, GPFIFO_GAME,
-                     g_gpfifo_rc ? "the driver refused larger ones" : "granted", nv0[0], nv1[0]);
+                     g_gpfifo_rc ? "the driver refused larger ones" : "granted", nv0[0] >> 10,
+                     nv1[0] >> 10);
         } else {
             O2N_INFO("NVN: deko3d queue %u: its GPU command list ring holds %u entries (asked "
                      "for %u)",

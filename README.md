@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT121, version `0.1.71-evt121`.
+commits are named after it. The latest is EVT122, version `0.1.72-evt122`.
 
 ### Where it stands (2026-12-10)
 
@@ -156,6 +156,20 @@ commits are named after it. The latest is EVT121, version `0.1.71-evt121`.
     storage buffer, and uam reads it with no bounds check.
 
   EVT121 zeroes task 0's payload before each task dispatch.
+- EVT121 had no GPU page fault. It ran from the first mesh draw until it
+  ran out of memory after a teleport (3284 of 3285 MiB in use).
+  - Its timed frame spent 66 ms in queue 1's passes, against EVT119's
+    98 ms: the blit saved about 31 ms.
+  - The screenshots show the desert with false colours on some frames and
+    right ones on others. The network's input is E5BGR9 (a shared
+    exponent), and the 2D engine copies it as raw bits. The frames of the
+    other variant, whose dispatch was not replaced, had right colours.
+
+  EVT122 replaces the blit with the runtime's own compute shader
+  (`upnn_csh.glsl`). It reads the game's texture with texel fetches, so
+  the texture unit decodes the format, filters it bilinearly and writes
+  the game's image. Only the image needs to be registered now, so both
+  variants are replaced.
 
 ### What it took
 

@@ -12814,12 +12814,49 @@ static void copy_image(NvnQueueHost *q, const RecTarget *src, DkImageView *sv, D
    runs a small neural network on it and writes the picture. The network is
    194 HMMA m16n8k16 matrix products per thread group, which the Switch 1
    has no instruction for: the translator emulates each one through shared
-   memory. Here that dispatch is a 2D engine blit with linear filtering,
-   from the texture the shader reads to the image it writes: the same
-   picture, without the detail the network adds. The pass's earlier
-   dispatches still run. */
+   memory. EVT120 made that dispatch a 2D engine blit (31 ms less in
+   EVT121's timed frame), but the network's input is E5BGR9 (shared
+   exponent), which the 2D engine copies as raw bits: those frames had
+   false colours, and the frames of the other variant (not replaced) did
+   not, hence the flicker. Here the dispatch runs the runtime's own
+   bilinear resize (shaders/upnn_csh.glsl) on the game's texture and image
+   handles: the texture unit decodes the format. The same picture, without
+   the detail the network adds. The pass's earlier dispatches still run. */
+#include "upnn_csh_dksh.h"
 static const uint64_t k_nn_up[] = {0x7c511cc23ff85d14ull, 0xfa3033d05c0a41d6ull};
-static uint64_t g_nn_blits, g_nn_refused;
+static uint64_t g_nn_runs, g_nn_refused;
+static DkShader g_upnn;
+static uint8_t g_upnn_state; /* 0 not made yet, 1 ready, 2 failed */
+
+static bool upnn_ready(void)
+{
+    if (g_upnn_state) {
+        return g_upnn_state == 1;
+    }
+    g_upnn_state = 2;
+    uint32_t h[4] = {0};
+    if (upnn_csh_dksh_size >= sizeof(h)) {
+        memcpy(h, upnn_csh_dksh, sizeof(h));
+    }
+    DkMemBlock mb;
+    uint32_t off;
+    if (h[0] != 0x48534B44u || (uint64_t)h[2] + h[3] > upnn_csh_dksh_size || !h[3] ||
+        !code_alloc(h[3], &mb, &off)) {
+        O2N_ERR("NVN: the upscaler resize shader could not be made: the network runs");
+        return false;
+    }
+    memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, upnn_csh_dksh + h[2], h[3]);
+    DkShaderMaker sm;
+    dkShaderMakerDefaults(&sm, mb, off);
+    sm.control = upnn_csh_dksh;
+    dkShaderInitialize(&g_upnn, &sm);
+    if (!dkShaderIsValid(&g_upnn)) {
+        O2N_ERR("NVN: the upscaler resize shader is not valid: the network runs");
+        return false;
+    }
+    g_upnn_state = 1;
+    return true;
+}
 
 static bool nn_upscale_key(uint64_t key)
 {
@@ -12831,7 +12868,7 @@ static bool nn_upscale_key(uint64_t key)
     return false;
 }
 
-/* A texture's level as a blit rectangle. */
+/* A texture's level as a rectangle. */
 static DkImageRect nn_rect(const NvnTexHost *h, const NvnView *v)
 {
     uint32_t lvl = (v->set & NVN_VIEW_LEVELS) ? v->base_level : 0;
@@ -12840,63 +12877,95 @@ static DkImageRect nn_rect(const NvnTexHost *h, const NvnView *v)
     return (DkImageRect){0, 0, 0, w ? w : 1, hh ? hh : 1, 1};
 }
 
-/* True when the dispatch of cs was replaced by the blit; false to run it. */
-static bool nn_blit(NvnQueueHost *q, const NvnReplayState *rs, const NvnShader *cs)
+/* True when the dispatch of cs ran as the runtime's resize; false to run it.
+   The texture is bound by the game's handle as it is (its size is read on
+   the GPU); the image must be registered, for the dispatch's size. */
+static bool nn_up(NvnQueueHost *q, NvnReplayState *rs, const NvnShader *cs)
 {
     uint32_t ns = 0;
     for (; ns < NVN_STAGES && k_dk_stage[ns] != DkStage_Compute; ns++) {
     }
     const char *why = NULL;
-    const NvnRegEntry *se = NULL, *de = NULL;
+    uint64_t th = 0, ih = 0;
+    const NvnRegEntry *de = NULL;
+    const NvnTexHost *dh = NULL;
     if (ns >= NVN_STAGES || cs->ntex < 1 || cs->nimg < 1) {
         why = "the shader has no texture or no image binding";
     } else {
         const uint32_t sl = cs->tex[0].slot;
-        const uint64_t th = (sl & O2N_PACK_TEX_FROM_IMAGE) ? rs->img[ns][sl & 7] : rs->tex[ns][sl & 31];
-        const uint64_t ih = rs->img[ns][cs->img[0].slot & 7];
-        se = nvn_reg_find(false, (uint32_t)(th & 0xFFFFFu));
-        de = nvn_reg_find_image((uint32_t)(ih & 0xFFFFFu));
-        if (!se || !de) {
-            why = "its texture or image is not registered";
+        th = (sl & O2N_PACK_TEX_FROM_IMAGE) ? rs->img[ns][sl & 7] : rs->tex[ns][sl & 31];
+        ih = rs->img[ns][cs->img[0].slot & 7];
+        de = ih ? nvn_reg_find_image((uint32_t)(ih & 0xFFFFFu)) : NULL;
+        dh = de ? nvn_tex_host(de->slot) : NULL;
+        if (!th || !ih) {
+            why = "the game bound no texture or no image there";
+        } else if (!dh) {
+            why = "its image is not registered";
+        } else if (dh->target == NVN_TARGET_3D) {
+            why = "its image is a 3D texture";
+        } else if (!upnn_ready()) {
+            why = "the resize shader could not be made";
         }
     }
-    RecTarget src = {0}, dst = {0};
-    DkImageView sv, dv;
-    const NvnTexHost *sh = NULL, *dh = NULL;
+    DkImageRect dr = {0};
+    DkGpuAddr par = 0;
     if (!why) {
-        src = (RecTarget){se->slot, 0, se->view};
-        dst = (RecTarget){de->slot, 0, de->view};
-        sh = nvn_tex_host(src.tex);
-        dh = nvn_tex_host(dst.tex);
-        if (!sh || !dh || sh->target == NVN_TARGET_3D || dh->target == NVN_TARGET_3D ||
-            !target_view(&src, &sv) || !target_view(&dst, &dv)) {
-            why = "its texture or image has no 2D view";
+        dr = nn_rect(dh, &de->view);
+        const uint32_t w[4] = {dr.width, dr.height, 0, 0};
+        par = mesh_params(q->cb, w, 4);
+        if (!par) {
+            why = "no room for its parameters";
         }
     }
     if (why) {
-        if (g_nn_refused++ < 4) {
-            O2N_ERR("NVN: the neural upscaler's dispatch (shader %016lx) runs as it is: %s",
-                    (unsigned long)cs->key, why);
+        if (g_nn_refused++ < 8) {
+            O2N_ERR("NVN: the neural upscaler's dispatch (shader %016lx) runs as it is: %s "
+                    "(texture handle 0x%lx, image handle 0x%lx)",
+                    (unsigned long)cs->key, why, (unsigned long)th, (unsigned long)ih);
         }
         return false;
     }
-    DkImageRect sr = nn_rect(sh, &src.view), dr = nn_rect(dh, &dst.view);
-    if (!g_nn_blits) {
-        O2N_INFO("NVN: the neural upscaler's dispatch (shader %016lx) is a linear 2D engine blit "
-                 "from now on: texture %u (%ux%u, NVN format 0x%x) to image %u (%ux%u, NVN "
-                 "format 0x%x), at present %lu",
-                 (unsigned long)cs->key, src.tex, sr.width, sr.height, sh->format, dst.tex,
-                 dr.width, dr.height, dh->format, (unsigned long)g_presents_seen);
+    if (g_nn_runs < 2) {
+        /* What the network was told about its input (push constants: bank
+           24's vectors 4 to 6; 6.zw is 1 / the texture's size in its
+           coordinates), against the texture's own size. */
+        const NvnRegEntry *se = nvn_reg_find(false, (uint32_t)(th & 0xFFFFFu));
+        const NvnTexHost *sh = se ? nvn_tex_host(se->slot) : NULL;
+        DkImageRect sr = sh ? nn_rect(sh, &se->view) : (DkImageRect){0};
+        uint32_t pc[12];
+        memcpy(pc, rs->push_cs + 64, sizeof(pc));
+        float inv[2];
+        memcpy(inv, rs->push_cs + 104, sizeof(inv));
+        O2N_INFO("NVN: the neural upscaler's dispatch (shader %016lx) is a bilinear resize: "
+                 "texture %u (%ux%u, NVN format 0x%x) to image %u (%ux%u, NVN format 0x%x), at "
+                 "present %lu; its push constants 4-6: %08x %08x %08x %08x / %08x %08x %08x %08x "
+                 "/ %08x %08x %08x %08x (6.zw: 1/%.2f, 1/%.2f)",
+                 (unsigned long)cs->key, (unsigned)(th & 0xFFFFFu), sr.width, sr.height,
+                 sh ? sh->format : 0u, (unsigned)(ih & 0xFFFFFu), dr.width, dr.height,
+                 dh->format, (unsigned long)g_presents_seen, pc[0], pc[1], pc[2], pc[3], pc[4],
+                 pc[5], pc[6], pc[7], pc[8], pc[9], pc[10], pc[11],
+                 inv[0] != 0.0f ? (double)(1.0f / inv[0]) : 0.0,
+                 inv[1] != 0.0f ? (double)(1.0f / inv[1]) : 0.0);
     }
-    g_nn_blits++;
-    /* The 2D engine reads and writes through the L2 cache: the work that
-       wrote the texture ends first, and the texture cache drops the image's
-       old texels for the draws that sample it after. */
-    tc_flush(q->cb, &q->rs);
-    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
-    dkCmdBufBlitImage(q->cb, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
-    dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    g_nn_runs++;
+    DkCmdBuf cb = q->cb;
+    const DkShader *sh = &g_upnn;
+    dkCmdBufBindShaders(cb, DkStageFlag_Compute, &sh, 1);
+    const DkBufExtents ub = {par, MESH_PAR};
+    dkCmdBufBindUniformBuffers(cb, DkStage_Compute, 0, &ub, 1);
+    const DkResHandle t = (DkResHandle)th, im = (DkResHandle)ih;
+    dkCmdBufBindTextures(cb, DkStage_Compute, 0, &t, 1);
+    dkCmdBufBindImages(cb, DkStage_Compute, 0, &im, 1);
+    dkCmdBufDispatchCompute(cb, (dr.width + 7u) / 8u, (dr.height + 7u) / 8u, 1);
     list_ents(q, LIST_ENTS_DISPATCH);
+    /* The game's compute shader again, and its bindings sent anew at its
+       next dispatch (as after a mesh draw). */
+    if (cs->scratch <= q->scratch) {
+        const DkShader *c = &cs->shader;
+        dkCmdBufBindShaders(cb, DkStageFlag_Compute, &c, 1);
+    }
+    rs->dirty |= NVN_DIRTY_COMPUTE;
+    compute_open(q, cs->key);
     return true;
 }
 
@@ -15284,7 +15353,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_bisect_left_out++;
             break;
         }
-        if (cs && nn_upscale_key(cs->key) && nn_blit(q, rs, cs)) {
+        if (cs && nn_upscale_key(cs->key) && nn_up(q, rs, cs)) {
             q->draws++;
             break;
         }

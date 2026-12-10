@@ -1224,14 +1224,25 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
 #define PACK_EARLY (1024ull << 20)
 #define PACK_EARLY_EVERY_NS (2000ull * 1000000ull)
 static u64 g_pack_early_last;
+/* memory_pack_early (o2n/config.h): the mark in bytes, 0 for PACK_EARLY; with
+   it stages run every PACK_EARLY_FAST_NS, under the reclaim mark too. */
+#define PACK_EARLY_FAST_NS (500ull * 1000000ull)
+static uint64_t g_pack_early_mark;
+
+void o2n_reclaim_pack_early(uint32_t mib)
+{
+    g_pack_early_mark = (uint64_t)mib << 20;
+}
 
 static void pack_early(uint64_t left)
 {
-    if (!g_ready || !g_o2n_commit.enabled || !o2n_pack_on() || left >= PACK_EARLY) {
+    uint64_t mark = g_pack_early_mark ? g_pack_early_mark : PACK_EARLY;
+    uint64_t every = g_pack_early_mark ? PACK_EARLY_FAST_NS : PACK_EARLY_EVERY_NS;
+    if (!g_ready || !g_o2n_commit.enabled || !o2n_pack_on() || left >= mark) {
         return;
     }
     u64 now = armGetSystemTick();
-    if (g_pack_early_last && armTicksToNs(now - g_pack_early_last) < PACK_EARLY_EVERY_NS) {
+    if (g_pack_early_last && armTicksToNs(now - g_pack_early_last) < every) {
         return;
     }
     if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
@@ -1269,7 +1280,7 @@ void o2n_reclaim_tick(void)
        pass now, whatever the free memory reads (the kernel's limit is what
        failed). */
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
-    if (!oom && left >= RECLAIM_BELOW) {
+    if (!oom && (left >= RECLAIM_BELOW || g_pack_early_mark)) {
         pack_early(left);
     }
     if (!g_ready || (left >= RECLAIM_BELOW && !oom)) {

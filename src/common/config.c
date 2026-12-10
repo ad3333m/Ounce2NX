@@ -1164,6 +1164,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->memory_pack_bad_line) {
                 gi->memory_pack_bad_line = lineno;
             }
+        } else if (strcmp(key, "memory_pack_early") == 0) {
+            if (parse_u64(val, &u) && u >= 1024 && u <= 3072) {
+                gi->memory_pack_early_mib = (uint32_t)u;
+            } else if (!gi->memory_pack_early_bad_line) {
+                gi->memory_pack_early_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_ordered_dither") == 0) {
             static const char *const k_di[] = {"keep", "flat"};
             int i2 = lookup(val, k_di, 2);

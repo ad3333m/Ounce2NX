@@ -1526,6 +1526,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: memory_pack must be on, off or own", O2N_GAME_INFO_NAME,
              gi->memory_pack_bad_line);
     }
+    if (gi->memory_pack_early_bad_line) {
+        FAIL("%s line %u: memory_pack_early must be a size in MiB, 1024 to 3072",
+             O2N_GAME_INFO_NAME, gi->memory_pack_early_bad_line);
+    }
     if (gi->shader_swap_bad_line) {
         FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
              "declared above, two different keys of 16 hex digits, at most %u lines)",
@@ -2368,6 +2372,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         if (gi->memory_pack_own) {
             o2n_pack_lazy_off();
+        }
+        o2n_reclaim_pack_early(gi->memory_pack_early_mib);
+        if (gi->memory_pack_early_mib) {
+            O2N_INFO("%s: packing stages start below %u MiB free and run every 500 ms "
+                     "(memory_pack_early)",
+                     O2N_GAME_INFO_NAME, gi->memory_pack_early_mib);
         }
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");

@@ -27,6 +27,10 @@ bool o2n_reclaim_init(void);
    after o2n_reclaim_init. */
 void o2n_reclaim_own(void);
 
+/* memory_pack_early (o2n/config.h): MiB, 0 for the default pace. Boot,
+   before the game. */
+void o2n_reclaim_pack_early(uint32_t mib);
+
 /* Supervisor thread, every poll: a pass when the free memory is below the
    reclaim mark (and the last pass is not too recent). */
 void o2n_reclaim_tick(void);

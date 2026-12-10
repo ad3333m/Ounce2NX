@@ -499,6 +499,16 @@ typedef struct {
        from). 1: own only. */
     uint32_t memory_pack_own;
     uint32_t memory_pack_bad_line;
+    /* memory_pack_early = <MiB>, 1024..3072: packing-only stages start below
+       this much free memory and run every 500 ms, also under the reclaim
+       mark (src/runtime/reclaim.c pack_early). 0 (no line): below 1024 MiB,
+       every 2 s, and not under the reclaim mark. One title maps about 1 GiB
+       in a quarter of a minute as it opens a stage, after minutes in a menu
+       with 580 MiB of heap at rest: at the default pace nothing was packed
+       before the memory ran out. An invalid line sets
+       memory_pack_early_bad_line; the boot refuses. */
+    uint32_t memory_pack_early_mib;
+    uint32_t memory_pack_early_bad_line;
     /* gpu_max_anisotropy = [@<option>] 1 | 2 | 4 | 8 | 16: the most
        anisotropic filtering a sampler gets; 0 (no line): what the game asks
        for. A line with an option (declared above) holds only while that

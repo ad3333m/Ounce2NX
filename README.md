@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT119, version `0.1.69-evt119`.
+commits are named after it. The latest is EVT120, version `0.1.70-evt120`.
 
 ### Where it stands (2026-12-10)
 
@@ -131,6 +131,18 @@ commits are named after it. The latest is EVT119, version `0.1.69-evt119`.
   shader. EVT119 drops it (the fix pack is EVT117's again). It also logs
   the mesh, compute and event trails in the stall report, with the waits
   of the list each queue stopped in, and measures at 30 presents in.
+- EVT119 did not hang. It ran slowly (about 110 ms a frame) and looked
+  blurred and flickering. The game renders the scene at 569x320 and
+  upscales it to 1280x720. Its timed frame spent 98 ms in queue 1's
+  passes:
+  - 31 ms in the upscale pass;
+  - 27 and 13 ms in the two scene passes (37 ms of mesh draws in all);
+  - 7 ms in one full-screen shadow draw.
+
+  Queue 2's compute took 17 ms. The upscale pass's last dispatch is a
+  small neural network: 194 tensor-core matrix products per thread group,
+  emulated through shared memory. EVT120 replaces that dispatch with a
+  linear 2D engine blit from the texture it reads to the image it writes.
 
 ### What it took
 

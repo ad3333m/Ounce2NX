@@ -12785,6 +12785,99 @@ static void copy_image(NvnQueueHost *q, const RecTarget *src, DkImageView *sv, D
     dkCmdBufCopyImage(q->cb, sv, &sr, dv, &dr, flags & DkBlitFlag_FlipZ);
 }
 
+/* The game's neural upscaler (EVT120). EVT119 timed a gameplay frame: of the
+   98 ms queue 1 spent in passes, 31 ms went to one pass that makes the
+   1280x720 picture from the 569x320 scene. Its last dispatch,
+   7c511cc23ff85d14 (fa3033d05c0a41d6 at another scale), reads one texture,
+   runs a small neural network on it and writes the picture. The network is
+   194 HMMA m16n8k16 matrix products per thread group, which the Switch 1
+   has no instruction for: the translator emulates each one through shared
+   memory. Here that dispatch is a 2D engine blit with linear filtering,
+   from the texture the shader reads to the image it writes: the same
+   picture, without the detail the network adds. The pass's earlier
+   dispatches still run. */
+static const uint64_t k_nn_up[] = {0x7c511cc23ff85d14ull, 0xfa3033d05c0a41d6ull};
+static uint64_t g_nn_blits, g_nn_refused;
+
+static bool nn_upscale_key(uint64_t key)
+{
+    for (size_t i = 0; i < sizeof(k_nn_up) / sizeof(k_nn_up[0]); i++) {
+        if (k_nn_up[i] == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A texture's level as a blit rectangle. */
+static DkImageRect nn_rect(const NvnTexHost *h, const NvnView *v)
+{
+    uint32_t lvl = (v->set & NVN_VIEW_LEVELS) ? v->base_level : 0;
+    lvl = h->cut ? (lvl > h->cut ? lvl - h->cut : 0) : lvl;
+    uint32_t w = h->width >> lvl, hh = h->height >> lvl;
+    return (DkImageRect){0, 0, 0, w ? w : 1, hh ? hh : 1, 1};
+}
+
+/* True when the dispatch of cs was replaced by the blit; false to run it. */
+static bool nn_blit(NvnQueueHost *q, const NvnReplayState *rs, const NvnShader *cs)
+{
+    uint32_t ns = 0;
+    for (; ns < NVN_STAGES && k_dk_stage[ns] != DkStage_Compute; ns++) {
+    }
+    const char *why = NULL;
+    const NvnRegEntry *se = NULL, *de = NULL;
+    if (ns >= NVN_STAGES || cs->ntex < 1 || cs->nimg < 1) {
+        why = "the shader has no texture or no image binding";
+    } else {
+        const uint32_t sl = cs->tex[0].slot;
+        const uint64_t th = (sl & O2N_PACK_TEX_FROM_IMAGE) ? rs->img[ns][sl & 7] : rs->tex[ns][sl & 31];
+        const uint64_t ih = rs->img[ns][cs->img[0].slot & 7];
+        se = nvn_reg_find(false, (uint32_t)(th & 0xFFFFFu));
+        de = nvn_reg_find_image((uint32_t)(ih & 0xFFFFFu));
+        if (!se || !de) {
+            why = "its texture or image is not registered";
+        }
+    }
+    RecTarget src = {0}, dst = {0};
+    DkImageView sv, dv;
+    const NvnTexHost *sh = NULL, *dh = NULL;
+    if (!why) {
+        src = (RecTarget){se->slot, 0, se->view};
+        dst = (RecTarget){de->slot, 0, de->view};
+        sh = nvn_tex_host(src.tex);
+        dh = nvn_tex_host(dst.tex);
+        if (!sh || !dh || sh->target == NVN_TARGET_3D || dh->target == NVN_TARGET_3D ||
+            !target_view(&src, &sv) || !target_view(&dst, &dv)) {
+            why = "its texture or image has no 2D view";
+        }
+    }
+    if (why) {
+        if (g_nn_refused++ < 4) {
+            O2N_ERR("NVN: the neural upscaler's dispatch (shader %016lx) runs as it is: %s",
+                    (unsigned long)cs->key, why);
+        }
+        return false;
+    }
+    DkImageRect sr = nn_rect(sh, &src.view), dr = nn_rect(dh, &dst.view);
+    if (!g_nn_blits) {
+        O2N_INFO("NVN: the neural upscaler's dispatch (shader %016lx) is a linear 2D engine blit "
+                 "from now on: texture %u (%ux%u, NVN format 0x%x) to image %u (%ux%u, NVN "
+                 "format 0x%x), at present %lu",
+                 (unsigned long)cs->key, src.tex, sr.width, sr.height, sh->format, dst.tex,
+                 dr.width, dr.height, dh->format, (unsigned long)g_presents_seen);
+    }
+    g_nn_blits++;
+    /* The 2D engine reads and writes through the L2 cache: the work that
+       wrote the texture ends first, and the texture cache drops the image's
+       old texels for the draws that sample it after. */
+    tc_flush(q->cb, &q->rs);
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    dkCmdBufBlitImage(q->cb, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    list_ents(q, LIST_ENTS_DISPATCH);
+    return true;
+}
+
 /* A 2D image of a queue block (2D engine use) of the view's format, w x h,
    for blit_image. False when it cannot be had. */
 static bool blit_tmp(QueueBlock *b, uint32_t fmt, uint32_t w, uint32_t h, DkImage *img,
@@ -15167,6 +15260,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         if (g_bisect_phase && cs && bisect_shader(cs)) {
             g_bisect_left_out++;
+            break;
+        }
+        if (cs && nn_upscale_key(cs->key) && nn_blit(q, rs, cs)) {
+            q->draws++;
             break;
         }
         if (c0_cs_groups(cs, r->words)) {

@@ -8100,9 +8100,9 @@ static uint64_t g_off_drops[3];
    whether each queue's last command was in one. */
 static uint64_t g_ce_runs;
 static bool g_ce_run[NVN_MAX_QUEUES];
-/* SetRenderEnableConditional calls put on the GPU (rc_set), and the times
-   the render enable went back to always after one (rc_off). */
-static uint64_t g_rc_sets, g_rc_offs;
+/* SetRenderEnableConditional calls (rc_set), the game's draws and clears
+   sent under one (rc_begin), and the conditions ended (rc_off). */
+static uint64_t g_rc_sets, g_rc_draws, g_rc_offs;
 /* Queue and command buffer waits left out because their sync was never
    fenced, and on a pass summary frame the order of fences, waits and
    submits (sync_note). */
@@ -8751,6 +8751,65 @@ static bool mesh_take(NvnQueueHost *q, uint32_t size, DkGpuAddr *at)
     return true;
 }
 
+/* o2n-deko3d.patch (third_party/deko3d): the 3D engine's render enable, which
+   deko3d has no call for. mode: 0 never, 1 always, 3 render if the 64-bit
+   values at iova and iova + 16 are equal, 4 if they differ. */
+void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova);
+
+/* NVN SetRenderEnableConditional (NVNconditionalRenderMode 0: render if the
+   two counters are equal, 1: if they differ) is kept here (rc_set) and put
+   on the GPU's render enable only around each of the game's own draws and
+   clears (rc_begin, rc_end); the enable is back to always in between.
+   EVT126 left it on the GPU from the call to the next SetRenderEnable. The
+   3D engine then also dropped the runtime's own work sent through it while
+   the counters said no: deko3d's PushData writes with the 3D engine's
+   inline-to-memory methods, task 0's zeroed payload among them, while the
+   mesh emulation's compute steps still ran. EVT117 and EVT120's mesh read
+   fault came back at gameplay start (0x693550000, a game buffer plus
+   0xe8000000, in a task-fed draw between an occlusion counter's reset and
+   its report). */
+static void rc_set(NvnQueueHost *q, uint32_t nvn_mode, uint64_t a)
+{
+    q->rs.render_cond = 1;
+    q->rs.rc_mode = nvn_mode ? 4u : 3u;
+    q->rs.rc_addr = a;
+    if (g_rc_sets++ < 4) {
+        O2N_INFO("NVN: conditional rendering on the GPU (queue %u, record %lu): the game's draws "
+                 "and clears go on only if the counters at 0x%lx and 0x%lx are %s (the render "
+                 "enable is set around each)",
+                 (uint32_t)(q - g_nvn.queues) + 1, (unsigned long)q->records, (unsigned long)a,
+                 (unsigned long)(a + 16), nvn_mode ? "different" : "equal");
+    }
+}
+
+/* SetRenderEnable, or a submit's end: the game's condition no longer holds. */
+static void rc_off(NvnQueueHost *q)
+{
+    if (q->rs.render_cond) {
+        q->rs.render_cond = 0;
+        g_rc_offs++;
+    }
+}
+
+/* Right before one of the game's draws or clears: its condition on the GPU,
+   if one is in force; rc_end right after sets the enable back to always. */
+static bool rc_begin(NvnQueueHost *q)
+{
+    if (!q->rs.render_cond) {
+        return false;
+    }
+    o2n_dkCmdBufSetRenderEnable(q->cb, q->rs.rc_mode, q->rs.rc_addr);
+    g_rc_draws++;
+    return true;
+}
+
+static void rc_end(NvnQueueHost *q, bool on)
+{
+    if (on) {
+        o2n_dkCmdBufSetRenderEnable(q->cb, 1, 0);
+    }
+}
+
 /* A parameter block in the compute ring, its first words from the CPU. */
 static DkGpuAddr mesh_params(DkCmdBuf cb, const uint32_t *w, uint32_t n)
 {
@@ -8880,8 +8939,9 @@ static void mrb_log(uint64_t n)
              (unsigned long)g_wait_unfenced);
     O2N_INFO("NVN mesh rb: %lu runs of copies so far, each between two full barriers",
              (unsigned long)g_ce_runs);
-    O2N_INFO("NVN mesh rb: %lu conditional rendering sets on the GPU so far, %lu ends",
-             (unsigned long)g_rc_sets, (unsigned long)g_rc_offs);
+    O2N_INFO("NVN mesh rb: %lu conditional rendering calls so far, %lu draws and clears sent "
+             "under one (the render enable set around each), %lu conditions ended",
+             (unsigned long)g_rc_sets, (unsigned long)g_rc_draws, (unsigned long)g_rc_offs);
     csrb_log();
     for (uint32_t i = 0; i < g_mrb_disp_n; i++) {
         const uint32_t *d = (const uint32_t *)(base + MRB_DISP_AT + i * 16u);
@@ -9399,11 +9459,15 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         if (qi < NVN_MAX_QUEUES) {
             g_bc[qi][DkStage_Vertex].sbuf_m &= ~(3u << MESH_SB_VTX);
         }
+        /* Only the draw follows the game's condition: the steps before it
+           are the runtime's (their compute runs whatever it says). */
+        bool rc = rc_begin(q);
         if (gpu_n) {
             dkCmdBufDrawIndirect(cb, prim, par + 32);
         } else {
             dkCmdBufDraw(cb, prim, n * pv, 1, 0, 0);
         }
+        rc_end(q, rc);
         tt_mark(cb, td, 5);
         done += r->ind ? 1u : ts ? tn : n;
     }
@@ -13536,10 +13600,14 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
         uint64_t a = r->indirect + (uint64_t)i * stride;
         if (idx) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
+        }
+        bool rc = rc_begin(q);
+        if (idx) {
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, a);
         } else {
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, a);
         }
+        rc_end(q, rc);
         list_ents(q, LIST_ENTS_DRAW_INDIRECT);
     }
 }
@@ -13909,38 +13977,6 @@ static float st_f(const RecWords *r, uint32_t i)
         memcpy(&f, &r->words[i], 4);
     }
     return f;
-}
-
-/* o2n-deko3d.patch (third_party/deko3d): the 3D engine's render enable, which
-   deko3d has no call for. mode: 0 never, 1 always, 3 render if the 64-bit
-   values at iova and iova + 16 are equal, 4 if they differ. The GPU reads
-   them when it reaches the draws, so counters written just before count. */
-void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova);
-
-/* NVN SetRenderEnableConditional on the GPU: NVNconditionalRenderMode 0
-   renders if the two counters are equal, 1 if they differ. Draws and clears
-   follow it; compute and copies do not (NVN has their own calls). */
-static void rc_set(NvnQueueHost *q, uint32_t nvn_mode, uint64_t a)
-{
-    o2n_dkCmdBufSetRenderEnable(q->cb, nvn_mode ? 4u : 3u, a);
-    q->rs.render_cond = 1;
-    if (g_rc_sets++ < 4) {
-        O2N_INFO("NVN: conditional rendering on the GPU (queue %u, record %lu): draws and "
-                 "clears go on only if the counters at 0x%lx and 0x%lx are %s",
-                 (uint32_t)(q - g_nvn.queues) + 1, (unsigned long)q->records, (unsigned long)a,
-                 (unsigned long)(a + 16), nvn_mode ? "different" : "equal");
-    }
-}
-
-/* Back to always rendering: at SetRenderEnable, and at a submit's end so the
-   runtime's own work and the next submit start unconditional. */
-static void rc_off(NvnQueueHost *q)
-{
-    if (q->rs.render_cond) {
-        o2n_dkCmdBufSetRenderEnable(q->cb, 1, 0);
-        q->rs.render_cond = 0;
-        g_rc_offs++;
-    }
 }
 
 static void state_op(NvnQueueHost *q, const RecWords *r)
@@ -15257,7 +15293,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (cs_repeat(rs, v, 7)) {
             break;
         }
+        bool rc = rc_begin(q);
         dkCmdBufClearColor(cb, r->index, r->mask & 0xF, r->rgba);
+        rc_end(q, rc);
         break;
     }
     case OP_CLEAR_DS: {
@@ -15269,8 +15307,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (cs_repeat(rs, v, 5)) {
             break;
         }
+        bool rc = rc_begin(q);
         dkCmdBufClearDepthStencil(cb, r->depth_mask != 0, r->depth, (uint8_t)r->stencil_mask,
                                   (uint8_t)r->stencil);
+        rc_end(q, rc);
         break;
     }
     case OP_PROGRAM:
@@ -15467,8 +15507,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             c0_base_instance(cb, rs, r->base_instance);
+            bool rc = rc_begin(q);
             dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
                          r->base_instance);
+            rc_end(q, rc);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -15532,8 +15574,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)ftype, fib);
             c0_base_instance(cb, rs, r->base_instance);
+            bool rc = rc_begin(q);
             dkCmdBufDrawIndexed(cb, (DkPrimitive)r->prim, r->count, r->instances, 0,
                                 r->base_vertex, r->base_instance);
+            rc_end(q, rc);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -15548,7 +15592,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW_INDIRECT: {
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
+            bool rc = rc_begin(q);
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            rc_end(q, rc);
             list_ents(q, LIST_ENTS_DRAW_INDIRECT);
         }
         break;
@@ -15560,7 +15606,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
+            bool rc = rc_begin(q);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            rc_end(q, rc);
             list_ents(q, LIST_ENTS_DRAW_INDIRECT);
         }
         break;

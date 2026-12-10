@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT126, version `0.1.76-evt126`.
+commits are named after it. The latest is EVT127, version `0.1.77-evt127`.
 
 ### Where it stands (2026-12-10)
 
@@ -232,6 +232,20 @@ commits are named after it. The latest is EVT126, version `0.1.76-evt126`.
   the compare mode),
   and `SetRenderEnable` or the end of a submit sets it back to always.
   The pass summary counts the draws and clears each pass had under it.
+- EVT126 stopped at gameplay start (frame 1157) with a GPU page fault in
+  a task-fed mesh draw's mesh step: a read at 0x693550000, the game's
+  storage buffer plus 0xe8000000. That is the EVT117/EVT120 fault, which
+  EVT121 fixed by zeroing task 0's payload, and the same mesh shader ran
+  thousands of times in EVT125. The render enable stayed on the GPU from
+  the game's call to its next `SetRenderEnable`. deko3d's
+  `dkCmdBufPushData`, the zeroing among it, writes through the 3D
+  engine's inline-to-memory methods, which that enable can drop, while
+  the mesh emulation's compute steps still ran.
+
+  EVT127 keeps the game's condition in the runtime and sets the render
+  enable only around each of the game's draws and clears (for a mesh
+  draw, around its final draw), back to always right after. Everything
+  the runtime sends in between runs whatever the counters say.
 
 ### What it took
 

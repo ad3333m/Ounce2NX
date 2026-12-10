@@ -684,10 +684,13 @@ typedef struct {
     /* NVN2 SetProvokingVertexMode: 0 as the polygon state says, 1 the first
        vertex, 2 the last (nvn_dk.c rast_bind). */
     uint8_t provoking;
-    /* SetRenderEnableConditional is in force on the GPU (nvn_dk.c ST_RENDER_COND):
-       the 3D engine's render enable compares two counters; SetRenderEnable and
-       the submit's end set it back to always. */
+    /* SetRenderEnableConditional is in force (nvn_dk.c rc_set): the GPU's
+       render enable gets rc_mode (3 equal, 4 different) and the counters at
+       rc_addr around each of the game's draws and clears; SetRenderEnable and
+       the submit's end end it. */
     uint8_t render_cond;
+    uint32_t rc_mode;
+    uint64_t rc_addr;
     /* The submit being replayed belongs to a frame the present gate does not
        show (NVN_SUBMIT_UNSHOWN): the work the shown frames repeat is left
        out (nvn_dk.c unshown_drops). */

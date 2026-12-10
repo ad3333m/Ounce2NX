@@ -185,7 +185,8 @@ movie_vpx.o vdec_vpx.o: CFLAGS += -I$(VPX_DIR) -I$(VPX_DIR)/config
 -include $(VPX_OBJ:.o=.d)
 
 # deko3d 0.5.0's command buffer (third_party/deko3d, upstream's file) with
-# o2n-deko3d.patch applied here (its clear fix), built with the flags of
+# o2n-deko3d.patch applied here (its clear fix and the render enable call
+# o2n_dkCmdBufSetRenderEnable), built with the flags of
 # deko3d's release build. Linked ahead of -ldeko3d, it replaces the
 # library's dk_cmdbuf.o (it defines all of that member's symbols).
 DK_DIR      := $(TOPDIR)/../third_party/deko3d

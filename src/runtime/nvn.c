@@ -5816,12 +5816,17 @@ static void nvnCommandBufferSetRenderEnable(O2nNvnCmd *c, uint32_t e)
     put_state1(c, ST_RENDER_ENABLE, NB(e));
 }
 
-/* deko3d has no conditional rendering: everything is drawn. */
+/* Draws and clears go on only while the two 64-bit counters at a and a + 16
+   compare as mode says (0 equal, 1 not equal). deko3d has no call for it: the
+   replay sets the 3D engine's render enable itself (nvn_dk.c ST_RENDER_COND).
+   Before, everything was drawn: the game wraps clears of depth targets it has
+   just filled by a copy in one, and those clears ran. */
 static void nvnCommandBufferSetRenderEnableConditional(O2nNvnCmd *c, int mode, uint64_t a)
 {
-    (void)mode;
-    (void)a;
-    unsupported(c, U_CONDITIONAL);
+    static bool noted;
+    uint64_t g = a ? game_buf_addr(a, 32, "SetRenderEnableConditional counters", &noted) : 0;
+    uint32_t v[3] = {(uint32_t)mode, (uint32_t)g, (uint32_t)(g >> 32)};
+    put_state(c, ST_RENDER_COND, 3, v);
 }
 
 /* NVN2 (no prototypes known; modelled on SetRenderEnable and its

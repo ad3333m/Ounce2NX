@@ -15,3 +15,20 @@
  		m_ctrlChunkFree = m_ctrlChunkCur;
  		m_ctrlChunkCur = nullptr;
  	}
+@@ -363,3 +369,16 @@
+ 		cmd->fence = fence;
+ 	}
+ }
++
++// Ounce2NX: the 3D engine's render enable (SetRenderEnableA-C, methods
++// 0x1550-0x1558), which deko3d has no call for: NVN's conditional rendering.
++// mode: 0 never, 1 always, 2 if the value at iova is not zero, 3 if the
++// 64-bit values at iova and iova + 16 are equal, 4 if they differ. Draws and
++// clears follow it; compute and the copy engine do not.
++extern "C" void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova)
++{
++	DK_ENTRYPOINT(obj);
++	CmdBufWriter w{obj};
++	w.reserve(4);
++	w << MakeIncreasingCmd(Subchannel3D, 0x1550/4, uint32_t(iova >> 32), uint32_t(iova), mode);
++}

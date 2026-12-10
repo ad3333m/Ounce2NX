@@ -8100,6 +8100,9 @@ static uint64_t g_off_drops[3];
    whether each queue's last command was in one. */
 static uint64_t g_ce_runs;
 static bool g_ce_run[NVN_MAX_QUEUES];
+/* SetRenderEnableConditional calls (rc_set), the game's draws and clears
+   sent under one (rc_begin), and the conditions ended (rc_off). */
+static uint64_t g_rc_sets, g_rc_draws, g_rc_offs;
 /* Queue and command buffer waits left out because their sync was never
    fenced, and on a pass summary frame the order of fences, waits and
    submits (sync_note). */
@@ -8748,6 +8751,65 @@ static bool mesh_take(NvnQueueHost *q, uint32_t size, DkGpuAddr *at)
     return true;
 }
 
+/* o2n-deko3d.patch (third_party/deko3d): the 3D engine's render enable, which
+   deko3d has no call for. mode: 0 never, 1 always, 3 render if the 64-bit
+   values at iova and iova + 16 are equal, 4 if they differ. */
+void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova);
+
+/* NVN SetRenderEnableConditional (NVNconditionalRenderMode 0: render if the
+   two counters are equal, 1: if they differ) is kept here (rc_set) and put
+   on the GPU's render enable only around each of the game's own draws and
+   clears (rc_begin, rc_end); the enable is back to always in between.
+   EVT126 left it on the GPU from the call to the next SetRenderEnable. The
+   3D engine then also dropped the runtime's own work sent through it while
+   the counters said no: deko3d's PushData writes with the 3D engine's
+   inline-to-memory methods, task 0's zeroed payload among them, while the
+   mesh emulation's compute steps still ran. EVT117 and EVT120's mesh read
+   fault came back at gameplay start (0x693550000, a game buffer plus
+   0xe8000000, in a task-fed draw between an occlusion counter's reset and
+   its report). */
+static void rc_set(NvnQueueHost *q, uint32_t nvn_mode, uint64_t a)
+{
+    q->rs.render_cond = 1;
+    q->rs.rc_mode = nvn_mode ? 4u : 3u;
+    q->rs.rc_addr = a;
+    if (g_rc_sets++ < 4) {
+        O2N_INFO("NVN: conditional rendering on the GPU (queue %u, record %lu): the game's draws "
+                 "and clears go on only if the counters at 0x%lx and 0x%lx are %s (the render "
+                 "enable is set around each)",
+                 (uint32_t)(q - g_nvn.queues) + 1, (unsigned long)q->records, (unsigned long)a,
+                 (unsigned long)(a + 16), nvn_mode ? "different" : "equal");
+    }
+}
+
+/* SetRenderEnable, or a submit's end: the game's condition no longer holds. */
+static void rc_off(NvnQueueHost *q)
+{
+    if (q->rs.render_cond) {
+        q->rs.render_cond = 0;
+        g_rc_offs++;
+    }
+}
+
+/* Right before one of the game's draws or clears: its condition on the GPU,
+   if one is in force; rc_end right after sets the enable back to always. */
+static bool rc_begin(NvnQueueHost *q)
+{
+    if (!q->rs.render_cond) {
+        return false;
+    }
+    o2n_dkCmdBufSetRenderEnable(q->cb, q->rs.rc_mode, q->rs.rc_addr);
+    g_rc_draws++;
+    return true;
+}
+
+static void rc_end(NvnQueueHost *q, bool on)
+{
+    if (on) {
+        o2n_dkCmdBufSetRenderEnable(q->cb, 1, 0);
+    }
+}
+
 /* A parameter block in the compute ring, its first words from the CPU. */
 static DkGpuAddr mesh_params(DkCmdBuf cb, const uint32_t *w, uint32_t n)
 {
@@ -8877,6 +8939,9 @@ static void mrb_log(uint64_t n)
              (unsigned long)g_wait_unfenced);
     O2N_INFO("NVN mesh rb: %lu runs of copies so far, each between two full barriers",
              (unsigned long)g_ce_runs);
+    O2N_INFO("NVN mesh rb: %lu conditional rendering calls so far, %lu draws and clears sent "
+             "under one (the render enable set around each), %lu conditions ended",
+             (unsigned long)g_rc_sets, (unsigned long)g_rc_draws, (unsigned long)g_rc_offs);
     csrb_log();
     for (uint32_t i = 0; i < g_mrb_disp_n; i++) {
         const uint32_t *d = (const uint32_t *)(base + MRB_DISP_AT + i * 16u);
@@ -9394,11 +9459,15 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         if (qi < NVN_MAX_QUEUES) {
             g_bc[qi][DkStage_Vertex].sbuf_m &= ~(3u << MESH_SB_VTX);
         }
+        /* Only the draw follows the game's condition: the steps before it
+           are the runtime's (their compute runs whatever it says). */
+        bool rc = rc_begin(q);
         if (gpu_n) {
             dkCmdBufDrawIndirect(cb, prim, par + 32);
         } else {
             dkCmdBufDraw(cb, prim, n * pv, 1, 0, 0);
         }
+        rc_end(q, rc);
         tt_mark(cb, td, 5);
         done += r->ind ? 1u : ts ? tn : n;
     }
@@ -11231,6 +11300,7 @@ typedef struct {
     uint32_t pt0;                /* the pass time mark at its start + 1, 0 for none (pt_mark) */
     DkDepthStencilState ds0;     /* the depth state at its first draw */
     bool have_ds0;
+    uint32_t cond;               /* draws and clears under conditional rendering */
 } PassSum;
 static PassSum g_pass[PASS_QUEUES];
 static const char *const k_cmp_name[9] = {"?",       "never",     "less",   "equal",  "lequal",
@@ -11913,11 +11983,15 @@ static void pass_flush(uint32_t qi)
                  p->ds0.depthTestEnable ? k_cmp_name[f < 9 ? f : 0] : "",
                  p->ds0.depthWriteEnable ? "written" : "not written");
     }
+    char cnd[64] = "";
+    if (p->cond) {
+        snprintf(cnd, sizeof(cnd), "; %u draws and clears under conditional rendering", p->cond);
+    }
     O2N_INFO("NVN pass q%u: %u colour, tex %u (%ux%u fmt 0x%x), depth tex %u; viewport %dx%d: "
-             "%u draws (%u mesh; %lu skipped), %u clears, %u dispatches, %u copies%s%s",
+             "%u draws (%u mesh; %lu skipped), %u clears, %u dispatches, %u copies%s%s%s",
              qi + 1, p->ncolor, p->tex, p->w, p->h, p->fmt, p->depth, p->vw, p->vh, p->draws,
              p->mesh, (unsigned long)(q->skipped_draws - p->skipped0), p->clears, p->dispatches,
-             p->copies, over, dss);
+             p->copies, over, dss, cnd);
 }
 
 /* Adds the ids of the first n handles to a pass's list of 4 (no repeats). */
@@ -12116,7 +12190,8 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
                        0,
                        0,
                        {0},
-                       false};
+                       false,
+                       0};
         p->pt0 = pt_mark(q->cb);
         for (uint32_t i = 0; i < r->ncolor && i < 8; i++) {
             p->color[i] = r->color[i];
@@ -12130,7 +12205,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     if (!p->open) {
         /* Work before the frame's first bind: a pass without targets. */
         *p = (PassSum){true, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, q->skipped_draws, {{0}}, {0}, 0,
-                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0, 0, {0}, false};
+                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0, 0, {0}, false, 0};
         p->pt0 = pt_mark(q->cb);
     }
     switch (op) {
@@ -12154,6 +12229,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         }
         p->draws++;
         p->mesh += op == OP_MESH_DRAW;
+        p->cond += q->rs.render_cond != 0;
         if (p->tw && p->th) {
             /* A viewport larger than the targets is clipped, not scaled:
                what it draws lands bigger and offset. */
@@ -12172,6 +12248,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_CLEAR_DS:
     case OP_CLEAR_TEX:
         p->clears++;
+        p->cond += q->rs.render_cond != 0;
         break;
     case OP_DISPATCH:
     case OP_DISPATCH_INDIRECT:
@@ -12215,9 +12292,10 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         uint32_t bits; /* o2n_vsnprintf has no %f */
         memcpy(&bits, &r->depth, 4);
         O2N_INFO("NVN pass clear q%u pass %lu: depth bits 0x%08x (%s), stencil %u (mask 0x%x); "
-                 "depth tex %u",
+                 "depth tex %u%s",
                  qi + 1, (unsigned long)g_pass_count, bits, r->depth_mask ? "written" : "kept",
-                 r->stencil & 0xFF, r->stencil_mask & 0xFF, p->depth);
+                 r->stencil & 0xFF, r->stencil_mask & 0xFF, p->depth,
+                 q->rs.render_cond ? "; under conditional rendering" : "");
     }
 }
 
@@ -13522,10 +13600,14 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
         uint64_t a = r->indirect + (uint64_t)i * stride;
         if (idx) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
+        }
+        bool rc = rc_begin(q);
+        if (idx) {
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, a);
         } else {
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, a);
         }
+        rc_end(q, rc);
         list_ents(q, LIST_ENTS_DRAW_INDIRECT);
     }
 }
@@ -13981,8 +14063,19 @@ static void state_op(NvnQueueHost *q, const RecWords *r)
         break;
     }
     case ST_RENDER_ENABLE:
+        rc_off(q);
         rs->render_off = w1 == 0;
         break;
+    case ST_RENDER_COND: {
+        uint64_t a = r->n > 3 ? (uint64_t)r->words[2] | (uint64_t)r->words[3] << 32 : 0;
+        if (!a || w1 > 1) {
+            ONCE("NVN: SetRenderEnableConditional mode %u, counters 0x%lx: left out", w1,
+                 (unsigned long)a);
+            break;
+        }
+        rc_set(q, w1, a);
+        break;
+    }
     case ST_COMPUTE_ENABLE:
         rs->compute_off = w1 == 0;
         break;
@@ -15200,7 +15293,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (cs_repeat(rs, v, 7)) {
             break;
         }
+        bool rc = rc_begin(q);
         dkCmdBufClearColor(cb, r->index, r->mask & 0xF, r->rgba);
+        rc_end(q, rc);
         break;
     }
     case OP_CLEAR_DS: {
@@ -15212,8 +15307,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (cs_repeat(rs, v, 5)) {
             break;
         }
+        bool rc = rc_begin(q);
         dkCmdBufClearDepthStencil(cb, r->depth_mask != 0, r->depth, (uint8_t)r->stencil_mask,
                                   (uint8_t)r->stencil);
+        rc_end(q, rc);
         break;
     }
     case OP_PROGRAM:
@@ -15410,8 +15507,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             c0_base_instance(cb, rs, r->base_instance);
+            bool rc = rc_begin(q);
             dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
                          r->base_instance);
+            rc_end(q, rc);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -15475,8 +15574,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)ftype, fib);
             c0_base_instance(cb, rs, r->base_instance);
+            bool rc = rc_begin(q);
             dkCmdBufDrawIndexed(cb, (DkPrimitive)r->prim, r->count, r->instances, 0,
                                 r->base_vertex, r->base_instance);
+            rc_end(q, rc);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -15491,7 +15592,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW_INDIRECT: {
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
+            bool rc = rc_begin(q);
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            rc_end(q, rc);
             list_ents(q, LIST_ENTS_DRAW_INDIRECT);
         }
         break;
@@ -15503,7 +15606,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
+            bool rc = rc_begin(q);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            rc_end(q, rc);
             list_ents(q, LIST_ENTS_DRAW_INDIRECT);
         }
         break;
@@ -16088,6 +16193,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     }
     ds_mark(q, O2N_DT_NONE, DS_END);
     q->rs.unshown = 0;
+    rc_off(q);
     cs_submit_edge();
     ring_submit(q);
     if (q->submits <= 3 || (q->submits & (q->submits - 1)) == 0) {

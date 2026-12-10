@@ -610,8 +610,14 @@ Result __wrap_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u3
    game queue is made (g_gpfifo_want), the call asks for GPFIFO_GAME first
    and halves down to libnx's size if the driver refuses. A submission
    stays at most 2040 entries (libnx's own array); only the room in the
-   ring grows. */
-#define GPFIFO_GAME 0x2000u
+   ring grows.
+   EVT115 overflowed 8192 entries the same way: once every shader was in
+   the pack, the frame behind the same kind of wait (event 0x589d30000,
+   present 756) held more than 425 task-fed mesh draws, and the dropped
+   submission led to the same crash. The ring is now 32768 entries (8 bytes
+   each: 192 KiB more a queue of the GPU driver's memory, outside the
+   game's heap). */
+#define GPFIFO_GAME 0x8000u
 static uint32_t g_gpfifo_want, g_gpfifo_made;
 static Result g_gpfifo_rc; /* the driver's answer to the first larger ring it refused */
 

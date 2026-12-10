@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT115, version `0.1.65-evt115`.
+commits are named after it. The latest is EVT116, version `0.1.66-evt116`.
 
 ### Where it stands (2026-12-10)
 
@@ -91,6 +91,12 @@ commits are named after it. The latest is EVT115, version `0.1.65-evt115`.
   `diagnostics = on`. EVT115 writes the same pack with its graphics
   scratch held at 0xe000 (`o2n_shpack.py --gfx-scratch-max`). The runtime
   refuses those six shaders at load, and the game has not asked for them.
+- EVT115 booted and ran to frame 756, with the picture still black. Then
+  it hung and crashed the way EVT109 to EVT111 did. Queue 1 waited for an
+  event that the game sets from the CPU after it submits the frame. With
+  every shader in the pack, the work behind that wait (more than 425
+  mesh draws with task shaders) overflowed the 8192-entry ring. EVT116
+  asks for 32768 entries.
 
 ### What it took
 

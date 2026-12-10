@@ -48,7 +48,9 @@ Binding rules (resource file -> pack):
             reads, stored as it is. The runtime maps it: banks 3 and up are
             the game's uniform buffer slots (bank - 3), bank 1 the shader's
             own constants (the c1 segment of its code), bank 0 the driver's,
-            bank 2 its texture handle tables.
+            bank 2 its texture handle tables, bank 24 the NVN2 push
+            constants (stored since EVT117: dropped before, and the
+            upscaling passes of Ocarina of Time read no constants).
   sbufs     {binding, slot, cb_slot, cb_offset}: the translator's slot only
             numbers a shader's storage buffers in order of first use; the
             game's slot is where the buffer's descriptor (16 bytes) is in
@@ -144,14 +146,17 @@ def slot_of(handle, base, limit):
 
 # Uniform pairs name the hardware constant bank (include/o2n/nvn_pack.h): 0 the
 # driver's, 1 the shader's own constants, 2 the driver's texture handle tables,
-# 3 + s the game's uniform slot s < 16.
+# 3 + s the game's uniform slot s < 16, and 24 the NVN2 push constants
+# (O2N_PACK_CBUF_PUSH: the translator maps a compute shader's push words there).
 CBUF_BANKS = 3 + 16
+CBUF_PUSH = 24
 
 
 def buffers(lst):
     """The {binding, bank} pairs the runtime can bind, and how many it cannot."""
     ok = [(c["binding"], c["slot"]) for c in lst
-          if 0 <= c.get("binding", -1) < MAX_BUF and 0 <= c.get("slot", -1) < CBUF_BANKS]
+          if 0 <= c.get("binding", -1) < MAX_BUF and
+          (0 <= c.get("slot", -1) < CBUF_BANKS or c.get("slot") == CBUF_PUSH)]
     return ok, len(lst) - len(ok)
 
 

@@ -98,8 +98,17 @@ enum {
     OP_SEP_TEXTURE, /* nvnCommandBufferBindSeparateTexture(s): RecHandle */
     OP_SEP_SAMPLER, /* nvnCommandBufferBindSeparateSampler(s): RecHandle */
     OP_MESH_DRAW,   /* NVN2 nvnCommandBufferDrawMeshTasks{,Indirect}: RecMeshDraw */
+    OP_PUSH_CS,     /* NVN2 nvnCommandBufferPushComputeConstants: RecPush */
     OP_COUNT
 };
+
+/* NVN2 push constants (nvnCommandBufferPushComputeConstants): blocks of
+   NVN_PUSH_BLOCK bytes, which translated compute shaders read as constant
+   bank 24 (include/o2n/nvn_pack.h O2N_PACK_CBUF_PUSH): block 0 the push
+   constants, block 1 the buffer entries and handles. */
+#define NVN_PUSH_BLOCK 0x100u
+#define NVN_PUSH_CS_BLOCKS 2u
+#define NVN_PUSH_CS_SIZE (NVN_PUSH_BLOCK * NVN_PUSH_CS_BLOCKS)
 
 /* gpu_timestamps (O2N_TS_*), for nvnDeviceGetTimestampInNanoseconds. */
 uint32_t o2n_nvn_ts_mode(void);
@@ -208,6 +217,11 @@ typedef struct {
     uint32_t ubo_size, off, size, reserved;
     uint8_t data[];
 } RecUpdateUbo;
+
+typedef struct {
+    uint32_t block, off, size, reserved; /* bytes [off, off + size) of push block `block` */
+    uint8_t data[];
+} RecPush;
 
 typedef struct {
     RecTarget src, dst;
@@ -651,6 +665,9 @@ typedef struct {
        so far put in it: each stage's storage buffer table (valid when
        c0_valid) and the vertex stage's base instance. */
     uint64_t c0_gpu;
+    /* The compute push blocks as the commands recorded so far left them
+       (OP_PUSH_CS; nvn_dk.c push_cs_stage binds them as bank 24). */
+    uint8_t push_cs[NVN_PUSH_CS_SIZE];
     uint32_t c0_rows[DkStage_MaxGraphics][16][4];
     uint8_t c0_valid[DkStage_MaxGraphics];
     uint32_t c0_base_instance;

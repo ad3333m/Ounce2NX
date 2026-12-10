@@ -5986,6 +5986,35 @@ static void nvnCommandBufferUpdateUniformBuffer(O2nNvnCmd *c, uint64_t ubo, size
     }
 }
 
+/* NVN2 compute push constants, ordered with the dispatches around them: the
+   replay keeps the queue's push blocks and binds them as constant bank 24 to
+   the compute shaders that read it (nvn_dk.c push_cs_stage). The prototype
+   is read from the game's calls: Ocarina of Time pushes its upscaling
+   passes' 0x74 bytes as (cmd, 0, 0, 0x74, data) (main+0x14e40bc), the second
+   argument 32 bits wide, the third 64. They are taken as the push block and
+   the byte offset in it. Before EVT117 this was a stub, and the four
+   dispatches of that pass wrote nothing: the gameplay picture was black. */
+static void nvnCommandBufferPushComputeConstants(O2nNvnCmd *c, uint32_t block, uint64_t off,
+                                                 uint64_t n, const void *data)
+{
+    if (!data || !n || block >= NVN_PUSH_CS_BLOCKS || off > NVN_PUSH_BLOCK ||
+        n > NVN_PUSH_BLOCK - off) {
+        ONCE("NVN: compute push constants outside the push blocks (block %u, offset 0x%lx, "
+             "0x%lx bytes); skipped",
+             block, (unsigned long)off, (unsigned long)n);
+        return;
+    }
+    RecPush *r = o2n_nvn_cmd_put(c, OP_PUSH_CS, sizeof(RecPush) + (uint32_t)n);
+    if (!r) {
+        return;
+    }
+    r->block = block;
+    r->off = (uint32_t)off;
+    r->size = (uint32_t)n;
+    r->reserved = 0;
+    o2n_memcpy(r->data, data, (size_t)n);
+}
+
 static void resolve(O2nNvnCmd *c, const NvnTex *s, const NvnView *sv, const NvnTex *d,
                     const NvnView *dv)
 {
@@ -7179,7 +7208,6 @@ S2(nvnCommandBufferMultiDrawMeshTasks3DIndirectCount, S2_MESH)
 S2(nvnCommandBufferMultiDrawMeshTasksIndirect, S2_MESH)
 S2(nvnCommandBufferMultiDrawMeshTasksIndirectCount, S2_MESH)
 S2(nvnCommandBufferOverrideSubtileSize, S2_DTM)
-S2(nvnCommandBufferPushComputeConstants, S2_S2U)
 S2(nvnCommandBufferPushComputeConstantsDeferred, S2_S2U)
 S2(nvnCommandBufferPushGraphicsConstants, S2_S2U)
 S2(nvnCommandBufferPushGraphicsConstantsDeferred, S2_S2U)

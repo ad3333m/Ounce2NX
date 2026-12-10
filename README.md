@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT116, version `0.1.66-evt116`.
+commits are named after it. The latest is EVT117, version `0.1.67-evt117`.
 
 ### Where it stands (2026-12-10)
 
@@ -97,6 +97,19 @@ commits are named after it. The latest is EVT116, version `0.1.66-evt116`.
   every shader in the pack, the work behind that wait (more than 425
   mesh draws with task shaders) overflowed the 8192-entry ring. EVT116
   asks for 32768 entries.
+- EVT116 ran to frame 1954 with no hang and no refused submission, at
+  about 10 frames a second. The title and menus show, but gameplay is
+  still black. All four dispatches of the upscale pass now run with their
+  real shaders, yet the images they write stay zero. Those shaders read
+  their sizes and scales from constant bank 24, which holds the NVN2 push
+  constants. The game pushes 0x74 bytes before the pass with
+  `nvnCommandBufferPushComputeConstants`, which was a stub. The shader pack
+  also dropped bank 24 from every shader that reads it (63 of them).
+  EVT117 records the pushed bytes, binds them as bank 24 to the compute
+  shaders that read it, and ships those 63 entries as a fix pack over
+  EVT115's pack.
+- The scene itself is also thin: only 11 mesh draws reach its 960x540
+  target, and its depth is never written. That comes next.
 
 ### What it took
 

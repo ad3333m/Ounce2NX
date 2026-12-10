@@ -2380,6 +2380,14 @@ static uint64_t g_c0_groups_sent, g_c0_groups_copied;
 static DkGpuAddr g_c2_cs_slot; /* the ring slot holding g_c2_cs_words, 0 none */
 static uint32_t g_c2_cs_words[O2N_PACK_C2_END / 4];
 
+/* Bank 24 (nvn_pack.h O2N_PACK_CBUF_PUSH) for compute shaders: the push
+   blocks the game filled with nvnCommandBufferPushComputeConstants (the
+   replay's NvnReplayState push_cs), in a slot of the compute ring written
+   anew when they differ from the last slot's, as bank 2's. */
+static DkGpuAddr g_push_cs_slot; /* the ring slot holding g_push_cs_bytes, 0 none */
+static uint8_t g_push_cs_bytes[NVN_PUSH_CS_SIZE];
+static uint64_t g_push_cs_slots;
+
 /* Space for a compute constant block in the ring. When the ring comes
    round, no bank keeps using a slot it wrote before: each writes its next
    block anew, so a slot is not written again until the ring has come round
@@ -2390,6 +2398,7 @@ static uint32_t cs_ring_take(uint32_t size)
         g_c0_ring_off = 0;
         g_c0_cs_slot = 0;
         g_c2_cs_slot = 0;
+        g_push_cs_slot = 0;
     }
     uint32_t off = g_c0_ring_off;
     g_c0_ring_off += size;
@@ -2471,6 +2480,25 @@ static DkBufExtents c2_stage(DkCmdBuf cb, NvnReplayState *rs, uint32_t st, uint3
         rs->c2_lo[ns] = rs->c2_hi[ns] = 0;
     }
     return (DkBufExtents){base, C2_SIZE};
+}
+
+/* The bank 24 extents for a compute shader: the queue's push blocks in a
+   compute ring slot; {0, 0} if there is no ring. */
+static DkBufExtents push_cs_stage(DkCmdBuf cb, const NvnReplayState *rs)
+{
+    if (!g_c0_ring) {
+        return (DkBufExtents){0, 0};
+    }
+    if (!g_push_cs_slot || memcmp(rs->push_cs, g_push_cs_bytes, NVN_PUSH_CS_SIZE)) {
+        uint32_t off = cs_ring_take(NVN_PUSH_CS_SIZE);
+        memcpy((uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) + off, rs->push_cs, NVN_PUSH_CS_SIZE);
+        g_push_cs_slot = dkMemBlockGetGpuAddr(g_c0_ring) + off;
+        /* The slot may have been read before the ring came round. */
+        dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
+        memcpy(g_push_cs_bytes, rs->push_cs, NVN_PUSH_CS_SIZE);
+        g_push_cs_slots++;
+    }
+    return (DkBufExtents){g_push_cs_slot, NVN_PUSH_CS_SIZE};
 }
 
 /* The bank 0 extents for a stage that reads it, its table brought up to date
@@ -7274,6 +7302,9 @@ static bool emit_shader(DkCmdBuf cb, NvnReplayState *rs, NvnShader *s, uint32_t 
                 e = c0_stage(cb, rs, st, ns);
             } else if (bank == O2N_PACK_CBUF_C2) {
                 e = c2_stage(cb, rs, st, ns);
+            } else if (bank == O2N_PACK_CBUF_PUSH && st == DkStage_Compute && !s->mesh &&
+                       !s->task) {
+                e = push_cs_stage(cb, rs);
             }
             if (e.addr && e.size) {
                 bind_ubo(cb, want, st, s->cbuf[k].binding, e);
@@ -7283,8 +7314,9 @@ static bool emit_shader(DkCmdBuf cb, NvnReplayState *rs, NvnShader *s, uint32_t 
                          (unsigned long)s->key, s->dk_stage, bank,
                          bank == O2N_PACK_CBUF_OWN  ? "its own constants were not kept"
                          : bank == O2N_PACK_CBUF_C2 ? "the block for it failed"
-                                                    : "the game bound no uniform buffer at that "
-                                                      "slot (bank - 3)");
+                         : bank == O2N_PACK_CBUF_PUSH
+                             ? "push constants are kept for compute shaders only"
+                             : "the game bound no uniform buffer at that slot (bank - 3)");
             }
         }
         for (uint32_t k = 0; k < s->nsbuf; k++) {
@@ -9587,7 +9619,7 @@ static const char *const k_op_name[OP_COUNT] = {
     [OP_EVENT] = "event",                   [OP_CLEAR_BUF] = "clear buffer",
     [OP_MULTI_DRAW_COUNT] = "DRAW indirect count",
     [OP_SEP_TEXTURE] = "separate texture",  [OP_SEP_SAMPLER] = "separate sampler",
-    [OP_MESH_DRAW] = "DRAW mesh",
+    [OP_MESH_DRAW] = "DRAW mesh",           [OP_PUSH_CS] = "compute push constants",
 };
 
 /* The CPU address of a GPU address: a pool's whole block, or one of its
@@ -11013,6 +11045,7 @@ static bool fr_state_only(uint32_t op)
     case OP_DEPTH_RANGES:
     case OP_SCISSORS:
     case OP_UBO:
+    case OP_PUSH_CS:
     case OP_VBUF:
     case OP_VATTRIB:
     case OP_VSTREAM:
@@ -14569,6 +14602,22 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         break;
     }
+    case OP_PUSH_CS: {
+        const RecPush *r = pl;
+        if (size >= sizeof(*r) && r->size <= size - sizeof(*r) && r->block < NVN_PUSH_CS_BLOCKS &&
+            r->off <= NVN_PUSH_BLOCK && r->size <= NVN_PUSH_BLOCK - r->off) {
+            memcpy(rs->push_cs + r->block * NVN_PUSH_BLOCK + r->off, r->data, r->size);
+            rs->dirty |= NVN_DIRTY_COMPUTE;
+            static uint32_t noted;
+            if (noted < 2) {
+                noted++;
+                O2N_INFO("NVN: compute push constants (%u): 0x%x bytes at +0x%x of block %u, "
+                         "bound as constant bank 24 to the compute shaders that read it",
+                         noted, r->size, r->off, r->block);
+            }
+        }
+        break;
+    }
     case OP_TEXTURE:
     case OP_IMAGE: {
         const RecHandle *r = pl;
@@ -17700,6 +17749,10 @@ static void fp_pass_log(uint64_t n)
         O2N_INFO("frame pacing: compute bank 0 workgroup counts since the start: %lu new sets "
                  "(%lu copied from indirect dispatch buffers)",
                  (unsigned long)g_c0_groups_sent, (unsigned long)g_c0_groups_copied);
+    }
+    if (g_push_cs_slots) {
+        O2N_INFO("frame pacing: compute push constants (bank 24) since the start: %lu new sets",
+                 (unsigned long)g_push_cs_slots);
     }
     {
         /* Command memory holds the runtime's own records, which the service

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT118, version `0.1.68-evt118`.
+commits are named after it. The latest is EVT119, version `0.1.69-evt119`.
 
 ### Where it stands (2026-12-10)
 
@@ -122,6 +122,15 @@ commits are named after it. The latest is EVT118, version `0.1.68-evt118`.
   the GPU. It also reads back 48 mesh draws' counts against the room the
   runtime gives them, and runs the culling shader with counters at each
   of its exits (a fix pack entry).
+- EVT118 hung 25 presents into gameplay, before its measured frame. No
+  submission was refused and no GPU channel failed. Queue 1 had 20 ring
+  slices the GPU had not passed, and queue 2 had one. Then the graphics
+  service timed out and the game stopped. The trails that would say where
+  each queue stopped are logged only at a refused submission or a channel
+  failure. The only GPU change since EVT117 was the probed culling
+  shader. EVT119 drops it (the fix pack is EVT117's again). It also logs
+  the mesh, compute and event trails in the stall report, with the waits
+  of the list each queue stopped in, and measures at 30 presents in.
 
 ### What it took
 

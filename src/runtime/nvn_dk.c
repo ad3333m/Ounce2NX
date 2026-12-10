@@ -9342,16 +9342,17 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     if (g_mesh_draws == 1 && !g_pass_first && g_presents_seen > 300) {
         /* A game that never registers an image (Zelda) starts its 3D world
            with its first mesh draw: the pass summary and readback that come
-           300 and 1200 presents after the start run 60 and 960 presents
+           300 and 1200 presents after the start run 30 and 930 presents
            after this draw. Up to EVT117 they ran 5 presents after it, when
            the game's camera was still at (0, 1.5, 3) (its culling uniform
            buffer) and its GPU culling rightly drew nothing; EVT117 showed
            the 3D world later on and faulted the GPU 110 presents after it
-           (EVT81 ran out of memory 30 presents after it). With the
+           (EVT81 ran out of memory 30 presents after it). EVT118 set 60
+           and hung 25 presents after it. With the
            diagnostics setting off too, for those frames only (pass_frame):
            the setting's own boot self-tests stop Zelda at its start (EVT71d,
            EVT79). */
-        g_pass_first = g_presents_seen - 240;
+        g_pass_first = g_presents_seen - 270;
         g_pass_mesh = true;
         O2N_INFO("NVN: no image registered yet: the first mesh draw (present %lu) starts the pass "
                  "diagnostics; their readback is after present %lu",
@@ -19247,6 +19248,12 @@ uint32_t o2n_nvn_window_flush(void *ctx)
     return 0;
 }
 
+/* task_trail_log's k at a stall report. */
+#define TT_AT_STALL (UINT32_MAX - 1u)
+static void task_trail_log(uint32_t k);
+static const CtDispatch *ct_log(uint32_t qi);
+static void ev_stall_log(void);
+
 uint32_t o2n_nvn_health(void *ctx)
 {
     (void)ctx;
@@ -19319,6 +19326,18 @@ uint32_t o2n_nvn_health(void *ctx)
         }
         fp_stall_where();
         rb_stall_where();
+        /* EVT119: EVT118 hung 25 presents into gameplay with no refused
+           submission and no channel error, the only times these trails were
+           logged: where each queue stopped (the mesh draw, the dispatch) and
+           the event waits and sync waits of the list it stopped in, with
+           what their memory holds now. */
+        task_trail_log(TT_AT_STALL);
+        for (uint32_t i = 1; i < NVN_MAX_QUEUES; i++) {
+            if (g_nvn.queues[i].q && g_ct_n[i]) {
+                ct_log(i);
+            }
+        }
+        ev_stall_log();
     }
     gpu_error_report();
     return 0;
@@ -19727,6 +19746,8 @@ static void task_trail_log(uint32_t k)
     char when[48];
     if (k == UINT32_MAX) {
         snprintf(when, sizeof(when), "at the game's stop");
+    } else if (k == TT_AT_STALL) {
+        snprintf(when, sizeof(when), "at the stall report");
     } else if (k) {
         snprintf(when, sizeof(when), "at refused submission %u", k);
     } else {
@@ -19897,6 +19918,56 @@ static void ev_trail_log(void)
                 (unsigned long)(n - from), (unsigned long)n);
         for (uint64_t i = from; i < n; i++) {
             ev_line(qi, &g_ev[qi][i % EV_RING]);
+        }
+    }
+}
+
+/* At a stall report (EVT119): for each queue with sent lists the GPU has
+   not passed, the event operations and sync waits of the oldest of them,
+   the list the GPU stopped in. A queue waiting on another queue's signal,
+   or on a sync no one fences, shows as a wait whose memory or fence is not
+   met. */
+static void ev_stall_log(void)
+{
+    for (uint32_t qi = 0; qi < NVN_MAX_QUEUES; qi++) {
+        const QueueRing *r = &g_rings[qi];
+        if (!g_nvn.queues[qi].q || !r->seq) {
+            continue;
+        }
+        uint32_t behind = 0, unknown = 0, s = 0;
+        for (uint32_t age = 1; age < PROG_N && age <= r->seq; age++) {
+            const int p = list_passed(r, r->seq - age);
+            if (p == 1) {
+                break;
+            }
+            if (p == 0) {
+                behind++;
+                s = r->seq - age;
+            } else {
+                unknown++;
+            }
+        }
+        if (!behind) {
+            continue;
+        }
+        const uint64_t hi = r->list_rec[s % PROG_N];
+        const uint64_t lo = s ? r->list_rec[(s - 1) % PROG_N] + 1 : 1;
+        const uint64_t n = g_ev_n[qi], elo = n > EV_RING ? n - EV_RING : 0;
+        O2N_ERR("NVN: event trail q%u at the stall: %u sent lists the GPU has not passed (%u more "
+                "with no report); the oldest, list %u, holds records %lu-%lu and these event "
+                "operations and sync waits:",
+                qi + 1, behind, unknown, s, (unsigned long)lo, (unsigned long)hi);
+        uint32_t shown = 0;
+        for (uint64_t i = elo; i < n; i++) {
+            const EvEntry *e = &g_ev[qi][i % EV_RING];
+            if (e->rec >= lo && e->rec <= hi) {
+                ev_line(qi, e);
+                shown++;
+            }
+        }
+        if (!shown) {
+            O2N_ERR("NVN: event trail q%u:   none%s", qi + 1,
+                    n && g_ev[qi][elo % EV_RING].rec > lo ? " that the trail still holds" : "");
         }
     }
 }

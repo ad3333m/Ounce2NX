@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT111, version `0.1.61-evt111`.
+commits are named after it. The latest is EVT112, version `0.1.62-evt112`.
 
 ### Where it stands (2026-12-10)
 
@@ -50,10 +50,15 @@ commits are named after it. The latest is EVT111, version `0.1.61-evt111`.
   that the main queue signals each frame. The main queue had stopped too,
   before that frame's first mesh draw. The two queues may be waiting on
   each other.
-- Next: EVT111 logs, at the first refused submission, the event signals and
-  waits and the sync fences and waits of each queue around where it
-  stopped. Each comes with its state then: the value the event holds, and
-  whether the fence was signalled.
+- EVT111's event trail found the cause. At that frame, the main queue
+  waits for an event that the game sets from the CPU, after it has
+  submitted the frame. The frame's work behind that wait (about 120 mesh
+  draws with task shaders) did not fit in the GPU's command list ring of
+  2048 entries. The submission was refused, the game could not go on to
+  set the event, and after 3 s the rest of the submission was dropped. The
+  dropped commands then led to the crash.
+- EVT112 asks the GPU driver for a ring of 8192 entries for the game's
+  queues. If the driver refuses, it asks for 4096, then 2048.
 
 ### What it took
 

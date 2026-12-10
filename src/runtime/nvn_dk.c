@@ -597,6 +597,48 @@ Result __wrap_nvioctlChannel_KickoffPb(u32 fd, nvioctl_gpfifo_entry *entries, u3
     return rc;
 }
 
+/* The game's queues get a bigger command list ring (EVT112). EVT111's
+   event trail found the hang a few frames into gameplay (mesh draw #1633).
+   At that frame queue 1 waits for an event to reach 1 (0x589210000, in a
+   4 KiB CPU-uncached pool), which no GPU queue signals: the game sets it
+   from the CPU once it has submitted the frame. The frame's work behind
+   that wait (about 120 task-fed mesh draws, about 9 entries each) did not
+   fit in the 2048 entries libnx asks the driver for. The submission was
+   refused, tried again for 3 s while nothing could drain the ring, and
+   the rest of it dropped; queue 2 waited on queue 1 behind it. libnx's
+   nvGpuChannelCreate asks for GPFIFO_QUEUE_SIZE (0x800) entries. While a
+   game queue is made (g_gpfifo_want), the call asks for GPFIFO_GAME first
+   and halves down to libnx's size if the driver refuses. A submission
+   stays at most 2040 entries (libnx's own array); only the room in the
+   ring grows. */
+#define GPFIFO_GAME 0x2000u
+static uint32_t g_gpfifo_want, g_gpfifo_made;
+static Result g_gpfifo_rc; /* the driver's answer to the first larger ring it refused */
+
+Result __real_nvioctlChannel_AllocGpfifoEx2(u32 fd, u32 num_entries, u32 flags, u32 unk0,
+                                            u32 unk1, u32 unk2, u32 unk3,
+                                            nvioctl_fence *fence_out);
+Result __wrap_nvioctlChannel_AllocGpfifoEx2(u32 fd, u32 num_entries, u32 flags, u32 unk0,
+                                            u32 unk1, u32 unk2, u32 unk3,
+                                            nvioctl_fence *fence_out)
+{
+    g_gpfifo_rc = 0;
+    for (u32 n = g_gpfifo_want; n > num_entries; n >>= 1) {
+        Result rc =
+            __real_nvioctlChannel_AllocGpfifoEx2(fd, n, flags, unk0, unk1, unk2, unk3, fence_out);
+        if (R_SUCCEEDED(rc)) {
+            g_gpfifo_made = n;
+            return rc;
+        }
+        if (!g_gpfifo_rc) {
+            g_gpfifo_rc = rc;
+        }
+    }
+    g_gpfifo_made = num_entries;
+    return __real_nvioctlChannel_AllocGpfifoEx2(fd, num_entries, flags, unk0, unk1, unk2, unk3,
+                                                fence_out);
+}
+
 static void guard_log(const char *what)
 {
     if (g_guard_expected) {
@@ -6035,7 +6077,12 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     qm.perWarpScratchMemorySize = scratch;
     qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
     qm.flushThreshold = qm.commandMemorySize;
+    uint32_t nv0[4] = {0}, nv1[4] = {0}, nv_err = 0;
+    const bool nv_ok = o2n_nv_status(nv0, &nv_err) == 0;
+    g_gpfifo_want = GPFIFO_GAME; /* the channel's command list ring (EVT112) */
+    g_gpfifo_made = 0;
     q->q = q->cb ? dkQueueCreate(&qm) : NULL;
+    g_gpfifo_want = 0;
     q->scratch = q->q ? scratch : 0;
     q->main = q->q && !main_taken;
     if (q->q) {
@@ -6044,6 +6091,21 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
                  slot, scratch, (unsigned long)(((uint64_t)scratch * sms * warps) >> 10),
                  r->nslices * RING_SLICE >> 10,
                  main_taken ? "; the first queue has scratch for every shader" : "");
+        if (nv_ok && o2n_nv_status(nv1, &nv_err) == 0) {
+            O2N_INFO("NVN: deko3d queue %u: its GPU command list ring holds %u entries (asked "
+                     "for %u; %s); GPU driver memory free %u -> %u KiB",
+                     slot, g_gpfifo_made, GPFIFO_GAME,
+                     g_gpfifo_rc ? "the driver refused larger ones" : "granted", nv0[0], nv1[0]);
+        } else {
+            O2N_INFO("NVN: deko3d queue %u: its GPU command list ring holds %u entries (asked "
+                     "for %u)",
+                     slot, g_gpfifo_made, GPFIFO_GAME);
+        }
+        if (g_gpfifo_rc) {
+            O2N_ERR("NVN: deko3d queue %u: the GPU driver refused a command list ring of more "
+                    "than %u entries (0x%x)",
+                    slot, g_gpfifo_made, g_gpfifo_rc);
+        }
     }
     if (!q->q) {
         O2N_ERR("NVN: deko3d queue %u: failed", slot);

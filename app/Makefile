@@ -31,9 +31,10 @@ APP_TITLE   := Ounce2NX game runtime
 # The GPU command submission ioctl is wrapped to keep the driver's result of
 # a refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
-# for the GPU fault report (nvn_dk.c).
+# for the GPU fault report (nvn_dk.c). The GPU channel's command list ring
+# allocation is wrapped so the game's queues get a bigger ring (nvn_dk.c).
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
-                 -Wl,--wrap=dkMemBlockDestroy
+                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.

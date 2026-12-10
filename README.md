@@ -20,26 +20,33 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT106, version `0.1.56-evt106`.
+commits are named after it. The latest is EVT110, version `0.1.60-evt110`.
 
-### Where it stands (2026-12-09)
+### Where it stands (2026-12-10)
 
 - The game boots to its title menu, and its movies play.
 - For a new save, the intro movie plays in full, with HD Rumble.
-- **It is stuck where gameplay starts.** After the new save's intro, and
-  when an existing save loads, the game stops on its first frames of
-  gameplay.
-- Both stops are the same GPU write fault on the game's compute queue. The
-  compute shader `a039399e6336de1b` writes at an address near 46 GiB
-  (`0xb8a920000`, `0xbbd5f0000`) that no GPU memory backs. The shader reads
-  and writes memory through the runtime's raw-memory table. In the new-save
-  run it was the first compute dispatch of gameplay. EVT106 runs that
-  queue's compute work one dispatch at a time between GPU timestamps, and it
-  named this shader in both runs. The faults in EVT103 and EVT105 were at
-  the same kind of address.
-- Next (EVT107, planned): when the fault comes, find the row of the
-  raw-memory table that points at the faulted page. Also check each table
-  the runtime builds for rows that point outside GPU memory.
+- **Gameplay starts.** Through EVT108, the game stopped on its first frames
+  of gameplay, after the new save's intro and when an existing save loaded.
+  Since EVT109 it gets past that point, with no GPU fault.
+- That stop was a GPU write fault on the game's compute queue, from compute
+  shader `a039399e6336de1b`, near 46 GiB. The cause was in the shader
+  compiler (uam), not in the raw-memory table. Its lowering of atomics had
+  no case for global memory, so a raw global atomic was treated as a
+  storage-buffer access. That added buffer 0's address, the raw-memory
+  table, to the atomic's own address. EVT107 checked the table and EVT108
+  checked the addresses the shader computed; the fault address minus the
+  table's address was the same game buffer address in both. The fix is in
+  `tools/shaders/uam/o2n-uam.patch`. Two shaders of the fix pack use raw
+  atomics, and EVT109 ships them rebuilt.
+- **It now hangs a few frames into gameplay**, at the same point in both
+  runs (mesh draw #1633). No GPU channel reports an error. The driver's
+  submissions time out, and the game's compute queue has lists the GPU has
+  not finished. Then presenting stops, and the game crashes on a null
+  pointer.
+- Next: EVT110 logs the compute trail when a submission is refused. That is
+  the dispatch the GPU started and did not end, with the group counts each
+  indirect dispatch read.
 
 ### What it took
 

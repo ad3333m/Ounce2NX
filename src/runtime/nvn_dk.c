@@ -8886,8 +8886,21 @@ static uint8_t g_ct_state; /* 0 not made yet, 1 ready, 2 failed */
 static uint64_t g_ct_n[NVN_MAX_QUEUES];
 static CtDispatch g_ct_d[NVN_MAX_QUEUES][CT_SLOTS];
 static bool g_ct_logged[NVN_MAX_QUEUES];
-#define CT_BYTES ((NVN_MAX_QUEUES * CT_SLOTS * 2 * sizeof(TtMark) + DK_MEMBLOCK_ALIGNMENT - 1) & \
-                  ~(size_t)(DK_MEMBLOCK_ALIGNMENT - 1))
+/* EVT110: after the timestamps, 16 bytes a slot: the grid size an indirect
+   dispatch read, copied by the GPU just before the dispatch (CT_GRID_NONE
+   until then). EVT109 hung with queue 2 behind, past the dispatches whose raw
+   atomics now count in the game's buffers. */
+#define CT_GRID_AT ((size_t)NVN_MAX_QUEUES * CT_SLOTS * 2 * sizeof(TtMark))
+#define CT_GRID_BYTES 16u
+#define CT_GRID_NONE 0xEEEEEEEEu
+#define CT_BYTES ((CT_GRID_AT + (size_t)NVN_MAX_QUEUES * CT_SLOTS * CT_GRID_BYTES + \
+                   DK_MEMBLOCK_ALIGNMENT - 1) & ~(size_t)(DK_MEMBLOCK_ALIGNMENT - 1))
+
+static volatile uint32_t *ct_grid(uint32_t qi, uint32_t d)
+{
+    return (volatile uint32_t *)((volatile uint8_t *)g_ct_cpu + CT_GRID_AT +
+                                 ((size_t)qi * CT_SLOTS + d) * CT_GRID_BYTES);
+}
 
 /* Before a dispatch of shader `key` on queue q (groups, or the GPU address
    of its indirect grid size): its trail slot, CT_SLOTS when it is not
@@ -8936,6 +8949,17 @@ static uint32_t ct_start(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint3
     c->present = (uint32_t)g_presents_seen;
     c->raw = raw;
     c->map = raw ? gmem_current_map(cb) : 0; /* flush_bindings bound it just before */
+    volatile uint32_t *grid = ct_grid(qi, d);
+    grid[0] = grid[1] = grid[2] = CT_GRID_NONE;
+    grid[3] = 0;
+    if (ind) {
+        /* The barrier ct_end put after the dispatch before waited for it, as
+           the game's own barrier before this one does (mrb_disp copies the
+           same way). */
+        dkCmdBufCopyBuffer(cb, ind,
+                           g_ct_gpu + CT_GRID_AT + ((DkGpuAddr)qi * CT_SLOTS + d) * CT_GRID_BYTES,
+                           12);
+    }
     dkCmdBufReportCounter(cb, DkCounter_Timestamp,
                           g_ct_gpu + ((DkGpuAddr)qi * CT_SLOTS + d) * 2 * sizeof(TtMark));
     return d;
@@ -19273,6 +19297,8 @@ static void task_trail_log(uint32_t k)
    (guard_log; EVT96 to EVT98: result 0xd5c with deko3d seeing no channel
    error): what each queue's GPU channel recorded, read whether or not
    deko3d flagged it, and the task trail. Service thread. */
+static const CtDispatch *ct_log(uint32_t qi);
+
 static void gpu_refused_report(uint32_t k)
 {
     static const char *const k_type[5] = {"none", "page fault", "method error", "type 3",
@@ -19301,6 +19327,18 @@ static void gpu_refused_report(uint32_t k)
         }
     }
     task_trail_log(k);
+    /* EVT110: both EVT109 runs hung there with no channel error: the
+       submissions timed out, and at the stall report queue 2 (the game's
+       compute queue) had lists the GPU had not passed. The compute trails
+       then, once a queue: the dispatch the GPU started and did not end, or
+       the one it did not start, and the grid sizes indirect ones read. */
+    if (k == 1) {
+        for (uint32_t i = 1; i < NVN_MAX_QUEUES; i++) {
+            if (g_nvn.queues[i].q && g_ct_n[i]) {
+                ct_log(i);
+            }
+        }
+    }
 }
 
 static void gpu_error_report(void)
@@ -19379,9 +19417,17 @@ static void ct_line(uint32_t qi, uint64_t s, const char *what)
     const CtDispatch *c = &g_ct_d[qi][d];
     const volatile TtMark *m = g_ct_cpu + ((size_t)qi * CT_SLOTS + d) * 2;
     const uint64_t t0 = m[0].ts, t1 = m[1].ts;
-    char grid[48];
+    char grid[96];
     if (c->ind) {
-        snprintf(grid, sizeof(grid), "groups indirect at 0x%lx", (unsigned long)c->ind);
+        const volatile uint32_t *g = ct_grid(qi, d);
+        const uint32_t gx = g[0], gy = g[1], gz = g[2];
+        if (gx == CT_GRID_NONE && gy == CT_GRID_NONE && gz == CT_GRID_NONE) {
+            snprintf(grid, sizeof(grid), "groups indirect at 0x%lx (the GPU did not copy them)",
+                     (unsigned long)c->ind);
+        } else {
+            snprintf(grid, sizeof(grid), "groups indirect at 0x%lx: the GPU read %u %u %u",
+                     (unsigned long)c->ind, gx, gy, gz);
+        }
     } else {
         snprintf(grid, sizeof(grid), "groups %u %u %u", c->groups[0], c->groups[1], c->groups[2]);
     }
@@ -19403,9 +19449,10 @@ static void ct_line(uint32_t qi, uint64_t s, const char *what)
     }
 }
 
-/* Queue qi's channel has failed: the last dispatches its compute trail
-   holds, and the one the GPU started and did not end, with the records up to
-   it. Once a queue. Returns that dispatch, or NULL when none started and did
+/* Queue qi's channel has failed, or the GPU driver refused a submission
+   (gpu_refused_report): the last dispatches its compute trail holds, and the
+   one the GPU started and did not end, with the records up to it. Once a
+   queue. Returns that dispatch, or NULL when none started and did
    not end (or the trail was logged before). */
 static const CtDispatch *ct_log(uint32_t qi)
 {

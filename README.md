@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT123, version `0.1.73-evt123`.
+commits are named after it. The latest is EVT124, version `0.1.74-evt124`.
 
 ### Where it stands (2026-12-10)
 
@@ -186,6 +186,23 @@ commits are named after it. The latest is EVT123, version `0.1.73-evt123`.
   mesh draws: the longest draws, the longest gaps between draws (with the
   game's records between), and whether the GPU writes more marks in the
   half second after.
+- EVT123 did not stop. It played to frame 2583, with the 3D world in the
+  right colours. The resize takes 1 ms of GPU time a frame (the network
+  upscaler took 31 ms). Two problems remain:
+  - Up to frame 2480 frames took about 107 ms, almost all of it GPU
+    time: queue 1's passes take 69 ms, the emulated mesh draws 37 ms of
+    that (26 ms in the mesh shaders), and queue 2's compute 17 ms.
+  - From frame 2481 the raw-address table needed 8197 ranges, past the
+    8191 rows the shaders' lookup holds. From then on every raw-memory
+    draw and dispatch was skipped, and each one walked every pool again
+    to rebuild a table that could not fit. That took the replay from
+    13.5 to 128 ms a frame: 186 ms frames, with the GPU idle 58 ms of
+    each.
+
+  EVT124 builds the table without the pieces that send pools' CPU
+  addresses when the whole table does not fit. The game's raw-memory
+  shaders use GPU addresses. An address that no row holds is only
+  skipped, never sent elsewhere.
 
 ### What it took
 

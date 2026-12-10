@@ -6844,6 +6844,11 @@ static uint32_t *g_gmem_words;
    the last build's words (or its failure) stand, so a draw no longer
    rebuilds the whole table (EVT56; 8000 ranges took ~0.5 s a frame). */
 static O2nGmemList g_gmem_list, g_gmem_prev;
+/* The pieces without the pools' CPU addresses, for a table that does not fit
+   whole (EVT124), and whether the last build left them out. */
+static O2nGmemList g_gmem_alt;
+static bool g_gmem_no_cpu;
+static uint32_t g_gmem_mode_lines;
 static bool g_gmem_prev_valid, g_gmem_prev_ok;
 static uint32_t g_gmem_prev_n_words;
 static void *g_gmem_scratch;
@@ -6898,7 +6903,10 @@ static void gmem_piece_check(uint32_t slot, const char *kind, uint64_t lo, uint6
             (unsigned long)bg, (unsigned long)be, (unsigned long)submits_all());
 }
 
-static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot, uint32_t *tex)
+/* cpu: with the pieces that send the pool's CPU addresses to its blocks
+   (gmem_table leaves them out when the whole table does not fit). */
+static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot, uint32_t *tex,
+                          bool cpu)
 {
     if (!h->used) {
         return true;
@@ -6915,7 +6923,8 @@ static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot,
         if (!o2n_gmem_list_add(map, h->gpu, h->size, h->gpu)) {
             return false;
         }
-        if (h->cpu && !o2n_gmem_list_add(map, (uint64_t)(uintptr_t)h->cpu, h->size, h->gpu)) {
+        if (cpu && h->cpu &&
+            !o2n_gmem_list_add(map, (uint64_t)(uintptr_t)h->cpu, h->size, h->gpu)) {
             return false;
         }
     }
@@ -6932,7 +6941,8 @@ static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot,
         if (!o2n_gmem_list_add(map, r->gpu, size, r->gpu)) {
             return false;
         }
-        if (h->cpu && !o2n_gmem_list_add(map, (uint64_t)(uintptr_t)h->cpu + r->lo, size, r->gpu)) {
+        if (cpu && h->cpu &&
+            !o2n_gmem_list_add(map, (uint64_t)(uintptr_t)h->cpu + r->lo, size, r->gpu)) {
             return false;
         }
         if ((h->flags & NVN_POOL_SHADER_CODE) &&
@@ -7123,7 +7133,7 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
     g_gmem_list.n = 0;
     uint32_t tex = 0;
     for (uint32_t slot = 1, top = nvn_pools_top(); slot <= top; slot++) {
-        if (!gmem_add_pool(&g_gmem_list, &g_nvn.pools[slot - 1], slot, &tex)) {
+        if (!gmem_add_pool(&g_gmem_list, &g_nvn.pools[slot - 1], slot, &tex, true)) {
             ONCE("NVN: a global-address piece was empty or wrapped, or no memory for the list "
                  "(%u pieces); raw-memory draws are skipped", g_gmem_list.n);
             g_gmem_prev_valid = false;
@@ -7153,12 +7163,54 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
         uint32_t needed = 0;
         bool ok = o2n_gmem_build(&map, &g_gmem_list, g_gmem_scratch, &needed) &&
                   o2n_gmem_write(&map, g_gmem_words, O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS);
+        /* Too many ranges for the shaders' table (their lookup takes 13 bits
+           of row): the table again without the pieces that send pools' CPU
+           addresses, about half of them. The game's raw-memory shaders get
+           GPU addresses (nvnBufferGetAddress, the pool's address; EVT123's
+           culling dispatch stored to rows of 0x59.. and 0x5a.. GPU addresses,
+           the pools' CPU addresses are 0x21..), and an address no row holds
+           is only skipped by the shader (a load reads 0), never sent
+           elsewhere. EVT123 needed 8197 ranges from frame 2481: from then on
+           every raw-memory draw and dispatch was skipped (the culling chain
+           among them), and every one of them walked all the pools again for
+           nothing (70 a frame), which took the replay from 13.5 to 128 ms a
+           frame (186 ms frames, the GPU idle 58 ms of each). */
+        const uint32_t full_needed = needed, full_pieces = g_gmem_list.n;
+        bool no_cpu = false;
+        if (!ok && needed > O2N_GMEM_MAX_ENTRIES - 1) {
+            g_gmem_alt.n = 0;
+            uint32_t tex2 = 0;
+            bool walked = true;
+            for (uint32_t slot = 1, top = nvn_pools_top(); walked && slot <= top; slot++) {
+                walked = gmem_add_pool(&g_gmem_alt, &g_nvn.pools[slot - 1], slot, &tex2, false);
+            }
+            if (walked) {
+                no_cpu = true;
+                map.count = 0;
+                ok = o2n_gmem_build(&map, &g_gmem_alt, g_gmem_scratch, &needed) &&
+                     o2n_gmem_write(&map, g_gmem_words,
+                                    O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS);
+            }
+        }
+        if (no_cpu != g_gmem_no_cpu && g_gmem_mode_lines < 16) {
+            g_gmem_mode_lines++;
+            O2N_INFO("NVN: the global-address table %s the pools' CPU addresses: the whole one "
+                     "needs %u ranges (from %u pieces), the shaders' table holds %u%s%u ranges "
+                     "(%s; submit %lu, built %lu times)",
+                     no_cpu ? "leaves out" : "has again", full_needed, full_pieces,
+                     O2N_GMEM_MAX_ENTRIES - 1, no_cpu ? "; without them " : "; ",
+                     no_cpu ? needed : full_needed,
+                     no_cpu ? (ok ? "they fit" : "still too many") : "it fits",
+                     (unsigned long)submits_all(), (unsigned long)g_gmem_builds);
+        }
+        g_gmem_no_cpu = no_cpu;
         if (!ok && (g_gmem_prev_ok || !g_gmem_prev_valid) && g_gmem_fail_lines < 16) {
             g_gmem_fail_lines++;
             O2N_ERR("NVN: the global-address table needs %u ranges (from %u pieces; %u texture "
-                      "blocks left out); the shaders' table holds %u: raw-memory draws are "
-                      "skipped while so (built %lu times, reused %lu)",
-                      needed, g_gmem_list.n, tex, O2N_GMEM_MAX_ENTRIES - 1,
+                      "blocks left out; %u without the pools' CPU addresses); the shaders' table "
+                      "holds %u: raw-memory draws are skipped while so (built %lu times, reused "
+                      "%lu)",
+                      full_needed, full_pieces, tex, needed, O2N_GMEM_MAX_ENTRIES - 1,
                       (unsigned long)g_gmem_builds, (unsigned long)g_gmem_reuses);
         } else if (ok && (g_gmem_builds == 1 || needed >= g_gmem_logged_top + 1024)) {
             g_gmem_logged_top = needed;

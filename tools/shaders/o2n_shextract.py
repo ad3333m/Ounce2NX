@@ -29,6 +29,8 @@ Where the shaders are looked for:
   - every RomFS file: GLSLC outputs and BNSH files in the file, after zstd
     decompression (magic 28 b5 2f fd) or Koei Tecmo's chunked zlib; SARC
     archives store members uncompressed, so their BNSH files are found too;
+    so are agl's shader archives (.sharcb, 'SHAB') and network packages
+    (.pck, 'NDSR'), which hold the engine's own shaders;
   - Koei Tecmo RDB data (.fdata / .rdb files: PDRK and IDRK entries): the
     G2S containers and system resources in the entries;
   - LINKDATA archives (LD_*.BIN beside LI_*.IDX, DATA1.bin beside DATA0.bin,
@@ -80,6 +82,8 @@ BNSH_MAGIC = b"BNSH\0\0\0\0"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 IDRK, PDRK = b"IDRK0000", b"PDRK0000"
 SHN_MAGIC = b"SHN!"
+SHAB_MAGIC = b"BAHS\x0b\0\0\0"  # agl shader archive binary (.sharcb): 'SHAB' as a u32, version 0xb
+NDSR_MAGIC = b"NDSR"  # agl's neural network package (.pck)
 NVN2_VERSION = 0xC9
 KEY_CTL = 0x48
 STAGES = ("vs", "hs", "ds", "gs", "ps", "cs")  # BNSH program stage order
@@ -397,14 +401,111 @@ def bnsh_shaders(d, base, label, found):
         found.program(taken)
 
 
+# --- agl shader archives and network packages -----------------------------------
+
+def ctl_offsets(d, lo, hi):
+    """The NVN2 control sections (magic, version 0xc9) that start in d[lo:hi], in order."""
+    out = []
+    at = d.find(CTL_MAGIC, lo, hi)
+    while at >= 0:
+        if at % 4 == 0 and d[at + 4:at + 8] == b"\xc9\0\0\0":
+            out.append(at)
+        at = d.find(CTL_MAGIC, at + 4, hi)
+    return out
+
+
+SHAB_CTL = 0xE0  # an NVN2 control section's length, as SHAB records and NDSR packages give it
+
+
+def shab_shaders(d, base, label, found):
+    """An agl shader archive binary (.sharcb) at base: +0x08 its length, +0x14
+    where its records start, +0x18 the code area's length and +0x1c its offset
+    (the code area runs to the end). A shader binary's record is {u64 its code's
+    offset in the code area, u32 its control section's length (0xe0 for most),
+    s32 where its control section is, from the record}; the section's +0x44 is
+    the code's length. A variation's record often lies just before its control
+    section (+0x68), while variations that share a control section with others
+    point back to it. Every word that could be such a record's last is tried
+    against the control sections found (a stray match only adds an unused key).
+    The engine's own shaders are there (Ocarina of Time's Lib/agl, Lib/Terrain,
+    Lib/gsys and Shader/ApplicationPackage SARCs: culling, lighting,
+    post-processing), none of them in a BNSH or GLSLC output. The layout was
+    read from the shaders the runtime dumped: all 168 of them that no BNSH or
+    GLSLC output holds come out with the same key."""
+    if base + 0x20 > len(d):
+        return
+    total, start, ncode, pcode = struct.unpack_from("<I8xIII", d, base + 0x08)
+    if not (0 < start <= pcode <= total and pcode + ncode == total and base + total <= len(d)):
+        found.skipped["SHAB archive with a damaged header"] += 1
+        return
+    lo, cbase = base + start, base + pcode
+    lo += -(lo - base) % 4
+    ctls = set(ctl_offsets(d, lo, cbase))
+    if not ctls:
+        return
+    nw = (cbase - lo) // 4
+    words = memoryview(d)[lo:lo + 4 * nw].cast("I")
+    for i in range(nw - 3):
+        r = words[i + 3]
+        p = lo + 4 * i
+        c = p + (r - (1 << 32) if r >= 1 << 31 else r)
+        if c not in ctls:
+            continue
+        rel = words[i] | words[i + 1] << 32
+        size = words[i + 2]
+        if rel % 0x100 or not KEY_CTL <= size <= 0x1000 or c + size > cbase:
+            continue
+        n = struct.unpack_from("<I", d, c + 0x44)[0]
+        if rel + n > ncode:
+            found.skipped["SHAB record whose code is outside the code area"] += 1
+            continue
+        found.add("%s#SHAB@%#x+%#x" % (label, base, p - base), d[c:c + max(size, SHAB_CTL)],
+                  d[cbase + rel:cbase + rel + n])
+    words.release()
+
+
+def ndsr_shaders(d, base, label, found):
+    """An NDSR package (agl's neural networks, .pck) at base: +0x0c the entry
+    count, entries from +0x10. An entry word that is the offset (from base) of an
+    NVN2 control section is followed 8 bytes later by its code's offset; the
+    section's +0x44 is the code's length. Control sections are 0xe0 apart. Read
+    from Ocarina of Time's agl_ndsr*.pck (the upscaler's compute shaders, with
+    Ampere matrix instructions), checked against the shaders the runtime dumped."""
+    if base + 0x10 > len(d):
+        return
+    count = struct.unpack_from("<I", d, base + 0x0C)[0]
+    hi = min(len(d) - 12, base + 0x10 + 16 * count)
+    if not 0 < count < 1 << 16:
+        found.skipped["NDSR package with a damaged header"] += 1
+        return
+    for p in range(base + 0x10, hi, 4):
+        c = base + struct.unpack_from("<I", d, p)[0]
+        if c <= p or c + SHAB_CTL > len(d) or d[c:c + 4] != CTL_MAGIC or d[c + 4:c + 8] != b"\xc9\0\0\0":
+            continue
+        code = base + struct.unpack_from("<I", d, p + 8)[0]
+        n = struct.unpack_from("<I", d, c + 0x44)[0]
+        if code % 0x100 or code + n > len(d):
+            found.skipped["NDSR entry whose code is outside the package"] += 1
+            continue
+        found.add("%s#NDSR@%#x+%#x" % (label, base, c - base), d[c:c + SHAB_CTL], d[code:code + n])
+
+
 def scan_blob(d, label, found):
-    """GLSLC outputs and BNSH files anywhere in d."""
+    """GLSLC outputs, BNSH files, agl shader archives and NDSR packages anywhere in d."""
     if GLSLC_MAGIC in d:
         glslc_shaders(d, label, found)
     at = d.find(BNSH_MAGIC)
     while at >= 0:
         bnsh_shaders(d, at, label, found)
         at = d.find(BNSH_MAGIC, at + 8)
+    at = d.find(SHAB_MAGIC)
+    while at >= 0:
+        shab_shaders(d, at, label, found)
+        at = d.find(SHAB_MAGIC, at + 8)
+    at = d.find(NDSR_MAGIC)
+    while at >= 0:
+        ndsr_shaders(d, at, label, found)
+        at = d.find(NDSR_MAGIC, at + 4)
 
 
 # --- Koei Tecmo containers --------------------------------------------------------

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT113, version `0.1.63-evt113`.
+commits are named after it. The latest is EVT114, version `0.1.64-evt114`.
 
 ### Where it stands (2026-12-10)
 
@@ -67,6 +67,22 @@ commits are named after it. The latest is EVT113, version `0.1.63-evt113`.
   that uam cannot build yet. Two need more registers than TGSI can index
   (`7c511cc23ff85d14`, `fa3033d05c0a41d6`). One uses a texture offset that
   is not a constant (`d17eefaff4f0bc23`).
+- **No 3D picture yet.** In EVT113 the presented frame was black. The
+  scene's 960x540 target had colour but no depth, and the upscale pass
+  that makes the 1280x720 frame ran with no shader. That pass is a small
+  neural network (`agl_ndsr*.pck`), and its compute shaders were the ones
+  uam could not build.
+- **EVT114 has every shader of the game in one pack**, so they no longer
+  turn up one at a time. The engine keeps its own shaders in agl shader
+  archives (`.sharcb`) and network packages (`.pck`), which the extractor
+  did not read. It reads them now and finds 42,828 shaders, including all
+  168 that the console dumped and no earlier extraction had. The
+  translator now runs the HMMA helper as a loop, and it adds a non-constant
+  texture offset to the coordinates. All shaders were built again with the
+  current translator and uam: 42,303 of 42,308 vertex, pixel and compute
+  shaders and all 516 mesh and task shaders. The 5 that fail are compute
+  shaders that need too many registers; the game has not asked for them.
+  The pack holds every shader the old main pack and fix pack had.
 
 ### What it took
 

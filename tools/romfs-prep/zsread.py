@@ -56,6 +56,12 @@ def sarc(b):
 
 
 def load_dicts(path):
+    # A game without Pack/ZsDic.pack.zs (Donkey Kong Bananza) compresses without dictionaries.
+    try:
+        f = open(path, "rb")
+    except FileNotFoundError:
+        return
+    f.close()
     for name, d in sarc(unzs(open(path, "rb").read())):
         DICTS[Z.ZSTD_getDictID_fromDict(d, len(d))] = d
 

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT127, version `0.1.77-evt127`.
+commits are named after it. The latest is EVT128, version `0.1.78-evt128`.
 
 ### Where it stands (2026-12-10)
 
@@ -246,6 +246,24 @@ commits are named after it. The latest is EVT127, version `0.1.77-evt127`.
   enable only around each of the game's draws and clears (for a mesh
   draw, around its final draw), back to always right after. Everything
   the runtime sends in between runs whatever the counters say.
+- EVT127 fixed the picture: the temple, the cliffs, Link, the HUD and
+  the minimap are drawn properly. Some artifacts remain: pale flat
+  patches on the ground, holes that show the sky, and an occasional black
+  frame. It is slow, though:
+  - Steady frames take about 105 ms, with the GPU busy about 101 ms.
+  - The clock tool lowered the GPU from 922 to 614 MHz around frame 1400.
+  - In the timed frame (922 MHz), 50 ms went to the passes on queue 1,
+    and 28 ms of that went to the mesh emulation: task steps 5.5 ms,
+    mesh steps 16.7 ms, draws 5.0 ms, 143 mesh draws.
+
+  Each task-fed mesh draw had four full barriers. Two of them also
+  invalidated the L2 cache.
+
+  EVT128 keeps the full barrier only where the command front end reads
+  arguments that a shader wrote, after meshfix. It waits for idle after
+  the task and mesh dispatches, and drops every L2 invalidation in the
+  mesh steps. The game's own barriers have never had one
+  (`gpu_barrier_l2 off`).
 
 ### What it took
 

@@ -8707,7 +8707,14 @@ static bool meshfix_ready(void)
 
 /* The runtime's meshfix shader on a {count, first} record at rec: the
    parameter block at par gets the dispatch's and the draw's indirect
-   arguments (shaders/meshfix_csh.glsl), visible to the commands after it. */
+   arguments (shaders/meshfix_csh.glsl), visible to the commands after it.
+   The full barrier stays: an indirect dispatch or draw reads those
+   arguments through the command front end, which must not have fetched
+   them before the shader ran. Up to EVT127 it also invalidated the L2
+   cache. The GPU's own units all go through that cache, so the
+   invalidation only wrote dirty lines back and left the next steps reading
+   from memory. The game's barriers have run without it from the start
+   (gpu_barrier_l2 off), its indirect draws included. */
 static void meshfix_run(DkCmdBuf cb, DkGpuAddr rec, DkGpuAddr par)
 {
     const DkShader *f = &g_meshfix;
@@ -8715,7 +8722,7 @@ static void meshfix_run(DkCmdBuf cb, DkGpuAddr rec, DkGpuAddr par)
     DkBufExtents b[2] = {{rec, 8}, {par, MESH_PAR}};
     dkCmdBufBindStorageBuffers(cb, DkStage_Compute, 0, b, 2);
     dkCmdBufDispatchCompute(cb, 1, 1, 1);
-    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
 }
 
 /* size bytes of q's mesh ring (256-byte aligned). When the ring comes round,
@@ -9371,7 +9378,9 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             if (!zero_logged) {
                 zero_logged = true;
                 O2N_INFO("NVN: task-fed mesh draws: task 0's payload (%u bytes) is zeroed before "
-                         "each task dispatch, at present %lu",
+                         "each task dispatch, at present %lu; the task and mesh dispatches end "
+                         "with a wait for idle, meshfix with a full barrier, none of them with "
+                         "an L2 cache invalidation",
                          zsz, (unsigned long)g_presents_seen);
             }
             DkBufExtents btp = {tpar, MESH_PAR};
@@ -9401,7 +9410,13 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             } else {
                 dkCmdBufDispatchCompute(cb, tn, 1, 1);
             }
-            dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
+            /* meshfix reads what the tasks reserved from a shader, not
+               through the command front end: the tasks only have to be done
+               (deko3d's primitives barrier, a wait for idle that also waits
+               for compute work) and the shader caches invalidated. Up to
+               EVT127 a full barrier with an L2 invalidation, about 100 a
+               frame (EVT127: 5.5 ms a frame in the task steps). */
+            dkCmdBufBarrier(cb, DkBarrier_Primitives, DkInvalidateFlags_Shader);
             tt_mark(cb, td, 1);
             /* The mesh workgroups the tasks reserved {count, 0} to the mesh
                dispatch and the draw. */
@@ -9435,9 +9450,15 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         } else {
             dkCmdBufDispatchCompute(cb, n, 1, 1);
         }
-        dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+        /* The draw reads the mesh workgroups' vertices and indices from its
+           vertex shader, and its indirect arguments were written by meshfix
+           before the full barrier there: the mesh work only has to be done.
+           The readback's copies (diagnostics) go through the copy engine,
+           which keeps the full barrier. */
+        bool mrb = g_pass_on && !g_mrb_done && g_mrb_n < MRB_MAX && !g_mrb_failed;
+        dkCmdBufBarrier(cb, mrb ? DkBarrier_Full : DkBarrier_Primitives, DkInvalidateFlags_Shader);
         tt_mark(cb, td, 3);
-        if (g_pass_on && !g_mrb_done && g_mrb_n < MRB_MAX && !g_mrb_failed) {
+        if (mrb) {
             mrb_copy(cb, ms->key, r, p, cap, par, bvtx, bidx);
             if (td < TT_SLOTS) {
                 g_tt_d[td].copy = 1;

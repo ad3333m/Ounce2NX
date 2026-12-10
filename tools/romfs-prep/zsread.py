@@ -4,7 +4,7 @@ SARC (.pack, .sarc) and BYML (.byml, .bgyml). Uses the system libzstd.
 
 usage: zsread.py <zsdic.pack.zs> <file> [--raw out]   prints BYML as JSON, SARC as a listing
 """
-import ctypes, json, struct, sys
+import ctypes, json, os, struct, sys
 
 Z = ctypes.CDLL("libzstd.so.1")
 Z.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
@@ -56,6 +56,10 @@ def sarc(b):
 
 
 def load_dicts(path):
+    # A game without Pack/ZsDic.pack.zs (Donkey Kong Bananza) compresses without
+    # dictionaries: its frames name none, and unzs needs none.
+    if not os.path.isfile(path):
+        return
     for name, d in sarc(unzs(open(path, "rb").read())):
         DICTS[Z.ZSTD_getDictID_fromDict(d, len(d))] = d
 

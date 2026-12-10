@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT114, version `0.1.64-evt114`.
+commits are named after it. The latest is EVT115, version `0.1.65-evt115`.
 
 ### Where it stands (2026-12-10)
 
@@ -83,6 +83,14 @@ commits are named after it. The latest is EVT114, version `0.1.64-evt114`.
   shaders and all 516 mesh and task shaders. The 5 that fail are compute
   shaders that need too many registers; the game has not asked for them.
   The pack holds every shader the old main pack and fix pack had.
+- EVT114 stopped at boot, right after the game's first RomFS reads. Six
+  new agl pixel shaders need 0x10000 of scratch per warp; the largest
+  before needed 0xe000. The first queue reserved 8 MiB more, before the
+  game asks how much memory it has. The game sizes its heap from that
+  answer: 6876 MiB instead of 6884. Then it ends itself, as it did with
+  `diagnostics = on`. EVT115 writes the same pack with its graphics
+  scratch held at 0xe000 (`o2n_shpack.py --gfx-scratch-max`). The runtime
+  refuses those six shaders at load, and the game has not asked for them.
 
 ### What it took
 

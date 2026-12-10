@@ -21809,6 +21809,8 @@ static HwHeap g_hw[HW_MAX];
 static uint64_t g_hw_own[HW_MAX];
 static int g_hwn, g_hw_capped;
 static uint64_t g_hw_main, g_hw_slot29;
+static uint64_t g_hw_main_end;
+static bool g_hw_generic;
 static int hw_add(uint64_t obj, int parent, int depth)
 {
     uint64_t vt, slot, start, size, namep;
@@ -21816,11 +21818,24 @@ static int hw_add(uint64_t obj, int parent, int depth)
         g_hw_capped++;
         return -1;
     }
-    if (depth > 8 || !hw_rd64(obj, &vt) || !hw_rd64(vt + 232, &slot) ||
-        slot != g_hw_slot29 || !hw_rd64(obj + 40, &start) || !hw_rd64(obj + 48, &size)) {
+    if (depth > 8 || !hw_rd64(obj, &vt) || !hw_rd64(obj + 40, &start) ||
+        !hw_rd64(obj + 48, &size)) {
         return -1;
     }
-    if (vt == g_hw_main + 0x4bf7628) { /* the address-region heap: its range at +224/+232 */
+    if (g_hw_generic) {
+        /* Another sead game (heap_walk_generic): a vtable in main, and a
+           range inside its parent's. */
+        if (vt < g_hw_main || vt >= g_hw_main_end || !size || start + size < start) {
+            return -1;
+        }
+        if (parent >= 0 && (start < g_hw[parent].start ||
+                            start + size > g_hw[parent].start + g_hw[parent].size)) {
+            return -1;
+        }
+    } else if (!hw_rd64(vt + 232, &slot) || slot != g_hw_slot29) {
+        return -1;
+    }
+    if (!g_hw_generic && vt == g_hw_main + 0x4bf7628) { /* the address-region heap: its range at +224/+232 */
         uint64_t lo, hi;
         if (hw_rd64(obj + 224, &lo) && hw_rd64(obj + 232, &hi) && lo < hi) {
             start = lo;
@@ -21886,17 +21901,84 @@ static void hw_print(int idx)
         }
     }
 }
+/* A game the table of addresses below does not know (Donkey Kong Bananza: the
+   same heap library, sead, other addresses): its root heap is looked for where
+   sead puts it, at the start of the memory the game got for its heap, which
+   with lazy memory is the lazy heap's base. The first object in the first
+   64 KiB with a vtable in main, a name that reads as text, and a range of
+   64 MiB or more that starts in those 64 KiB and ends inside the heap; "RootHeap"
+   by name if one is. If none is found, the first words there are logged, so
+   that the layout can be read from the log. */
+static void heap_walk_generic(void)
+{
+    const uint64_t base = g_o2n_commit.base, lim = g_o2n_commit.limit;
+    if (!g_o2n_commit.enabled || !base || !lim) {
+        return;
+    }
+    uint64_t found = 0;
+    for (uint64_t a = base; a < base + 0x10000 && !hw_readable(a, 8); a += 0x1000) {
+        if (a + 0x1000 >= base + 0x10000) {
+            O2N_INFO("memory: game heaps: nothing mapped at the lazy heap's base 0x%lx",
+                     (unsigned long)base);
+            return;
+        }
+    }
+    for (uint64_t a = base; a < base + 0x10000; a += 8) {
+        uint64_t vt, namep, start, size;
+        if (!hw_rd64(a, &vt) || vt < g_hw_main || vt >= g_hw_main_end ||
+            !hw_rd64(a + 32, &namep) || !hw_rd64(a + 40, &start) || !hw_rd64(a + 48, &size) ||
+            start < base || start >= base + 0x10000 || size < (64ull << 20) ||
+            start + size > base + lim + (2ull << 20) || !hw_readable(namep, 8)) {
+            continue;
+        }
+        const volatile char *s = (const volatile char *)(uintptr_t)namep;
+        int n = 0;
+        while (n < 8 && s[n] >= 0x20 && s[n] < 0x7f) {
+            n++;
+        }
+        if (n < 3) {
+            continue;
+        }
+        if (!found) {
+            found = a;
+        }
+        if (s[0] == 'R' && s[1] == 'o' && s[2] == 'o' && s[3] == 't') {
+            found = a;
+            break;
+        }
+    }
+    if (found) {
+        hw_add(found, -1, 0);
+        return;
+    }
+    O2N_INFO("memory: game heaps: no heap object found at the lazy heap's base 0x%lx (main "
+             "0x%lx..0x%lx); its first words:",
+             (unsigned long)base, (unsigned long)g_hw_main, (unsigned long)g_hw_main_end);
+    for (uint64_t a = base; a < base + 0x200; a += 0x20) {
+        uint64_t w[4] = {0, 0, 0, 0};
+        for (int i = 0; i < 4; i++) {
+            (void)hw_rd64(a + 8ull * i, &w[i]);
+        }
+        O2N_INFO("memory:   +0x%03lx: %016lx %016lx %016lx %016lx", (unsigned long)(a - base),
+                 (unsigned long)w[0], (unsigned long)w[1], (unsigned long)w[2],
+                 (unsigned long)w[3]);
+    }
+}
+
 static void heap_walk_log(void)
 {
-    uint64_t main_start = 0;
+    uint64_t main_start = 0, main_end = 0;
     for (uint32_t k = 0; k < g_o2n_gate.module_count; k++) {
         if (!o2n_strcmp(g_o2n_gate.modules[k].name, "main")) {
             main_start = g_o2n_gate.modules[k].start;
+            main_end = g_o2n_gate.modules[k].end;
         }
     }
     if (!main_start) {
         return;
     }
+    g_hw_generic = false;
+    g_hw_main_end = main_end;
     g_hw_main = main_start;
     g_hw_slot29 = main_start + 0x9bfe30;
     g_hw_ok.lo = g_hw_ok.hi = 0;
@@ -21919,6 +22001,10 @@ static void heap_walk_log(void)
     uint64_t vah;
     if (hw_rd64(main_start + 0x4e7f460, &vah) && vah) {
         hw_add(vah, -1, 0);
+    }
+    if (!g_hwn) {
+        g_hw_generic = true;
+        heap_walk_generic();
     }
     for (int i = 0; i < g_hwn; i++) {
         hw_children(i);

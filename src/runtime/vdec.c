@@ -395,12 +395,15 @@ static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in
         return O2N_VD_RC_BAD_ARG;
     }
     /* A deferred worker: the supervisor starts it (libnx's threadCreate and
-       malloc cannot run on a game thread). It polls every few hundred ms. */
+       malloc cannot run on a game thread). It polls every 100 ms, but while
+       Ocarina of Time loads it got there more than 3 s after the game asked
+       (EVT117's pack, run27): the decoder failed and the movie library
+       aborted (2111-2004). Up to 15 s. */
     uint32_t want = 1;
     if (__atomic_compare_exchange_n(&g_vd.worker_want, &want, 2, false, __ATOMIC_ACQ_REL,
                                     __ATOMIC_ACQUIRE) ||
         want == 2) {
-        for (int i = 0; i < 300 && __atomic_load_n(&g_vd.worker_want, __ATOMIC_ACQUIRE) == 2;
+        for (int i = 0; i < 1500 && __atomic_load_n(&g_vd.worker_want, __ATOMIC_ACQUIRE) == 2;
              i++) {
             svcSleepThread(10000000LL);
         }

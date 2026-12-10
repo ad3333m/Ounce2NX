@@ -164,6 +164,7 @@ static uint32_t g_dk_errors;
 static void gpu_error_report(void);
 static void gpu_channel_log(const char *who, DkQueue dq);
 static uint64_t g_fault_addr; /* the last GPU page fault's address (gpu_channel_log) */
+static bool g_fault_new;      /* gpu_channel_log decoded a page fault since this was cleared */
 /* The NvGpuChannel inside deko3d's Queue object (see gpu_channel_log). */
 #define DK_QUEUE_CHANNEL_OFFSET 0x18
 
@@ -6759,6 +6760,47 @@ static uint32_t g_gmem_logged_top, g_gmem_fail_lines;
    addresses get windows, range_get), so no raw-memory shader reads through
    it, and with thousands of them (one per texture) the table outgrew the
    shaders' 8191 rows at the same scene in every run (EVT57). */
+/* Table audit (EVT107, diagnostic; see gmem_fault_log): every piece must
+   send its addresses inside the deko3d block it was made from, and inside
+   the GPU's 40-bit addresses. A piece that does not is logged once (the
+   first GMEM_AUDIT_MAX). Checked at each walk of the pools. */
+#define GMEM_AUDIT_MAX 16u
+#define GMEM_GPU_VA (1ull << 40)
+static uint64_t g_gmem_audit[GMEM_AUDIT_MAX][2];
+static uint32_t g_gmem_audit_n;
+static uint64_t g_gmem_audit_pieces, g_gmem_audit_bad;
+
+static void gmem_piece_check(uint32_t slot, const char *kind, uint64_t lo, uint64_t size,
+                             uint64_t out, DkMemBlock mb)
+{
+    g_gmem_audit_pieces++;
+    const uint64_t bg = mb ? dkMemBlockGetGpuAddr(mb) : 0;
+    const uint64_t be = mb ? bg + dkMemBlockGetSize(mb) : 0;
+    const bool past = out >= GMEM_GPU_VA || size > GMEM_GPU_VA - out;
+    if (!past && (!mb || (out >= bg && out + size <= be))) {
+        return;
+    }
+    g_gmem_audit_bad++;
+    const uint64_t key = (uint64_t)slot << 44 ^ lo;
+    for (uint32_t k = 0; k < g_gmem_audit_n; k++) {
+        if (g_gmem_audit[k][0] == key && g_gmem_audit[k][1] == out) {
+            return;
+        }
+    }
+    if (g_gmem_audit_n >= GMEM_AUDIT_MAX) {
+        return;
+    }
+    g_gmem_audit[g_gmem_audit_n][0] = key;
+    g_gmem_audit[g_gmem_audit_n][1] = out;
+    g_gmem_audit_n++;
+    O2N_ERR("NVN: raw table audit: pool %u's %s over pool offsets 0x%lx..0x%lx sends them to GPU "
+            "0x%lx..0x%lx: %s 0x%lx..0x%lx (submit %lu)",
+            slot, kind, (unsigned long)lo, (unsigned long)(lo + size), (unsigned long)out,
+            (unsigned long)(out + size),
+            past ? "past the GPU's 40-bit addresses; its block" : "outside its block",
+            (unsigned long)bg, (unsigned long)be, (unsigned long)submits_all());
+}
+
 static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot, uint32_t *tex)
 {
     if (!h->used) {
@@ -6768,7 +6810,11 @@ static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot,
         if (!o2n_nvn_vpool_gmem(slot, map)) {
             return false;
         }
+        if (h->gpu >= GMEM_GPU_VA || h->size > GMEM_GPU_VA - h->gpu) {
+            gmem_piece_check(slot, "virtual range", 0, h->size, h->gpu, NULL);
+        }
     } else if (h->mb && h->gpu && h->size) {
+        gmem_piece_check(slot, "whole-pool block", 0, h->size, h->gpu, h->mb);
         if (!o2n_gmem_list_add(map, h->gpu, h->size, h->gpu)) {
             return false;
         }
@@ -6785,6 +6831,7 @@ static bool gmem_add_pool(O2nGmemList *map, const NvnPoolHost *h, uint32_t slot,
             (*tex)++;
             continue;
         }
+        gmem_piece_check(slot, "partial block", r->lo, size, r->gpu, r->mb);
         if (!o2n_gmem_list_add(map, r->gpu, size, r->gpu)) {
             return false;
         }
@@ -6991,6 +7038,19 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
     ctx->gen = gen;
     ctx->gen_valid = got != NULL;
     return got;
+}
+
+/* The GPU address of the table cb's raw-memory bindings point at now (the
+   last gmem_table for cb), 0 when it has none. */
+static uint64_t gmem_current_map(DkCmdBuf cb)
+{
+    for (const GmemContext *c = g_gmem_contexts; c; c = c->next) {
+        if (c->cb == cb) {
+            const GmemSnapshot *s = (const GmemSnapshot *)c->cache.current;
+            return s ? s->map.addr : 0;
+        }
+    }
+    return 0;
 }
 
 static bool shader_raw(const NvnShader *shader)
@@ -8755,6 +8815,7 @@ static void tt_mark(DkCmdBuf cb, uint32_t d, uint32_t step)
 #define CT_SLOTS 512u
 typedef struct {
     uint64_t seq, rec, key, ind;
+    uint64_t map; /* raw: the GPU address of the table it read (gmem_fault_log) */
     uint32_t groups[3], present;
     uint8_t raw;
 } CtDispatch;
@@ -8814,6 +8875,7 @@ static uint32_t ct_start(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint3
     }
     c->present = (uint32_t)g_presents_seen;
     c->raw = raw;
+    c->map = raw ? gmem_current_map(cb) : 0; /* flush_bindings bound it just before */
     dkCmdBufReportCounter(cb, DkCounter_Timestamp,
                           g_ct_gpu + ((DkGpuAddr)qi * CT_SLOTS + d) * 2 * sizeof(TtMark));
     return d;
@@ -19031,6 +19093,7 @@ static void gpu_channel_log(const char *who, DkQueue dq)
     if (R_SUCCEEDED(re) && e.type == 1) {
         uint64_t addr = (uint64_t)(e.info[1] & 0xff) << 32 | e.info[2];
         g_fault_addr = addr;
+        g_fault_new = true;
         char what[1024];
         gpu_addr_describe(addr, what, sizeof(what));
         /* A log line holds O2N_LOG_LINE_MAX bytes: the description goes on
@@ -19266,10 +19329,14 @@ static void ct_line(uint32_t qi, uint64_t s, const char *what)
     if (t0 && t1 >= t0) {
         snprintf(took, sizeof(took), ", %lu us", (unsigned long)((t1 - t0) / 1000u));
     }
+    char raw[48] = "";
+    if (c->raw) {
+        snprintf(raw, sizeof(raw), " (raw memory, table 0x%lx)", (unsigned long)c->map);
+    }
     O2N_ERR("NVN: compute trail q%u:   #%lu (record %lu, present %u): shader %016lx%s, %s; "
             "%s%s%s",
             qi + 1, (unsigned long)c->seq, (unsigned long)c->rec, c->present,
-            (unsigned long)c->key, c->raw ? " (raw memory)" : "", grid,
+            (unsigned long)c->key, raw, grid,
             t0 ? "started" : "not started", t1 ? ", ended" : (t0 ? ", NOT ended" : ""), took);
     if (what) {
         O2N_ERR("NVN: compute trail q%u:     %s", qi + 1, what);
@@ -19278,11 +19345,12 @@ static void ct_line(uint32_t qi, uint64_t s, const char *what)
 
 /* Queue qi's channel has failed: the last dispatches its compute trail
    holds, and the one the GPU started and did not end, with the records up to
-   it. Once a queue. */
-static void ct_log(uint32_t qi)
+   it. Once a queue. Returns that dispatch, or NULL when none started and did
+   not end (or the trail was logged before). */
+static const CtDispatch *ct_log(uint32_t qi)
 {
     if (qi >= NVN_MAX_QUEUES || g_ct_logged[qi]) {
-        return;
+        return NULL;
     }
     if (qi == 0 || g_ct_state != 1 || !g_ct_n[qi]) {
         if (qi) {
@@ -19290,7 +19358,7 @@ static void ct_log(uint32_t qi)
             O2N_ERR("NVN: compute trail q%u: %s", qi + 1,
                     g_ct_state == 2 ? "its block could not be made" : "no dispatch marked");
         }
-        return;
+        return NULL;
     }
     g_ct_logged[qi] = true;
     const uint64_t n = g_ct_n[qi], lo = n > CT_SLOTS ? n - CT_SLOTS : 0;
@@ -19319,7 +19387,7 @@ static void ct_log(uint32_t qi)
         O2N_ERR("NVN: compute trail q%u: the GPU ended every dispatch marked: the work at fault "
                 "is not a dispatch of this queue (or came after its last one)",
                 qi + 1);
-        return;
+        return NULL;
     }
     const uint32_t d = (uint32_t)(first % CT_SLOTS);
     const bool started = g_ct_cpu[((size_t)qi * CT_SLOTS + d) * 2].ts != 0;
@@ -19333,6 +19401,199 @@ static void ct_log(uint32_t qi)
     const uint64_t rec = g_ct_d[qi][d].rec;
     fr_dump_range(qi, rec > 160 ? rec - 160 : 1, rec,
                   "the records up to the first dispatch the GPU did not end", 161, true);
+    return started ? &g_ct_d[qi][d] : NULL;
+}
+
+/* Raw-memory table rows behind a GPU fault (EVT107, diagnostic). EVT103,
+   EVT105 and both EVT106 runs stopped on a write near 46 GiB (0xb89da0000 to
+   0xbbd5f0000), where nothing the runtime maps lies. In both EVT106 runs the
+   compute trail named raw-memory shader a039399e6336de1b. Its stores go to
+   their address plus the delta of the table row that holds it, and an
+   address no row holds is skipped. So the write came through a row whose
+   output meets the faulted page, or the GPU read other words than the CPU
+   wrote, or it went around the table.
+
+   The tables live in CPU-uncached blocks, so their words are read as the
+   GPU reads them. Logged: the rows of every live table whose output meets
+   the page, or does once cut to the GPU's 40 bits; the rows nearest it in
+   the table the dispatch at fault read; and the shader code pools whose
+   made-up address lands on it once cut. Service thread: the tables are its
+   own. */
+#define GF_PAGE 0x10000ull
+#define GF_ROWS_MAX 16u
+
+static uint64_t gf_u64(const uint32_t *w)
+{
+    return (uint64_t)w[0] | (uint64_t)w[1] << 32;
+}
+
+/* What a table input lies in, for the log. */
+static void gf_origin(uint64_t in, char *out, size_t outsz)
+{
+    for (uint32_t s = 1, top = nvn_pools_top(); s <= top; s++) {
+        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+        if (!h->used || !h->size) {
+            continue;
+        }
+        const uint64_t cpu = (uint64_t)(uintptr_t)h->cpu, made = NVN_SHADER_POOL_GPU(s);
+        if (cpu && in >= cpu && in - cpu < h->size) {
+            snprintf(out, outsz, "pool %u's CPU memory at +0x%lx (size 0x%lx, flags 0x%x)", s,
+                     (unsigned long)(in - cpu), (unsigned long)h->size, h->flags);
+            return;
+        }
+        if ((h->flags & NVN_POOL_SHADER_CODE) && in >= made && in - made < h->size) {
+            snprintf(out, outsz, "pool %u's made-up shader code address at +0x%lx (size 0x%lx)",
+                     s, (unsigned long)(in - made), (unsigned long)h->size);
+            return;
+        }
+        if (h->gpu && in >= h->gpu && in - h->gpu < h->size) {
+            snprintf(out, outsz, "pool %u's GPU range at +0x%lx (size 0x%lx, flags 0x%x%s)", s,
+                     (unsigned long)(in - h->gpu), (unsigned long)h->size, h->flags,
+                     h->vp ? ", virtual" : "");
+            return;
+        }
+        for (const NvnRange *r = h->ranges; r; r = r->next) {
+            if (r->gpu && in >= r->gpu && in - r->gpu < r->hi - r->lo) {
+                snprintf(out, outsz, "a block of pool %u over its offsets 0x%lx..0x%lx", s,
+                         (unsigned long)r->lo, (unsigned long)r->hi);
+                return;
+            }
+        }
+    }
+    snprintf(out, outsz, "no pool the runtime holds now");
+}
+
+static void gf_row_log(const char *why, uint32_t i, const GmemSnapshot *t, const uint32_t *e)
+{
+    const uint64_t s = gf_u64(e), en = gf_u64(e + 2), d = gf_u64(e + 4);
+    char from[128];
+    gf_origin(s, from, sizeof(from));
+    O2N_ERR("NVN: raw table: %s: row %u of table 0x%lx: 0x%lx..0x%lx -> 0x%lx..0x%lx", why, i,
+            (unsigned long)t->map.addr, (unsigned long)s, (unsigned long)en,
+            (unsigned long)(s + d), (unsigned long)(en + d));
+    O2N_ERR("NVN: raw table:   the row's input is in %s", from);
+}
+
+/* Rows in table t, capped at what its bytes hold. */
+static uint32_t gf_rows(const GmemSnapshot *t)
+{
+    const uint32_t *w = t->snapshot.data;
+    const uint32_t cap = t->snapshot.bytes / (O2N_GMEM_ENTRY_WORDS * 4);
+    if (!w || !cap) {
+        return 0;
+    }
+    return w[7] < cap ? w[7] : cap; /* rows + 1: row 0 is the header */
+}
+
+static void gmem_fault_log(uint64_t addr, const CtDispatch *at)
+{
+    static uint64_t done_page = UINT64_MAX;
+    const uint64_t lo = addr & ~(GF_PAGE - 1), hi = lo + GF_PAGE;
+    if (done_page == lo) {
+        return;
+    }
+    done_page = lo;
+    const uint64_t want = at && at->raw ? at->map : 0;
+    const GmemSnapshot *read = NULL;
+    uint32_t tables = 0, shown = 0, onto = 0, cut = 0, past = 0, disorder = 0;
+    uint64_t rows = 0;
+    for (const GmemContext *c = g_gmem_contexts; c; c = c->next) {
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            const O2nGmemSnapshot *n = pass ? c->cache.retired : c->cache.current;
+            for (; n; n = pass ? n->next : NULL) {
+                const GmemSnapshot *t = (const GmemSnapshot *)n;
+                const uint32_t *w = n->data;
+                const uint32_t count = gf_rows(t);
+                uint64_t prev_end = 0;
+                tables++;
+                if (want && t->map.addr == want) {
+                    read = t;
+                }
+                for (uint32_t i = 1; i < count; i++) {
+                    const uint32_t *e = w + i * O2N_GMEM_ENTRY_WORDS;
+                    const uint64_t s = gf_u64(e), en = gf_u64(e + 2), d = gf_u64(e + 4);
+                    const uint64_t os = s + d, oe = en + d, oc = os % GMEM_GPU_VA;
+                    rows++;
+                    disorder += s < prev_end || en <= s;
+                    prev_end = en;
+                    past += oe > GMEM_GPU_VA;
+                    const char *why = NULL;
+                    if (os < hi && oe > lo) {
+                        onto++;
+                        why = "its output holds the faulted page";
+                    } else if (oe > GMEM_GPU_VA && oc < hi && oc + (oe - os) > lo) {
+                        cut++;
+                        why = "its output, cut to the GPU's 40 bits, holds the faulted page";
+                    }
+                    if (why && shown < GF_ROWS_MAX) {
+                        shown++;
+                        gf_row_log(why, i, t, e);
+                    }
+                }
+            }
+        }
+    }
+    O2N_ERR("NVN: raw table: faulted page 0x%lx..0x%lx: %u live tables, %lu rows; %u rows send "
+            "addresses onto it, %u do once cut to 40 bits; %u rows send past 40 bits; %u rows out "
+            "of order",
+            (unsigned long)lo, (unsigned long)hi, tables, (unsigned long)rows, onto, cut, past,
+            disorder);
+    if (!want) {
+        O2N_ERR("NVN: raw table: the trail named no raw-memory dispatch at fault");
+    } else if (!read) {
+        O2N_ERR("NVN: raw table: the dispatch at fault read table 0x%lx, no longer live",
+                (unsigned long)want);
+    } else {
+        const uint32_t *w = read->snapshot.data;
+        const uint32_t count = gf_rows(read);
+        uint32_t bi = 0, ai = 0;
+        uint64_t bd = UINT64_MAX, ad = UINT64_MAX;
+        for (uint32_t i = 1; i < count; i++) {
+            const uint32_t *e = w + i * O2N_GMEM_ENTRY_WORDS;
+            const uint64_t d = gf_u64(e + 4), os = gf_u64(e) + d, oe = gf_u64(e + 2) + d;
+            if (oe <= lo && lo - oe < bd) {
+                bd = lo - oe;
+                bi = i;
+            } else if (os >= hi && os - hi < ad) {
+                ad = os - hi;
+                ai = i;
+            }
+        }
+        O2N_ERR("NVN: raw table: the dispatch at fault read table 0x%lx: %u rows, %u bytes",
+                (unsigned long)want, count ? count - 1 : 0, read->snapshot.bytes);
+        if (bi) {
+            gf_row_log("the output nearest below the page", bi, read,
+                       w + bi * O2N_GMEM_ENTRY_WORDS);
+        }
+        if (ai) {
+            gf_row_log("the output nearest above the page", ai, read,
+                       w + ai * O2N_GMEM_ENTRY_WORDS);
+        }
+    }
+    O2N_ERR("NVN: raw table audit: %lu pieces checked at pool walks, %lu outside their block or "
+            "past 40 bits (each logged when first seen)",
+            (unsigned long)g_gmem_audit_pieces, (unsigned long)g_gmem_audit_bad);
+    /* A shader code pool's made-up address, (1 << 40) + (slot << 32), is
+       (slot & 0xff) << 32 to the GPU, which drops the bits past 40. */
+    uint32_t pools = 0;
+    const uint32_t top = nvn_pools_top(), h8 = (uint32_t)(lo >> 32) & 0xff;
+    for (uint32_t s = h8 ? h8 : 256; s <= top && pools < 8; s += 256) {
+        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+        if (!h->used || !(h->flags & NVN_POOL_SHADER_CODE)) {
+            continue;
+        }
+        pools++;
+        const uint64_t off = lo & 0xffffffffull;
+        O2N_ERR("NVN: raw table: pool %u holds shader code (0x%lx bytes, flags 0x%x); its "
+                "made-up address 0x%lx is 0x%lx to the GPU; the page is at +0x%lx of it, %s",
+                s, (unsigned long)h->size, h->flags, (unsigned long)NVN_SHADER_POOL_GPU(s),
+                (unsigned long)(NVN_SHADER_POOL_GPU(s) % GMEM_GPU_VA), (unsigned long)off,
+                off < h->size ? "inside the pool" : "past its end");
+    }
+    if (!pools) {
+        O2N_ERR("NVN: raw table: no shader code pool's made-up address lands on the page's 4 GiB "
+                "once cut to 40 bits");
+    }
 }
 
 /* Queue i's channel has signalled its error, found before a submit of
@@ -19363,12 +19624,16 @@ static void gpu_fault_report(uint32_t i, uint32_t at)
     }
     char who[16];
     snprintf(who, sizeof(who), "queue %u", i + 1);
+    g_fault_new = false;
     gpu_channel_log(who, q->q);
     if (!g_trail_logged) {
         g_trail_logged = true;
         task_trail_log(0);
     }
-    ct_log(i);
+    const CtDispatch *culprit = ct_log(i);
+    if (g_fault_new) {
+        gmem_fault_log(g_fault_addr, culprit); /* EVT107 */
+    }
     /* Only what was submitted can have failed: the records of the
        submits sent, not the ones a submit about to go would send.
        The newest list whose progress report is in brackets it from

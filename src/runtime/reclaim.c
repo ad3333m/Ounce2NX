@@ -664,6 +664,31 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
     return more;
 }
 
+/* The threads a pause passed over because the game had not started them
+   (o2n/gate.h o2n_gate_thread_unstarted; the kernel refuses to pause one,
+   InvalidState 0xfa01, and one title keeps seven such threads while it loads:
+   every pass stopped there, and neither zero pages nor packing gave anything
+   back). Called with every other game thread paused: one still not started
+   cannot start now, as only a game thread starts it; one started meanwhile is
+   paused here. false: it could not be (the pause is given up). */
+static bool pause_unstarted(const uint32_t *handles, bool *paused, const bool *unstarted,
+                            uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (!unstarted[i] || o2n_gate_thread_unstarted(handles[i])) {
+            continue;
+        }
+        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
+        paused[i] = R_SUCCEEDED(rc);
+        s32 idx = -1;
+        if (!paused[i] && rc != KERNELRESULT(InvalidHandle) &&
+            R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* One pause: the game's threads stopped, the runs from *next on reclaimed
    until the time is up or want is met (kept: the data finalized pools left
    instead, 1 without the reused runs and 2 with them, *more as kept_batch
@@ -674,6 +699,7 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
 {
     uint32_t handles[O2N_GATE_MAX_THREADS];
     bool paused[O2N_GATE_MAX_THREADS];
+    bool unstarted[O2N_GATE_MAX_THREADS] = {0};
     uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
     bool ok = true;
     u64 self = 0;
@@ -693,14 +719,24 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
         if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue; /* a closed handle: the thread exited */
         }
+        /* A thread the game has not started yet runs nothing: seen again
+           below, once the others are paused. */
+        if (o2n_gate_thread_unstarted(handles[i])) {
+            unstarted[i] = true;
+            continue;
+        }
         /* A thread that has exited (its handle is signalled) cannot be
-           paused, and does not run; anything else (a thread not started yet,
-           or paused by someone else) stops the pass. */
+           paused, and does not run; anything else (paused by someone else)
+           stops the pass. */
         s32 idx = -1;
         if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
             g_stat.last_rc = rc;
             ok = false;
         }
+    }
+    if (ok && !pause_unstarted(handles, paused, unstarted, n)) {
+        g_stat.last_rc = KERNELRESULT(InvalidState);
+        ok = false;
     }
     bool own_ok = false;
     if (ok) {
@@ -921,6 +957,7 @@ static bool pack_batch(uint32_t n, uint64_t *got)
 {
     uint32_t handles[O2N_GATE_MAX_THREADS];
     bool paused[O2N_GATE_MAX_THREADS];
+    bool unstarted[O2N_GATE_MAX_THREADS] = {0};
     /* No shader code drop may unmap a chunk this pause reads (o2n/pack.h). */
     if (!o2n_pack_pause_begin()) {
         for (uint32_t i = 0; i < n; i++) {
@@ -946,10 +983,17 @@ static bool pack_batch(uint32_t n, uint64_t *got)
         if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue;
         }
+        if (o2n_gate_thread_unstarted(handles[i])) {
+            unstarted[i] = true;
+            continue;
+        }
         s32 idx = -1;
         if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
             ok = false;
         }
+    }
+    if (ok && !pause_unstarted(handles, paused, unstarted, nt)) {
+        ok = false;
     }
     bool done[PACK_BATCH] = {0};
     if (ok) {

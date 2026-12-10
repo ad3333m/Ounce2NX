@@ -127,6 +127,11 @@ const char *o2n_gate_svc_name(uint32_t n)
 static uint32_t g_threads[O2N_GATE_MAX_THREADS];
 static uint64_t g_thread_arg[O2N_GATE_MAX_THREADS]; /* CreateThread's argument */
 static uint32_t g_threads_full; /* a game thread the list could not hold */
+/* 1: the game made the thread (CreateThread) and has not started it yet
+   (StartThread). The kernel refuses to pause such a thread (InvalidState), and
+   it runs nothing: a pause of the game passes over it (o2n_gate_thread_unstarted).
+   One title keeps seven threads that way while it loads. */
+static uint8_t g_thread_unstarted[O2N_GATE_MAX_THREADS];
 
 /* The core a game thread was pinned to (a one-core mask, or CreateThread's
    core), by thread id, for cores 3 and up, which fold onto 0..2: svc
@@ -295,8 +300,29 @@ static void forget_thread(uint32_t handle)
         if (__atomic_compare_exchange_n(&g_threads[i], &h, 0, false, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_thread_arg[i], 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_thread_unstarted[i], 0, __ATOMIC_RELEASE);
         }
     }
+}
+
+static void mark_thread_unstarted(uint32_t handle, uint8_t unstarted)
+{
+    for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
+        if (__atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) == handle) {
+            __atomic_store_n(&g_thread_unstarted[i], unstarted, __ATOMIC_SEQ_CST);
+            return;
+        }
+    }
+}
+
+bool o2n_gate_thread_unstarted(uint32_t handle)
+{
+    for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
+        if (__atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) == handle) {
+            return __atomic_load_n(&g_thread_unstarted[i], __ATOMIC_SEQ_CST) != 0;
+        }
+    }
+    return false;
 }
 
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max)
@@ -1693,6 +1719,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
             }
             o2n_gate_note_thread((uint32_t)r[1]);
             note_thread_arg((uint32_t)r[1], in[2]);
+            mark_thread_unstarted((uint32_t)r[1], 1);
             /* -2: the process's default core, which the kernel makes the
                thread's only core. The game's main thread is pinned there
                too, and the kernel never switches between threads of one
@@ -1713,6 +1740,12 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
                  (unsigned long)tid);
         break;
     }
+    case 0x09: /* StartThread */
+        /* Marked before the call: from here on the thread may run, and a pause
+           of the game must pause it or stop (o2n_gate_thread_unstarted). */
+        mark_thread_unstarted((uint32_t)r[0], 0);
+        o2n_svc_invoke(r, 0x09);
+        break;
     case 0x0B: /* SleepThread */
         /* 0, -1 and -2 are yields, which hand the core only to threads of
            the same priority. The game spins on locks with yields (its

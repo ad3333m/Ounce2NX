@@ -8100,6 +8100,9 @@ static uint64_t g_off_drops[3];
    whether each queue's last command was in one. */
 static uint64_t g_ce_runs;
 static bool g_ce_run[NVN_MAX_QUEUES];
+/* SetRenderEnableConditional calls put on the GPU (rc_set), and the times
+   the render enable went back to always after one (rc_off). */
+static uint64_t g_rc_sets, g_rc_offs;
 /* Queue and command buffer waits left out because their sync was never
    fenced, and on a pass summary frame the order of fences, waits and
    submits (sync_note). */
@@ -8877,6 +8880,8 @@ static void mrb_log(uint64_t n)
              (unsigned long)g_wait_unfenced);
     O2N_INFO("NVN mesh rb: %lu runs of copies so far, each between two full barriers",
              (unsigned long)g_ce_runs);
+    O2N_INFO("NVN mesh rb: %lu conditional rendering sets on the GPU so far, %lu ends",
+             (unsigned long)g_rc_sets, (unsigned long)g_rc_offs);
     csrb_log();
     for (uint32_t i = 0; i < g_mrb_disp_n; i++) {
         const uint32_t *d = (const uint32_t *)(base + MRB_DISP_AT + i * 16u);
@@ -11231,6 +11236,7 @@ typedef struct {
     uint32_t pt0;                /* the pass time mark at its start + 1, 0 for none (pt_mark) */
     DkDepthStencilState ds0;     /* the depth state at its first draw */
     bool have_ds0;
+    uint32_t cond;               /* draws and clears under conditional rendering */
 } PassSum;
 static PassSum g_pass[PASS_QUEUES];
 static const char *const k_cmp_name[9] = {"?",       "never",     "less",   "equal",  "lequal",
@@ -11913,11 +11919,15 @@ static void pass_flush(uint32_t qi)
                  p->ds0.depthTestEnable ? k_cmp_name[f < 9 ? f : 0] : "",
                  p->ds0.depthWriteEnable ? "written" : "not written");
     }
+    char cnd[64] = "";
+    if (p->cond) {
+        snprintf(cnd, sizeof(cnd), "; %u draws and clears under conditional rendering", p->cond);
+    }
     O2N_INFO("NVN pass q%u: %u colour, tex %u (%ux%u fmt 0x%x), depth tex %u; viewport %dx%d: "
-             "%u draws (%u mesh; %lu skipped), %u clears, %u dispatches, %u copies%s%s",
+             "%u draws (%u mesh; %lu skipped), %u clears, %u dispatches, %u copies%s%s%s",
              qi + 1, p->ncolor, p->tex, p->w, p->h, p->fmt, p->depth, p->vw, p->vh, p->draws,
              p->mesh, (unsigned long)(q->skipped_draws - p->skipped0), p->clears, p->dispatches,
-             p->copies, over, dss);
+             p->copies, over, dss, cnd);
 }
 
 /* Adds the ids of the first n handles to a pass's list of 4 (no repeats). */
@@ -12116,7 +12126,8 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
                        0,
                        0,
                        {0},
-                       false};
+                       false,
+                       0};
         p->pt0 = pt_mark(q->cb);
         for (uint32_t i = 0; i < r->ncolor && i < 8; i++) {
             p->color[i] = r->color[i];
@@ -12130,7 +12141,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     if (!p->open) {
         /* Work before the frame's first bind: a pass without targets. */
         *p = (PassSum){true, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, q->skipped_draws, {{0}}, {0}, 0,
-                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0, 0, {0}, false};
+                       {0}, 0, {0}, 0, 0, 0, 0, 0, 0, 0, {0}, false, 0};
         p->pt0 = pt_mark(q->cb);
     }
     switch (op) {
@@ -12154,6 +12165,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         }
         p->draws++;
         p->mesh += op == OP_MESH_DRAW;
+        p->cond += q->rs.render_cond != 0;
         if (p->tw && p->th) {
             /* A viewport larger than the targets is clipped, not scaled:
                what it draws lands bigger and offset. */
@@ -12172,6 +12184,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_CLEAR_DS:
     case OP_CLEAR_TEX:
         p->clears++;
+        p->cond += q->rs.render_cond != 0;
         break;
     case OP_DISPATCH:
     case OP_DISPATCH_INDIRECT:
@@ -12215,9 +12228,10 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         uint32_t bits; /* o2n_vsnprintf has no %f */
         memcpy(&bits, &r->depth, 4);
         O2N_INFO("NVN pass clear q%u pass %lu: depth bits 0x%08x (%s), stencil %u (mask 0x%x); "
-                 "depth tex %u",
+                 "depth tex %u%s",
                  qi + 1, (unsigned long)g_pass_count, bits, r->depth_mask ? "written" : "kept",
-                 r->stencil & 0xFF, r->stencil_mask & 0xFF, p->depth);
+                 r->stencil & 0xFF, r->stencil_mask & 0xFF, p->depth,
+                 q->rs.render_cond ? "; under conditional rendering" : "");
     }
 }
 
@@ -13897,6 +13911,38 @@ static float st_f(const RecWords *r, uint32_t i)
     return f;
 }
 
+/* o2n-deko3d.patch (third_party/deko3d): the 3D engine's render enable, which
+   deko3d has no call for. mode: 0 never, 1 always, 3 render if the 64-bit
+   values at iova and iova + 16 are equal, 4 if they differ. The GPU reads
+   them when it reaches the draws, so counters written just before count. */
+void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova);
+
+/* NVN SetRenderEnableConditional on the GPU: NVNconditionalRenderMode 0
+   renders if the two counters are equal, 1 if they differ. Draws and clears
+   follow it; compute and copies do not (NVN has their own calls). */
+static void rc_set(NvnQueueHost *q, uint32_t nvn_mode, uint64_t a)
+{
+    o2n_dkCmdBufSetRenderEnable(q->cb, nvn_mode ? 4u : 3u, a);
+    q->rs.render_cond = 1;
+    if (g_rc_sets++ < 4) {
+        O2N_INFO("NVN: conditional rendering on the GPU (queue %u, record %lu): draws and "
+                 "clears go on only if the counters at 0x%lx and 0x%lx are %s",
+                 (uint32_t)(q - g_nvn.queues) + 1, (unsigned long)q->records, (unsigned long)a,
+                 (unsigned long)(a + 16), nvn_mode ? "different" : "equal");
+    }
+}
+
+/* Back to always rendering: at SetRenderEnable, and at a submit's end so the
+   runtime's own work and the next submit start unconditional. */
+static void rc_off(NvnQueueHost *q)
+{
+    if (q->rs.render_cond) {
+        o2n_dkCmdBufSetRenderEnable(q->cb, 1, 0);
+        q->rs.render_cond = 0;
+        g_rc_offs++;
+    }
+}
+
 static void state_op(NvnQueueHost *q, const RecWords *r)
 {
     NvnReplayState *rs = &q->rs;
@@ -13981,8 +14027,19 @@ static void state_op(NvnQueueHost *q, const RecWords *r)
         break;
     }
     case ST_RENDER_ENABLE:
+        rc_off(q);
         rs->render_off = w1 == 0;
         break;
+    case ST_RENDER_COND: {
+        uint64_t a = r->n > 3 ? (uint64_t)r->words[2] | (uint64_t)r->words[3] << 32 : 0;
+        if (!a || w1 > 1) {
+            ONCE("NVN: SetRenderEnableConditional mode %u, counters 0x%lx: left out", w1,
+                 (unsigned long)a);
+            break;
+        }
+        rc_set(q, w1, a);
+        break;
+    }
     case ST_COMPUTE_ENABLE:
         rs->compute_off = w1 == 0;
         break;
@@ -16088,6 +16145,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     }
     ds_mark(q, O2N_DT_NONE, DS_END);
     q->rs.unshown = 0;
+    rc_off(q);
     cs_submit_edge();
     ring_submit(q);
     if (q->submits <= 3 || (q->submits & (q->submits - 1)) == 0) {

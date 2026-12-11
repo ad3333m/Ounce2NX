@@ -1528,6 +1528,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_map_headroom_mib and gpu_map_small_headroom_mib must be 0 to 1024",
              O2N_GAME_INFO_NAME, gi->headroom_bad_line);
     }
+    if (gi->pool_share_bad_line) {
+        FAIL("%s line %u: gpu_pool_share_kib must be 0 or a power of two from 128 to 4096",
+             O2N_GAME_INFO_NAME, gi->pool_share_bad_line);
+    }
+    if (gi->reserve_bad_line) {
+        FAIL("%s line %u: memory_reserve_mib must be 0 to 256", O2N_GAME_INFO_NAME,
+             gi->reserve_bad_line);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -2206,6 +2214,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      "maps of 1 MiB or less (gpu_map_headroom_mib, gpu_map_small_headroom_mib)",
                      O2N_GAME_INFO_NAME, big, small);
         }
+    }
+    o2n_nvn_set_pool_share(gi->pool_share_kib);
+    if (gi->pool_share_kib) {
+        O2N_INFO("%s: memory pools of 64 KiB or less share GPU blocks over %u KiB windows of lazy "
+                 "memory (gpu_pool_share_kib)",
+                 O2N_GAME_INFO_NAME, gi->pool_share_kib);
+    }
+    o2n_nvn_set_reserve(gi->reserve_mib);
+    if (gi->reserve_mib) {
+        O2N_INFO("%s: %u MiB held from the first frame on for maps that find no memory, given "
+                 "back 16 MiB at a time (memory_reserve_mib)",
+                 O2N_GAME_INFO_NAME, gi->reserve_mib & ~7u);
     }
     o2n_nvn_set_cached_pools(gi->cached_pools);
     O2N_INFO("%s: the game's CPU-cached memory pools are %s for the CPU in their GPU memory "

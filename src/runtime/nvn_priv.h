@@ -336,6 +336,11 @@ typedef struct NvnRange {
     uint64_t gpu;
     bool image; /* has deko3d's image mappings (textures can use it) */
     bool fine;  /* a texture's own block (range_get_tex): never a buffer's or a game address's */
+    /* gpu_pool_share_kib: 1 + the shared block (nvn_dk.c g_share) mb is, whose
+       GPU address is not gpu (0: mb is the range's own); share_uc: the range's
+       pages were made uncached for the CPU by the runtime, not by deko3d. */
+    uint32_t share;
+    bool share_uc;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
     struct NvnRange *next;
 } NvnRange;

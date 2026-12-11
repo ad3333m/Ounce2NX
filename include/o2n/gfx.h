@@ -242,6 +242,18 @@ void o2n_nvn_set_trails(bool on);
    free when lazy memory is mapped for the GPU, for any map and for maps of
    1 MiB or less. Boot, before the game. */
 void o2n_nvn_set_map_headroom(uint32_t mib, uint32_t small_mib);
+/* gpu_pool_share_kib (o2n/config.h): the window of shared GPU blocks for
+   small pools in KiB, 0 for none. Boot, before the game. */
+void o2n_nvn_set_pool_share(uint32_t kib);
+/* memory_reserve_mib (o2n/config.h): MiB to hold (in 8 MiB steps), 0 for
+   none. Boot, before the game. The supervisor takes what is missing when
+   free_now leaves floor free after it (o2n_nvn_reserve_take: returns the
+   bytes taken), gives it back in parts when a map found no memory
+   (o2n_nvn_reserve_give: returns the bytes given back); held: bytes held now. */
+void o2n_nvn_set_reserve(uint32_t mib);
+uint64_t o2n_nvn_reserve_take(uint64_t free_now, uint64_t floor);
+uint64_t o2n_nvn_reserve_give(uint64_t bytes);
+uint64_t o2n_nvn_reserve_held(void);
 /* gpu_cached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */
 void o2n_nvn_set_cached_pools(uint32_t mode);
 /* gpu_pool_parts (o2n/config.h): MiB, 0 for none. Boot, before the game. */

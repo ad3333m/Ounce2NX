@@ -310,6 +310,18 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
     atomics instead of a compare-and-swap loop. The host file's
     `QueryHostSharedStoreAtomics` turns it on. All 491 mesh shaders store
     their primitive indices this way.
+  - `gpu_pool_share_kib` lets pools of 64 KiB or less share one GPU block
+    per aligned window of that size. In EVT127, 2608 such pools each had a
+    block of their own. Each block took about 1 ms to make and about
+    1.5 KiB of the GPU driver's memory. Those pools sat in 206 distinct
+    2 MiB windows. The shared block stays CPU-cached; only the pools that
+    ask for uncached memory have their own pages made uncached. A window
+    whose memory outside the pool is mostly unmapped is left out.
+  - `memory_reserve_mib` holds that much memory from the first frame on,
+    while enough is free. When a map finds no memory (a lazy chunk, a
+    packed chunk coming back, or a GPU map), 16 MiB of it goes back at
+    once, before any reclaim pass. EVT121 and EVT124 ended out of memory
+    this way.
 
 ### What it took
 

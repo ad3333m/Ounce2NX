@@ -504,6 +504,24 @@ typedef struct {
     bool headroom_set;
     bool small_headroom_set;
     uint32_t headroom_bad_line;
+    /* gpu_pool_share_kib = <KiB>: 0 (the default) gives every memory pool
+       GPU memory blocks of its own. A power of two from 128 to 4096: a pool
+       of 64 KiB or less in lazy memory gets its range in one block over the
+       aligned window of that size that holds it, shared by the pools there
+       (nvn_dk.c share_range; the block is CPU-cached, the pools' own pages
+       uncached where they ask for it). A window whose lazy memory outside the
+       pool is more than a quarter unmapped is left out. An invalid line sets
+       pool_share_bad_line; the boot refuses. */
+    uint32_t pool_share_kib;
+    uint32_t pool_share_bad_line;
+    /* memory_reserve_mib = <MiB>, 0..256: 0 (the default) keeps no reserve.
+       Otherwise the runtime holds that much memory from the game's first
+       frame and gives it back, in parts, when a lazy chunk, a packed chunk or
+       a GPU map finds no memory (a crash turns into a slowdown); it takes it
+       again when that much is free over the reclaim mark. An invalid line
+       sets reserve_bad_line; the boot refuses. */
+    uint32_t reserve_mib;
+    uint32_t reserve_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU
        (O2N_CACHED_POOLS_*). The Switch 2's nvnMemoryPoolFlushMappedRange

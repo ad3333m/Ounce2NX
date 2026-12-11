@@ -1176,6 +1176,19 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->headroom_bad_line) {
                 gi->headroom_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_pool_share_kib") == 0) {
+            if (parse_u64(val, &u) &&
+                (u == 0 || (u >= 128 && u <= 4096 && (u & (u - 1)) == 0))) {
+                gi->pool_share_kib = (uint32_t)u;
+            } else if (!gi->pool_share_bad_line) {
+                gi->pool_share_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_reserve_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 256) {
+                gi->reserve_mib = (uint32_t)u;
+            } else if (!gi->reserve_bad_line) {
+                gi->reserve_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_cached_pools") == 0) {
             static const char *const k_cp[] = {"uncached", "cached"};
             int i2 = lookup(val, k_cp, 2);

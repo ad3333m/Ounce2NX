@@ -1299,7 +1299,11 @@ def ini_text(profile):
                           ("gpu_map_headroom_mib", 1024,
                            "MiB left free for the game when lazy memory is mapped for the GPU"),
                           ("gpu_map_small_headroom_mib", 1024,
-                           "The same for GPU maps of 1 MiB or less")):
+                           "The same for GPU maps of 1 MiB or less"),
+                          ("gpu_pool_share_kib", 4096,
+                           "Window of the GPU blocks small pools share, 0 for none"),
+                          ("memory_reserve_mib", 256,
+                           "MiB held for maps that find no memory, 0 for none")):
         v = read_number(profile, key, hi)
         if v is not None:
             info += "# %s (o2n/config.h).\n" % note

@@ -179,6 +179,15 @@ static bool gpu_channel_signalled(DkQueue dq)
 static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo);
 static uint64_t g_ring_rec_lo[NVN_MAX_QUEUES];
 
+/* memory_reserve_mib (o2n/config.h): memory held as the heap's end past the
+   GPU arena, which nothing touches; given back in parts with SetHeapSize
+   when a map finds no memory (o2n_nvn_reserve_give). EVT124 ran out on about
+   68 MiB of packed memory coming back at a scene load; EVT121 on a lazy
+   chunk. Under g_arena_lock, as the arena's own SetHeapSize calls, which
+   keep it at the end. */
+static uint64_t g_res_want, g_res_held, g_res_given, g_res_taken;
+static uint32_t g_res_gives;
+
 static bool arena_grow(size_t need)
 {
     if (!__atomic_load_n(&g_o2n_gate.lazy, __ATOMIC_ACQUIRE)) {
@@ -190,10 +199,10 @@ static bool arena_grow(size_t need)
         return false;
     }
     void *base = NULL;
-    Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + add);
+    Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + add + g_res_held);
     if (R_FAILED(rc)) {
         O2N_ERR("NVN: GPU arena: SetHeapSize(0x%lx) failed: 0x%x",
-                (unsigned long)(g_o2n_gate.heap_reserve + g_arena_size + add), rc);
+                (unsigned long)(g_o2n_gate.heap_reserve + g_arena_size + add + g_res_held), rc);
         return false;
     }
     uint8_t *start = (uint8_t *)base + g_o2n_gate.heap_reserve;
@@ -251,11 +260,11 @@ static void arena_trim(void)
     size_t keep = o2n_slab_trim(&g_arena, GPU_ARENA_STEP);
     if (keep < was) {
         void *base = NULL;
-        Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + keep);
+        Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + keep + g_res_held);
         if (R_FAILED(rc)) {
             o2n_slab_grow(&g_arena, was);
             O2N_ERR("NVN: GPU arena: SetHeapSize(0x%lx) to give back its end failed: 0x%x",
-                    (unsigned long)(g_o2n_gate.heap_reserve + keep), rc);
+                    (unsigned long)(g_o2n_gate.heap_reserve + keep + g_res_held), rc);
         } else {
             g_arena_size = keep;
             O2N_INFO("NVN: GPU arena %lu MiB, %lu MiB given back (%lu KiB in use)",
@@ -269,6 +278,77 @@ static void arena_trim(void)
 void o2n_gpu_arena_trim(void)
 {
     arena_trim();
+}
+
+void o2n_nvn_set_reserve(uint32_t mib)
+{
+    g_res_want = ((uint64_t)mib << 20) & ~(GPU_ARENA_STEP - 1);
+}
+
+/* Sets the reserve to `held` bytes (a multiple of GPU_ARENA_STEP) with one
+   SetHeapSize. Under g_arena_lock. */
+static bool reserve_set(uint64_t held)
+{
+    void *base = NULL;
+    Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + held);
+    if (R_FAILED(rc)) {
+        static uint32_t told;
+        if (told++ < 4) {
+            O2N_ERR("memory reserve: SetHeapSize(0x%lx) for %lu MiB held failed: 0x%x",
+                    (unsigned long)(g_o2n_gate.heap_reserve + g_arena_size + held),
+                    (unsigned long)(held >> 20), rc);
+        }
+        return false;
+    }
+    g_res_held = held;
+    return true;
+}
+
+uint64_t o2n_nvn_reserve_held(void)
+{
+    return __atomic_load_n(&g_res_held, __ATOMIC_RELAXED);
+}
+
+uint64_t o2n_nvn_reserve_give(uint64_t bytes)
+{
+    if (!g_res_held || !bytes) {
+        return 0;
+    }
+    o2n_spin_lock(&g_arena_lock);
+    uint64_t step = (bytes + GPU_ARENA_STEP - 1) & ~(GPU_ARENA_STEP - 1);
+    uint64_t now = g_res_held, left = now > step ? now - step : 0;
+    uint64_t got = reserve_set(left) ? now - left : 0;
+    o2n_spin_unlock(&g_arena_lock);
+    if (got) {
+        g_res_given += got;
+        g_res_gives++;
+        O2N_INFO("memory reserve: %lu MiB given back for a map that found no memory (%lu MiB "
+                 "held now; %u times, %lu MiB in all)",
+                 (unsigned long)(got >> 20), (unsigned long)(left >> 20), g_res_gives,
+                 (unsigned long)(g_res_given >> 20));
+    }
+    return got;
+}
+
+uint64_t o2n_nvn_reserve_take(uint64_t free_now, uint64_t floor)
+{
+    if (!g_res_want || g_res_held >= g_res_want ||
+        free_now < g_res_want - g_res_held + floor ||
+        !__atomic_load_n(&g_o2n_gate.lazy, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    o2n_spin_lock(&g_arena_lock);
+    uint64_t was = g_res_held;
+    bool ok = reserve_set(g_res_want);
+    o2n_spin_unlock(&g_arena_lock);
+    if (!ok) {
+        return 0;
+    }
+    g_res_taken += g_res_want - was;
+    O2N_INFO("memory reserve: %lu MiB held for maps that find no memory (memory_reserve_mib; %lu "
+             "MiB taken in all)",
+             (unsigned long)(g_res_want >> 20), (unsigned long)(g_res_taken >> 20));
+    return g_res_want - was;
 }
 
 void *o2n_gpu_arena_alloc(size_t align, size_t size)
@@ -3360,6 +3440,10 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     uint64_t room = need <= GPU_MAP_SMALL ? g_map_small_headroom : g_map_headroom;
+    /* The memory reserve (memory_reserve_mib) is kept for the game too: part
+       of the headroom, given back first when the rest is short. */
+    uint64_t held = o2n_nvn_reserve_held();
+    room = room > held ? room - held : 0;
     if (used + need + room > total) {
         /* Zero pages of the game's heap first (o2n/reclaim.h); the map is
            refused if the pass finds too little, so it counts as failed. */
@@ -3425,6 +3509,240 @@ uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size)
 /* Partial blocks made so far (the frame pacing report). */
 static uint64_t g_nvn_blocks_made;
 
+/* gpu_pool_share_kib (o2n/config.h): small pools share GPU memory blocks.
+   EVT127 made 2608 pools of 64 KiB or less (23 MiB), each with a block of
+   its own, in 206 distinct 2 MiB windows of lazy memory; a block took 0.75 to
+   2.8 ms to make (2 to 9 ms a frame) and about 1.5 KiB of the GPU driver's 24
+   MiB (EVT124: 7.8 MiB left after 9116 blocks; when it runs out the system
+   goes down). A pool of SHARE_POOL_MAX or less in lazy memory gets a range
+   in the block over the aligned window of g_share_win that holds it, made at
+   its first pool and kept while a pool uses it. The block is CPU-cached:
+   deko3d would make every page of the window uncached for the CPU (libnx
+   nvMapCreate), the game's heap between the pools too; a pool that wants
+   CPU-uncached memory has its own pages made so here (and cached again when
+   it goes), as nvMapCreate does for a block of its own. The window is in the
+   pools' spans the reclaim and packing leave alone (o2n_nvn_pool_spans*),
+   published under the pause lock before it is mapped, so a reclaim batch
+   either ended before or sees it. A window whose lazy memory outside the
+   pool is more than a quarter unmapped is not made (the pool gets its own
+   block): mapping it would cost memory near the limit. Its textures get the
+   runtime's own image mappings, so only when those work. Service thread. */
+#define SHARE_POOL_MAX 0x10000ull
+#define SHARE_MAX 2048u
+typedef struct {
+    uint64_t lo, size; /* CPU range; size 0: a free entry (read by the span walks) */
+    DkMemBlock mb;
+    uint64_t gpu;
+    uint32_t gflags, refs;
+} ShareWin;
+static ShareWin *g_share; /* SHARE_MAX entries from the first shared block on (not at boot) */
+static uint32_t g_share_top;
+static uint64_t g_share_win;
+static uint64_t g_share_made, g_share_gone, g_share_joins, g_share_cold, g_share_fail;
+static uint32_t g_share_live;
+
+void o2n_nvn_set_pool_share(uint32_t kib)
+{
+    g_share_win = (uint64_t)kib << 10;
+}
+
+static void share_drop(ShareWin *s)
+{
+    if (s->mb) {
+        dkMemBlockDestroy(s->mb);
+        g_share_live--;
+        g_share_gone++;
+    }
+    s->mb = NULL;
+    s->refs = 0;
+    __atomic_store_n(&s->size, 0, __ATOMIC_RELEASE); /* the reclaim may take it again */
+}
+
+static void share_leave(NvnPoolHost *h, NvnRange *e)
+{
+    ShareWin *s = &g_share[e->share - 1];
+    if (e->share_uc) {
+        svcSetMemoryAttribute(h->cpu + e->lo, e->hi - e->lo, MemAttr_IsUncached, 0);
+    }
+    if (s->refs && --s->refs == 0) {
+        share_drop(s);
+    }
+}
+
+/* Pool `slot`'s range in a shared block, published as range_make does; NULL
+   when it does not qualify or fails (it then gets a block of its own). */
+static NvnRange *share_range(uint32_t slot, NvnPoolHost *h)
+{
+    O2nCommit *c = &g_o2n_commit;
+    uint64_t cpu = (uint64_t)(uintptr_t)h->cpu, size = h->size;
+    if (!g_share_win || size > SHARE_POOL_MAX || h->alias || !o2n_nvn_own_images() ||
+        (h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL | NVN_POOL_PHYSICAL |
+                     NVN_POOL_COMPRESSIBLE)) ||
+        !o2n_commit_inside(c, cpu) || !h->win || h->nwin != 1) {
+        return NULL;
+    }
+    if (!g_share) {
+        ShareWin *a = calloc(SHARE_MAX, sizeof(*a));
+        if (!a) {
+            return NULL;
+        }
+        __atomic_store_n(&g_share, a, __ATOMIC_RELEASE);
+    }
+    uint32_t pf = pool_dk_flags(h);
+    uint32_t gf = pf & DkMemBlockFlags_GpuAccessMask;
+    /* Uncached and no-access pools: deko3d's block of their own would be
+       CPU-uncached (libnx nvMapCreate), with the cache flushed first, so a
+       dirty line of the game's heap never lands on the GPU's writes. */
+    bool uc = (pf & DkMemBlockFlags_CpuAccessMask) != DkMemBlockFlags_CpuCached;
+    uint32_t k = SHARE_MAX, free_k = SHARE_MAX;
+    for (uint32_t i = 0; i < g_share_top; i++) {
+        ShareWin *s = &g_share[i];
+        if (!s->size) {
+            free_k = free_k == SHARE_MAX ? i : free_k;
+        } else if (s->mb && s->gflags == gf && s->lo <= cpu && cpu + size <= s->lo + s->size) {
+            k = i;
+            break;
+        }
+    }
+    if (k == SHARE_MAX) {
+        uint64_t wlo = cpu & ~(g_share_win - 1);
+        uint64_t whi = (cpu + size + g_share_win - 1) & ~(g_share_win - 1);
+        if (!o2n_commit_inside(c, wlo) || !o2n_commit_inside(c, whi - 1) ||
+            whi - wlo > 0xFFFFF000ull) {
+            return NULL;
+        }
+        uint64_t out = o2n_commit_unmapped(c, wlo, whi - wlo);
+        uint64_t own = o2n_commit_unmapped(c, cpu, size);
+        out = out > own ? out - own : 0;
+        if (out > (whi - wlo) / 4) {
+            g_share_cold++;
+            return NULL;
+        }
+        if (free_k == SHARE_MAX) {
+            if (g_share_top >= SHARE_MAX) {
+                return NULL;
+            }
+            free_k = g_share_top;
+        }
+        ShareWin *s = &g_share[free_k];
+        o2n_pause_lock();
+        s->lo = wlo;
+        s->gflags = gf;
+        s->refs = 0;
+        s->mb = NULL;
+        __atomic_store_n(&s->size, whi - wlo, __ATOMIC_RELEASE);
+        if (free_k == g_share_top) {
+            __atomic_store_n(&g_share_top, free_k + 1, __ATOMIC_RELEASE);
+        }
+        o2n_pause_unlock();
+        uint64_t t0 = armGetSystemTick();
+        if (gpu_commit(h, slot, wlo, whi - wlo) != 0) {
+            share_drop(s);
+            return NULL;
+        }
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)(whi - wlo));
+        mm.storage = (void *)(uintptr_t)wlo;
+        mm.flags = DkMemBlockFlags_CpuCached | gf;
+        g_space_pool = slot;
+        DkMemBlock mb = memblock_create(&mm);
+        if (!mb) {
+            if (g_share_fail++ < 4) {
+                O2N_ERR("NVN: memory pool %u: a shared block over 0x%lx..0x%lx failed; the pool "
+                        "gets a block of its own",
+                        slot, (unsigned long)wlo, (unsigned long)whi);
+            }
+            share_drop(s);
+            return NULL;
+        }
+        s->mb = mb;
+        s->gpu = dkMemBlockGetGpuAddr(mb);
+        g_blk_ticks += armGetSystemTick() - t0;
+        g_nvn_blocks_made++;
+        g_share_made++;
+        g_share_live++;
+        k = free_k;
+        if (g_share_made <= 2 || !(g_share_made & (g_share_made - 1))) {
+            O2N_INFO("NVN: shared GPU block %lu over 0x%lx..0x%lx (pool %u first; %u live, %lu "
+                     "pools joined so far, %lu windows left out as mostly unmapped)",
+                     (unsigned long)g_share_made, (unsigned long)wlo, (unsigned long)whi, slot,
+                     g_share_live, (unsigned long)g_share_joins, (unsigned long)g_share_cold);
+        }
+    }
+    ShareWin *s = &g_share[k];
+    if (uc) {
+        armDCacheFlush(h->cpu, size);
+        Result rc = svcSetMemoryAttribute(h->cpu, size, MemAttr_IsUncached, MemAttr_IsUncached);
+        if (R_FAILED(rc)) {
+            if (g_share_fail++ < 4) {
+                O2N_ERR("NVN: memory pool %u: making its pages uncached for a shared block "
+                        "failed: 0x%x; the pool gets a block of its own",
+                        slot, rc);
+            }
+            if (!s->refs) {
+                share_drop(s);
+            }
+            return NULL;
+        }
+        pool_attr_check(slot, h->cpu, size, DkMemBlockFlags_CpuUncached);
+    }
+    NvnRange *e = calloc(1, sizeof(*e));
+    if (!e) {
+        if (uc) {
+            svcSetMemoryAttribute(h->cpu, size, MemAttr_IsUncached, 0);
+        }
+        if (!s->refs) {
+            share_drop(s);
+        }
+        return NULL;
+    }
+    s->refs++;
+    e->lo = 0;
+    e->hi = size;
+    e->mb = s->mb;
+    e->gpu = s->gpu + (cpu - s->lo);
+    e->image = false; /* deko3d's image mappings would start at the window */
+    e->share = k + 1;
+    e->share_uc = uc;
+    o2n_nvn_gpu_span_add(slot, e->gpu, size);
+    e->next = h->ranges;
+    h->ranges = e;
+    o2n_nvn_gmem_changed();
+    if (!h->win[0]) {
+        h->win_bytes += size;
+    }
+    __atomic_store_n(&h->win[0], e, __ATOMIC_RELEASE);
+    h->nranges++;
+    h->range_bytes += size;
+    g_nvn.pool_bytes += size;
+    g_share_joins++;
+    return e;
+}
+
+/* The shared blocks' windows, for the reclaim's and packing's span walks. */
+static void share_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
+{
+    ShareWin *a = __atomic_load_n(&g_share, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0, n = a ? __atomic_load_n(&g_share_top, __ATOMIC_ACQUIRE) : 0; i < n; i++) {
+        uint64_t sz = __atomic_load_n(&a[i].size, __ATOMIC_ACQUIRE);
+        if (sz) {
+            fn(ctx, __atomic_load_n(&a[i].lo, __ATOMIC_RELAXED), sz);
+        }
+    }
+}
+
+/* The status line of the shared blocks (o2n_nvn_mem_status). */
+static void share_status(void)
+{
+    if (g_share_win && (g_share_made || g_share_cold || g_share_fail)) {
+        O2N_INFO("NVN: shared GPU blocks (%lu KiB windows): %u live, %lu made, %lu gone; %lu pools "
+                 "joined; %lu windows left out as mostly unmapped; %lu failures",
+                 (unsigned long)(g_share_win >> 10), g_share_live, (unsigned long)g_share_made,
+                 (unsigned long)g_share_gone, (unsigned long)g_share_joins,
+                 (unsigned long)g_share_cold, (unsigned long)g_share_fail);
+    }
+}
+
 /* The partial block of pool `slot` that covers [off, off + size), made if no
    block covers it yet. Service thread. */
 #define NVN_FINE 0x10000ull
@@ -3462,6 +3780,12 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     }
     if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
         return NULL;
+    }
+    if (!fine && g_share_win) {
+        NvnRange *se = share_range(slot, h);
+        if (se) {
+            return se;
+        }
     }
     uint64_t lo = w0 << NVN_RANGE_SHIFT, hi = (w1 + 1) << NVN_RANGE_SHIFT;
     if (fine) {
@@ -4247,7 +4571,11 @@ static void ranges_destroy(NvnPoolHost *h)
         o2n_nvn_ximg_destroy(e->ximg);
         /* Last before the destroy: the wrap then does not note it again. */
         o2n_nvn_gone_note((uint32_t)(h - g_nvn.pools) + 1, e->gpu, e->hi - e->lo);
-        dkMemBlockDestroy(e->mb);
+        if (e->share) {
+            share_leave(h, e);
+        } else {
+            dkMemBlockDestroy(e->mb);
+        }
         g_nvn.pool_bytes -= e->hi - e->lo;
         free(e);
         e = n;
@@ -12984,7 +13312,9 @@ static bool gpu_block(uint64_t gpu, uint64_t size, DkMemBlock *mb, uint32_t *off
         for (const NvnRange *r = h->ranges; r; r = r->next) {
             if (r->mb && gpu >= r->gpu && gpu - r->gpu + size <= r->hi - r->lo) {
                 *mb = r->mb;
-                *off = (uint32_t)(gpu - r->gpu);
+                /* From the block's start: a shared block's (gpu_pool_share_kib)
+                   is not the range's. */
+                *off = (uint32_t)(gpu - dkMemBlockGetGpuAddr(r->mb));
                 return true;
             }
         }
@@ -21796,6 +22126,7 @@ void o2n_nvn_pool_spans_pack(void (*fn)(void *ctx, uint64_t addr, uint64_t size)
         }
         fn(ctx, (uint64_t)(uintptr_t)h->cpu, h->size);
     }
+    share_spans(fn, ctx);
 }
 
 void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
@@ -21806,6 +22137,7 @@ void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), voi
             fn(ctx, (uint64_t)(uintptr_t)h->cpu, h->size);
         }
     }
+    share_spans(fn, ctx);
 }
 
 /* One census's texture and buffer lines (o2n_nvn_mem_status). Top offsets
@@ -22308,6 +22640,7 @@ void o2n_nvn_mem_status(bool final)
         top_log();
         return;
     }
+    share_status();
     enum { MAXR = 8 };
     struct {
         uint64_t lo, hi, pages, zero;

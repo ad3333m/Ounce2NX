@@ -18,5 +18,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         ShuffleXor,
         TexelFetchScale,
         TextureSizeUnscale,
+        SharedStore8Atomic,   // Ounce2NX: IGpuAccessor.QueryHostSharedStoreAtomics
+        SharedStore16Atomic,
     }
 }

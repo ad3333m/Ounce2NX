@@ -519,6 +519,30 @@ def read_zcull(path):
     return v
 
 
+def read_trails(path):
+    """The profile's 'gpu_trails = on|off' value, or None."""
+    lines = read_key_lines(path, "gpu_trails")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: gpu_trails must be on or off" % at)
+    return v
+
+
+def read_number(path, key, hi):
+    """The profile's '<key> = <n>' value (0..hi), or None."""
+    lines = read_key_lines(path, key)
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if not v.isdigit() or int(v) > hi:
+        die("%s: %s must be 0 to %d" % (at, key, hi))
+    return v
+
+
 def read_cached_pools(path):
     """The profile's 'gpu_cached_pools = uncached|cached' value, or None."""
     lines = read_key_lines(path, "gpu_cached_pools")
@@ -1265,6 +1289,22 @@ def ini_text(profile):
         info += "# Whether the game's queues use the GPU's Zcull (o2n/config.h).\n"
         info += "gpu_zcull = %s\n" % zc
         print("game.ini: gpu_zcull = %s" % zc)
+    tr = read_trails(profile)
+    if tr:
+        info += "# Whether the runtime's compute and mesh trails run on the GPU (o2n/config.h).\n"
+        info += "gpu_trails = %s\n" % tr
+        print("game.ini: gpu_trails = %s" % tr)
+    for key, hi, note in (("memory_backoff_ms", 60000,
+                           "How long reclaim packing or service passes that found nothing stay off"),
+                          ("gpu_map_headroom_mib", 1024,
+                           "MiB left free for the game when lazy memory is mapped for the GPU"),
+                          ("gpu_map_small_headroom_mib", 1024,
+                           "The same for GPU maps of 1 MiB or less")):
+        v = read_number(profile, key, hi)
+        if v is not None:
+            info += "# %s (o2n/config.h).\n" % note
+            info += "%s = %s\n" % (key, v)
+            print("game.ini: %s = %s" % (key, v))
     cp = read_cached_pools(profile)
     if cp:
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"

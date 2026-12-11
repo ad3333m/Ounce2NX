@@ -185,6 +185,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 HelperFunctionName.SharedAtomicMinS32 => GenerateSharedAtomicSigned(id, isMin: true),
                 HelperFunctionName.SharedStore8 => GenerateSharedStore8(id),
                 HelperFunctionName.SharedStore16 => GenerateSharedStore16(id),
+                HelperFunctionName.SharedStore8Atomic => GenerateSharedStoreAtomic(id, 8),
+                HelperFunctionName.SharedStore16Atomic => GenerateSharedStoreAtomic(id, 16),
                 HelperFunctionName.Hmma16816F16 => GenerateHmma16816F16(id),
                 _ => throw new ArgumentException($"Invalid function name {functionName}"),
             };
@@ -347,6 +349,27 @@ namespace Ryujinx.Graphics.Shader.Translation
             // nxnative: the dmsh_ name keeps the helper's name in the SPIR-V, and the shader build replaces this compare-and-swap loop in the Metal source with a store of the byte or
             // half-word (dmsh_build.py, shared_store_msl), which Metal's threadgroup memory takes: the name, the arguments (byte offset, value) and the array are the contract
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, $"dmsh_shared_store{bitSize}_{id}", false, 2, 0);
+        }
+
+        // Ounce2NX (IGpuAccessor.QueryHostSharedStoreAtomics): the byte or half-word store as two atomics on its word, an AND that clears its
+        // bits, then an OR that sets them: no loop. Another name than the compare-and-swap helper's, whose name the Metal build looks for
+        private static Function GenerateSharedStoreAtomic(int id, int bitSize)
+        {
+            EmitterContext context = new();
+
+            Operand offset = Argument(0);
+            Operand value = Argument(1);
+
+            Operand wordOffset = context.ShiftRightU32(offset, Const(2));
+            Operand bitOffset = GetBitOffset(context, offset);
+            Operand bits = Const((1 << bitSize) - 1);
+
+            context.AtomicAnd(StorageKind.SharedMemory, Const(id), wordOffset, context.BitwiseNot(context.ShiftLeft(bits, bitOffset)));
+            context.AtomicOr(StorageKind.SharedMemory, Const(id), wordOffset, context.ShiftLeft(context.BitwiseAnd(value, bits), bitOffset));
+
+            context.Return();
+
+            return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, $"o2n_shared_store{bitSize}a_{id}", false, 2, 0);
         }
 
         private static Function GenerateShuffleFunction(HelperFunctionName functionName, int subgroupSize)

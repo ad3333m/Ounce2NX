@@ -1517,6 +1517,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->zcull_bad_line) {
         FAIL("%s line %u: gpu_zcull must be on or off", O2N_GAME_INFO_NAME, gi->zcull_bad_line);
     }
+    if (gi->trails_bad_line) {
+        FAIL("%s line %u: gpu_trails must be on or off", O2N_GAME_INFO_NAME, gi->trails_bad_line);
+    }
+    if (gi->backoff_bad_line) {
+        FAIL("%s line %u: memory_backoff_ms must be 0 to 60000", O2N_GAME_INFO_NAME,
+             gi->backoff_bad_line);
+    }
+    if (gi->headroom_bad_line) {
+        FAIL("%s line %u: gpu_map_headroom_mib and gpu_map_small_headroom_mib must be 0 to 1024",
+             O2N_GAME_INFO_NAME, gi->headroom_bad_line);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -2173,6 +2184,28 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->zcull_off) {
         O2N_INFO("%s: the game's queues are made without Zcull (gpu_zcull off)",
                  O2N_GAME_INFO_NAME);
+    }
+    o2n_nvn_set_trails(!gi->trails_off);
+    if (gi->trails_off) {
+        O2N_INFO("%s: no compute or mesh trail on the GPU (gpu_trails off): the game's "
+                 "dispatches overlap where its barriers allow; stall reports show no trails",
+                 O2N_GAME_INFO_NAME);
+    }
+    o2n_reclaim_set_backoff(gi->backoff_ms);
+    if (gi->backoff_ms) {
+        O2N_INFO("%s: a packing stage or a graphics service reclaim pass that finds under 1 MiB "
+                 "turns that off for %u ms (memory_backoff_ms)",
+                 O2N_GAME_INFO_NAME, gi->backoff_ms);
+    }
+    {
+        uint32_t big = gi->headroom_set ? gi->headroom_mib : 128;
+        uint32_t small = gi->small_headroom_set ? gi->small_headroom_mib : big;
+        o2n_nvn_set_map_headroom(big, small);
+        if (gi->headroom_set || gi->small_headroom_set) {
+            O2N_INFO("%s: GPU maps of lazy memory leave %u MiB free for the game, %u MiB for "
+                     "maps of 1 MiB or less (gpu_map_headroom_mib, gpu_map_small_headroom_mib)",
+                     O2N_GAME_INFO_NAME, big, small);
+        }
     }
     o2n_nvn_set_cached_pools(gi->cached_pools);
     O2N_INFO("%s: the game's CPU-cached memory pools are %s for the CPU in their GPU memory "

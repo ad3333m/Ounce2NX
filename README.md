@@ -292,6 +292,24 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
 
   EVT130 changes only diagnostics, and Zcull stays off. The stall report
   now comes at 5 s, inside such a pause, and again at 15 s.
+- After EVT130, an offline pass over the logs of EVT119 to EVT129 (and
+  Bananza's) added engine switches to try in later EVTs, one at a time.
+  The switches are off by default; only the block index's growth has none:
+  - `gpu_trails = off` drops the compute and mesh trails. The compute
+    trail made every dispatch of queues 2 to 6 run alone. Estimated gain:
+    1 to 3 ms a frame.
+  - `memory_backoff_ms` stops packing, and the graphics service's own
+    reclaim passes, for that long after they find under 1 MiB. Near the
+    memory limit those passes held the service for 250 to 360 ms at a time.
+  - `gpu_map_headroom_mib` and `gpu_map_small_headroom_mib` set the memory
+    left free when lazy memory is mapped for the GPU (128 MiB until now).
+    In EVT127, 4 KiB maps were refused with 70 to 147 MiB free.
+  - The index of GPU memory blocks now grows past 4096 entries, instead of
+    giving up for the rest of the run.
+  - The shader translator can write byte stores to shared memory as two
+    atomics instead of a compare-and-swap loop. The host file's
+    `QueryHostSharedStoreAtomics` turns it on. All 491 mesh shaders store
+    their primitive indices this way.
 
 ### What it took
 

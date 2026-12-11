@@ -115,6 +115,48 @@ static struct {
     uint64_t pack_bytes; /* packed by passes, in all */
 } g_stat;
 
+/* memory_backoff_ms (o2n/config.h). Near the limit (EVT121, EVT124, EVT127)
+   the graphics service's own passes, run before it refuses GPU memory
+   (o2n_reclaim_now), scanned and then packed for up to PACK_STAGE_NS every
+   RECLAIM_NOW_EVERY_NS; the stages packed 0-4 MiB in 254-305 ms each, and
+   game threads waited 178-348 ms a frame on the service ("service thread 359
+   ms, most in pool range"). With a backoff, what found under BACKOFF_WORTH
+   is not run again for that long: a packing stage (in any pass but the
+   supervisor's for a game thread waiting after a failed map, or packing
+   ahead), and a service pass (the GPU map is then refused at once, as after
+   a pass that found too little; the supervisor's passes go on). */
+#define BACKOFF_WORTH (1ull << 20)
+static uint64_t g_backoff_ns;
+static u64 g_pack_quiet_until, g_now_quiet_until; /* system ticks; 0: none */
+static uint64_t g_pack_quiets, g_pack_skips, g_now_quiets, g_now_skips;
+static bool g_service_ran; /* the service's last o2n_reclaim_now ran a pass (service thread) */
+
+void o2n_reclaim_set_backoff(uint32_t ms)
+{
+    g_backoff_ns = (uint64_t)ms * 1000000ull;
+}
+
+static bool quiet_now(const u64 *until)
+{
+    u64 u = __atomic_load_n(until, __ATOMIC_RELAXED);
+    return g_backoff_ns && u && (int64_t)(armGetSystemTick() - u) < 0;
+}
+
+/* After something asked for `asked` bytes gave back got: quiet for the
+   backoff if it found too little. Logs the first time for each kind. */
+static void quiet_after(u64 *until, uint64_t *count, uint64_t got, uint64_t asked,
+                        const char *what)
+{
+    if (!g_backoff_ns || got >= BACKOFF_WORTH || got >= asked) {
+        return;
+    }
+    __atomic_store_n(until, armGetSystemTick() + armNsToTicks(g_backoff_ns), __ATOMIC_RELAXED);
+    if ((*count)++ == 0) {
+        O2N_INFO("memory reclaim: %s found %lu KiB; off for %lu ms (memory_backoff_ms)", what,
+                 (unsigned long)(got >> 10), (unsigned long)(g_backoff_ns / 1000000ull));
+    }
+}
+
 void o2n_pause_lock(void)
 {
     while (__atomic_exchange_n(&g_pause_lock, 1, __ATOMIC_ACQUIRE)) {
@@ -1102,12 +1144,16 @@ static void prescan_low(uint64_t want)
 }
 
 /* failed: a map has failed (the game's, or the runtime's own of given-back
-   memory): the reused runs of the kept data may go too, last. */
-static uint64_t pass(uint64_t want, bool background, bool failed)
+   memory): the reused runs of the kept data may go too, last. service: the
+   graphics service's pass (o2n_reclaim_now), else the supervisor's. */
+static uint64_t pass(uint64_t want, bool background, bool failed, bool service)
 {
     if (!g_ready || !g_o2n_commit.enabled || !want ||
         __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
         return 0;
+    }
+    if (service) {
+        g_service_ran = true;
     }
     if (want > RECLAIM_MAX_PASS) {
         want = RECLAIM_MAX_PASS;
@@ -1132,9 +1178,17 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
     }
     /* Then packing: unused chunks kept compressed (o2n/pack.h). */
     if (!stopped && got < want && o2n_pack_on()) {
-        uint64_t packed = pack_stage(want - got, gap_ns, !failed, &stopped);
-        got += packed;
-        g_stat.pack_bytes += packed;
+        if ((service || !failed) && quiet_now(&g_pack_quiet_until)) {
+            g_pack_skips++;
+        } else {
+            uint64_t asked = want - got;
+            uint64_t packed = pack_stage(asked, gap_ns, !failed, &stopped);
+            got += packed;
+            g_stat.pack_bytes += packed;
+            if (!stopped) {
+                quiet_after(&g_pack_quiet_until, &g_pack_quiets, packed, asked, "a packing stage");
+            }
+        }
     }
     /* Then the data finalized pools left (o2n/giveback.h O2nGbKeep): only
        when memory must be found (below RECLAIM_URGENT, a failed map, the
@@ -1190,6 +1244,9 @@ static void pack_early(uint64_t left)
     if (g_pack_early_last && armTicksToNs(now - g_pack_early_last) < PACK_EARLY_EVERY_NS) {
         return;
     }
+    if (quiet_now(&g_pack_quiet_until)) {
+        return;
+    }
     if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
         return;
     }
@@ -1198,6 +1255,10 @@ static void pack_early(uint64_t left)
     uint64_t got = pack_stage(PACK_MAX_PASS, RECLAIM_BG_GAP_NS, true, &stopped);
     g_stat.pack_bytes += got;
     g_stat.bytes += got;
+    if (!stopped) {
+        quiet_after(&g_pack_quiet_until, &g_pack_quiets, got, PACK_MAX_PASS,
+                    "a packing stage ahead of need");
+    }
     __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
 }
 
@@ -1255,7 +1316,7 @@ void o2n_reclaim_tick(void)
     uint64_t passes0 = g_stat.passes, refused0 = g_stat.refused;
     uint32_t rc0 = g_stat.last_rc; /* kept for its log line, unless this pass sets one */
     g_stat.last_rc = 0;
-    uint64_t got = pass(want, left >= RECLAIM_URGENT && !oom, oom);
+    uint64_t got = pass(want, left >= RECLAIM_URGENT && !oom, oom, false);
     bool cut = g_stat.last_rc != 0;
     if (!cut) {
         g_stat.last_rc = rc0;
@@ -1327,8 +1388,17 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
     if (g_last_now && armTicksToNs(now - g_last_now) < RECLAIM_NOW_EVERY_NS) {
         return 0;
     }
+    if (quiet_now(&g_now_quiet_until)) {
+        g_now_skips++;
+        return 0;
+    }
     g_last_now = now;
-    return pass(want, false, failed);
+    g_service_ran = false;
+    uint64_t got = pass(want, false, failed, true);
+    if (g_service_ran) {
+        quiet_after(&g_now_quiet_until, &g_now_quiets, got, want, "a graphics service pass");
+    }
+    return got;
 }
 
 void o2n_reclaim_log_status(bool final)
@@ -1355,6 +1425,13 @@ void o2n_reclaim_log_status(bool final)
              (unsigned long)g_stat.pauses, (unsigned long)(g_stat.pause_ns_max / 1000),
              (unsigned long)g_stat.oom_passes, (unsigned long)(free_bytes() >> 20),
              (unsigned long)(resource_left() >> 10), final ? "; final" : "");
+    if (g_backoff_ns && (g_pack_quiets || g_now_quiets)) {
+        O2N_INFO("memory reclaim: backoff (%lu ms): packing off %lu times, %lu stages left out; "
+                 "graphics service passes off %lu times, %lu left out",
+                 (unsigned long)(g_backoff_ns / 1000000ull), (unsigned long)g_pack_quiets,
+                 (unsigned long)g_pack_skips, (unsigned long)g_now_quiets,
+                 (unsigned long)g_now_skips);
+    }
     log_scan();
 }
 

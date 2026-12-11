@@ -472,6 +472,38 @@ typedef struct {
        zcull_bad_line; the boot refuses. */
     uint32_t zcull_off;
     uint32_t zcull_bad_line;
+    /* gpu_trails = on | off: whether the runtime's GPU trails run (on, the
+       default, 0): a timestamp before and after every dispatch of the
+       game's compute queues, the second behind a wait for the dispatch
+       (the compute trail), and timestamps after every step of an emulated
+       mesh draw (the mesh trail). The stall report reads them. off (1)
+       leaves both out: the game's dispatches then overlap where its own
+       barriers allow, as on its console (Zelda: 84 of 123 dispatches a
+       frame have no barrier of the game's between them). An invalid line
+       sets trails_bad_line; the boot refuses. */
+    uint32_t trails_off;
+    uint32_t trails_bad_line;
+    /* memory_backoff_ms = <ms>, 0..60000: 0 (the default) keeps every
+       memory reclaim pass and packing stage as before. Otherwise a packing
+       stage that packs less than 1 MiB turns packing off for that long (but
+       in a pass for a game thread waiting after a failed map), and a pass the
+       graphics service runs before it refuses GPU memory that gives back
+       less than 1 MiB turns the service's passes off for that long: the map
+       is refused at once and the supervisor's passes go on. An invalid line
+       sets backoff_bad_line; the boot refuses. */
+    uint32_t backoff_ms;
+    uint32_t backoff_bad_line;
+    /* gpu_map_headroom_mib = <MiB>, 0..1024, and gpu_map_small_headroom_mib
+       = <MiB>, 0..1024: memory the graphics service leaves free for the
+       game's own heap when it maps lazy memory for the GPU, for any map and
+       for maps of 1 MiB or less. Unset: 128 for both (the runtime's value).
+       An unset small headroom is the other one. An invalid line sets
+       headroom_bad_line; the boot refuses. */
+    uint32_t headroom_mib;
+    uint32_t small_headroom_mib;
+    bool headroom_set;
+    bool small_headroom_set;
+    uint32_t headroom_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU
        (O2N_CACHED_POOLS_*). The Switch 2's nvnMemoryPoolFlushMappedRange

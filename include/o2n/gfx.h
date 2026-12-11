@@ -235,6 +235,13 @@ void o2n_nvn_set_tiled_cache(uint32_t mode);
 /* gpu_zcull (o2n/config.h): false makes the game's queues without Zcull. Boot,
    before the game. */
 void o2n_nvn_set_zcull(bool on);
+/* gpu_trails (o2n/config.h): false leaves out the compute and mesh trails.
+   Boot, before the game. */
+void o2n_nvn_set_trails(bool on);
+/* gpu_map_headroom_mib, gpu_map_small_headroom_mib (o2n/config.h): MiB left
+   free when lazy memory is mapped for the GPU, for any map and for maps of
+   1 MiB or less. Boot, before the game. */
+void o2n_nvn_set_map_headroom(uint32_t mib, uint32_t small_mib);
 /* gpu_cached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */
 void o2n_nvn_set_cached_pools(uint32_t mode);
 /* gpu_pool_parts (o2n/config.h): MiB, 0 for none. Boot, before the game. */

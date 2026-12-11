@@ -1149,6 +1149,33 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->zcull_bad_line) {
                 gi->zcull_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_trails") == 0) {
+            static const char *const k_tr[] = {"on", "off"};
+            int i2 = lookup(val, k_tr, 2);
+            if (i2 >= 0) {
+                gi->trails_off = (uint32_t)i2;
+            } else if (!gi->trails_bad_line) {
+                gi->trails_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_backoff_ms") == 0) {
+            if (parse_u64(val, &u) && u <= 60000) {
+                gi->backoff_ms = (uint32_t)u;
+            } else if (!gi->backoff_bad_line) {
+                gi->backoff_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_map_headroom_mib") == 0 ||
+                   strcmp(key, "gpu_map_small_headroom_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                if (strcmp(key, "gpu_map_small_headroom_mib") == 0) {
+                    gi->small_headroom_mib = (uint32_t)u;
+                    gi->small_headroom_set = true;
+                } else {
+                    gi->headroom_mib = (uint32_t)u;
+                    gi->headroom_set = true;
+                }
+            } else if (!gi->headroom_bad_line) {
+                gi->headroom_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_cached_pools") == 0) {
             static const char *const k_cp[] = {"uncached", "cached"};
             int i2 = lookup(val, k_cp, 2);

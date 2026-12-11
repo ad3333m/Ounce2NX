@@ -38,6 +38,9 @@ void o2n_reclaim_tick(void);
    the bytes given back. Rate limited; never on a game thread. */
 uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 
+/* memory_backoff_ms (o2n/config.h): 0 for none. Boot, before the game. */
+void o2n_reclaim_set_backoff(uint32_t ms);
+
 /* Times the game's threads were paused for a reclaim so far (any thread). */
 uint64_t o2n_reclaim_pauses(void);
 /* Nanoseconds the game's threads were held for reclaim batches so far. */

@@ -16,6 +16,12 @@ namespace Ryujinx.Graphics.Shader
         // say it (the NVN2 control section does).
         bool QueryGeometryLayerViewportRelative() => false;
 
+        // Ounce2NX: whether a byte or half-word store to shared memory is two atomics on its word, an AND that clears its bits and an OR
+        // that sets them, in place of a compare-and-swap loop (SharedStoreSmallIntCas). The same when no two threads store to the same
+        // bits at once, which is a race in the shader either way; the loop tries again whenever a neighbouring thread changed another byte
+        // of the word in between, as a mesh shader's threads do with its primitive index bytes (Ocarina of Time: all 491 mesh shaders).
+        bool QueryHostSharedStoreAtomics() => false;
+
         // nxnative: the generic attributes (bit = location) a pass-through geometry shader translated without its next
         // stage forwards; -1: all of them. The hardware forwards what the program's stages link; offline that is not
         // known.

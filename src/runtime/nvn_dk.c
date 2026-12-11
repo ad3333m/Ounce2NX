@@ -2721,6 +2721,18 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
    game's heap grows slowly once loaded and the reclaim keeps giving zero
    pages back, so this is kept small. */
 #define GPU_MAP_HEADROOM (128ull << 20)
+/* gpu_map_headroom_mib and gpu_map_small_headroom_mib (o2n/config.h): the
+   headroom for any map and for maps of GPU_MAP_SMALL or less. EVT127, a run
+   that did not run out: from frame 1524 at least 512 buffers read the
+   stand-in because 4 KiB maps were refused with 70-147 MiB free. */
+#define GPU_MAP_SMALL (1ull << 20)
+static uint64_t g_map_headroom = GPU_MAP_HEADROOM, g_map_small_headroom = GPU_MAP_HEADROOM;
+
+void o2n_nvn_set_map_headroom(uint32_t mib, uint32_t small_mib)
+{
+    g_map_headroom = (uint64_t)mib << 20;
+    g_map_small_headroom = (uint64_t)small_mib << 20;
+}
 
 /* gpu_cached_pools (o2n/config.h). The Switch 2 NVN driver's
    nvnMemoryPoolFlushMappedRange and InvalidateMappedRange return at once
@@ -3347,14 +3359,15 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
     u64 used = 0, total = 0;
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-    if (used + need + GPU_MAP_HEADROOM > total) {
+    uint64_t room = need <= GPU_MAP_SMALL ? g_map_small_headroom : g_map_headroom;
+    if (used + need + room > total) {
         /* Zero pages of the game's heap first (o2n/reclaim.h); the map is
            refused if the pass finds too little, so it counts as failed. */
-        if (o2n_reclaim_now(used + need + GPU_MAP_HEADROOM - total + (32ull << 20), true)) {
+        if (o2n_reclaim_now(used + need + room - total + (32ull << 20), true)) {
             svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
         }
     }
-    if (used + need + GPU_MAP_HEADROOM > total) {
+    if (used + need + room > total) {
         if (!h->warned) {
             h->warned = true;
             O2N_ERR("NVN: memory pool %u: no room to map 0x%lx bytes at pool offset 0x%lx for "
@@ -3362,7 +3375,7 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
                     "what uses it is not drawn (logged once per pool)",
                     slot, (unsigned long)size, (unsigned long)(addr - (uint64_t)(uintptr_t)h->cpu),
                     (unsigned long)(need >> 20), (unsigned long)(used >> 20),
-                    (unsigned long)(total >> 20), (unsigned long)(GPU_MAP_HEADROOM >> 20));
+                    (unsigned long)(total >> 20), (unsigned long)(room >> 20));
         }
         return k_fail;
     }
@@ -4255,15 +4268,21 @@ static uint32_t pool_block(uint32_t slot, bool destroy);
    should not happen) makes every lookup walk the pools again. */
 void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size)
 {
+    uint32_t grown = g_nvn_gpu_spans.grown;
     if (gpu && size && !o2n_spanset_add(&g_nvn_gpu_spans, gpu, gpu + size, slot)) {
         static bool told;
         if (!told) {
             told = true;
-            O2N_INFO("NVN: the index of GPU memory blocks took no more (%u blocks; pool %u, "
-                     "GPU 0x%lx, 0x%lx bytes): buffer addresses in 2 MiB the game's pool memory "
-                     "shares are sorted by a walk over every pool from now on",
-                     g_nvn_gpu_spans.n, slot, (unsigned long)gpu, (unsigned long)size);
+            O2N_INFO("NVN: the index of GPU memory blocks took no more (%u blocks, room for %u; "
+                     "pool %u, GPU 0x%lx, 0x%lx bytes): buffer addresses in 2 MiB the game's "
+                     "pool memory shares are sorted by a walk over every pool from now on",
+                     g_nvn_gpu_spans.n, o2n_spanset_cap(&g_nvn_gpu_spans), slot,
+                     (unsigned long)gpu, (unsigned long)size);
         }
+    }
+    if (g_nvn_gpu_spans.grown != grown) {
+        O2N_INFO("NVN: the index of GPU memory blocks now has room for %u (%u blocks)",
+                 o2n_spanset_cap(&g_nvn_gpu_spans), g_nvn_gpu_spans.n);
     }
 }
 
@@ -9071,11 +9090,26 @@ static TtDraw g_tt_d[TT_SLOTS];
 #define TT_BYTES ((TT_SLOTS * TT_STEPS * sizeof(TtMark) + DK_MEMBLOCK_ALIGNMENT - 1) & \
                   ~(size_t)(DK_MEMBLOCK_ALIGNMENT - 1))
 
+/* gpu_trails (o2n/config.h). The mesh trail adds about 860 timestamp reports
+   a frame in Zelda; the compute trail (below) a wait for every dispatch of
+   queues 2 to 6, which then run one at a time: 84 of Zelda's 123 dispatches
+   a frame have no barrier of the game's between them (EVT128). Off leaves
+   both out (no block is made; stall reports say so). */
+static bool g_trails_off;
+
+void o2n_nvn_set_trails(bool on)
+{
+    g_trails_off = !on;
+}
+
 /* The trail slot of the next mesh draw, TT_SLOTS when there is no trail. Its
    marks are cleared: the GPU is far past the draw that held it TT_SLOTS
    draws ago. Service thread. */
 static uint32_t tt_take(void)
 {
+    if (g_trails_off) {
+        return TT_SLOTS;
+    }
     if (!g_tt_state) {
         g_tt_state = 2;
         DkMemBlockMaker mm;
@@ -9170,7 +9204,7 @@ static uint32_t ct_start(NvnQueueHost *q, DkCmdBuf cb, uint64_t key, const uint3
                          DkGpuAddr ind, bool raw)
 {
     const uint32_t qi = (uint32_t)(q - g_nvn.queues);
-    if (qi == 0 || qi >= NVN_MAX_QUEUES) {
+    if (qi == 0 || qi >= NVN_MAX_QUEUES || g_trails_off) {
         return CT_SLOTS;
     }
     if (!g_ct_state) {
@@ -16914,7 +16948,7 @@ static void ovl_render(uint32_t *px, const NvnWinHost *w, uint64_t stall_ms, uin
                  (unsigned long)(g_ovl.mem_used >> 20), (unsigned long)(g_ovl.mem_total >> 20),
                  (unsigned long)(avail >> 20), (unsigned long)(g_ovl.mem_low_free >> 20),
                  (unsigned long)(g_ovl.rt_heap >> 20), (unsigned long)(g_ovl.rt_arena >> 20));
-    ovl_line(px, 2, t, avail < GPU_MAP_HEADROOM ? OVL_RGB(0xFF8A80) : OVL_RGB(0xD8DEE8), bg);
+    ovl_line(px, 2, t, avail < g_map_headroom ? OVL_RGB(0xFF8A80) : OVL_RGB(0xD8DEE8), bg);
     char recent[OVL_LOG_LINES][OVL_COLS + 1];
     size_t n = o2n_log_recent(&recent[0][0], sizeof(recent[0]), OVL_LOG_LINES);
     for (size_t i = 0; i < OVL_LOG_LINES; i++) {
@@ -20372,7 +20406,9 @@ static void task_trail_log(uint32_t k)
     }
     if (g_tt_state != 1) {
         O2N_ERR("NVN: mesh trail %s: %s", when,
-                g_tt_state ? "its block could not be made" : "no mesh draw yet");
+                g_trails_off ? "off (gpu_trails off)"
+                : g_tt_state ? "its block could not be made"
+                             : "no mesh draw yet");
         return;
     }
     uint64_t n = g_tt_n, first = n > TT_SLOTS ? n - TT_SLOTS : 0, miss = n;
@@ -20756,7 +20792,9 @@ static const CtDispatch *ct_log(uint32_t qi)
         if (qi) {
             g_ct_logged[qi] = true;
             O2N_ERR("NVN: compute trail q%u: %s", qi + 1,
-                    g_ct_state == 2 ? "its block could not be made" : "no dispatch marked");
+                    g_trails_off         ? "off (gpu_trails off)"
+                    : g_ct_state == 2    ? "its block could not be made"
+                                         : "no dispatch marked");
         }
         return NULL;
     }

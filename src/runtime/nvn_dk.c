@@ -11969,13 +11969,13 @@ static bool prog_has(const NvnReplayState *rs, uint64_t k)
     return false;
 }
 
-/* Trigger 4: 1 when both sticks are pressed in on a connected controller
+/* 1 when all the buttons in both are held on a connected controller
    (players 1 to 8 or handheld; Pro Controller, handheld or two Joy-Con), 0
    when not, -1 when no state is readable: the game mapped no HID shared
    memory, or no lifo has a newest entry that stayed the same while it was
    read (its sampling number read before and after; libnx HidSharedMemory
    layout). */
-static int dd_sticks_in(void)
+static int dd_pad_in(uint64_t both)
 {
     uint64_t a = __atomic_load_n(&g_o2n_hid_shmem, __ATOMIC_ACQUIRE);
     if (!a) {
@@ -11983,7 +11983,6 @@ static int dd_sticks_in(void)
     }
     _Static_assert(sizeof(HidSharedMemory) == O2N_HID_SHMEM_SIZE, "HID shared memory size");
     const HidSharedMemory *m = (const HidSharedMemory *)(uintptr_t)a;
-    const uint64_t both = HidNpadButton_StickL | HidNpadButton_StickR;
     int got = -1;
     for (uint32_t p = 0; p <= 8; p++) {
         const HidNpadInternalState *s = &m->npad.entries[p].internal_state;
@@ -12017,6 +12016,12 @@ static int dd_sticks_in(void)
         }
     }
     return got;
+}
+
+/* Trigger 4: both sticks pressed in. */
+static int dd_sticks_in(void)
+{
+    return dd_pad_in(HidNpadButton_StickL | HidNpadButton_StickR);
 }
 
 static void dd_present_step(uint64_t n);
@@ -18751,8 +18756,10 @@ static void shot_record(NvnQueueHost *q, const NvnWinHost *w, const NvnTexHost *
 
 /* --- pass mosaic (EVT150, diagnostic) ---------------------------------------------
  *
- * Both sticks pressed in at once (dd_sticks_in) at present n make frame n + 1
- * a pass summary frame. Each of its queue 1 passes that drew ends with its
+ * The D-pad's right and down held together (dd_pad_in) at present n make
+ * frame n + 1 a pass summary frame (EVT152; EVT150 and EVT151 used both
+ * sticks pressed in, which in Zelda move Link and the camera, and the NaN
+ * hunt's second frame needs the same view; the D-pad does nothing there). Each of its queue 1 passes that drew ends with its
  * first colour target (the first viewport's part) scaled by the 2D engine
  * into a tile of a mosaic: MOS_COLS x MOS_ROWS tiles of MOS_TW x MOS_TH,
  * RGBA8, so values above 1 show white. Tiles go round: the mosaic keeps the
@@ -18931,17 +18938,18 @@ static void mos_done(O2nDiagFile *d, bool ok)
     __atomic_store_n(&g_mos.written, 1u, __ATOMIC_RELEASE);
 }
 
-/* Before the next frame is chosen: both sticks start a mosaic. */
+/* Before the next frame is chosen: the D-pad's right and down start a
+   mosaic. */
 static void mos_pre(uint64_t n)
 {
     if (g_mos.state || g_mos.want || g_mos.made >= MOS_MAX ||
         (g_mos.last && n < g_mos.last + MOS_GAP) || !g_pass_first) {
         return;
     }
-    if (dd_sticks_in() > 0) {
+    if (dd_pad_in(HidNpadButton_Right | HidNpadButton_Down) > 0) {
         g_mos.want = n;
-        O2N_INFO("NVN mosaic: both sticks pressed in at present %lu: the passes of the next "
-                 "frame go to mosaic-%u.bmp",
+        O2N_INFO("NVN mosaic: the D-pad's right and down held at present %lu: the passes of the "
+                 "next frame go to mosaic-%u.bmp",
                  (unsigned long)n, g_mos.made + 1);
     }
 }

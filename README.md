@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT151, version `0.1.101-evt151`.
+commits are named after it. The latest is EVT152, version `0.1.102-evt152`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -606,6 +606,10 @@ commits are named after it. The latest is EVT151, version `0.1.101-evt151`.
   - ten presents later, 8 of those pixels are copied before each draw
     into that target. The log names the draw, and its shaders, after
     which each pixel stopped being finite.
+
+  EVT152 moves the trigger of the mosaic and the hunt to the D-pad's right
+  and down, held together. In Zelda both sticks pressed in move Link and
+  the camera, and the hunt's second frame needs the same view.
 
 ### Stage prints
 

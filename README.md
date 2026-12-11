@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT154, version `0.1.104-evt154`.
+commits are named after it. The latest is EVT155, version `0.1.105-evt155`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -341,7 +341,8 @@ commits are named after it. The latest is EVT154, version `0.1.104-evt154`.
     as an index buffer, so the vertex cache runs the pass-through vertex
     shader about once a vertex instead of once an index. It needs a pack
     built with `o2n_meshbuild.py --indexed-vs`; all 492 of Zelda's mesh
-    shaders get one. Without it, draws stay unindexed.
+    shaders get one. Without it, draws stay unindexed. On for Zelda since
+    EVT155, with that fix pack on the card.
   - `gpu_mesh_cull = on` (EVT153) runs a small runtime shader after each
     mesh dispatch. It drops primitives with a vertex at an all-zero or not
     finite position before the draw, and the frame pacing lines count them
@@ -663,6 +664,26 @@ commits are named after it. The latest is EVT154, version `0.1.104-evt154`.
   EVT154 keeps the check and counts only what it drops, about 70 atomics
   a frame. It also logs the mesh draws left unchecked, by shader, so the
   next log shows how much the check misses.
+- EVT154's result (build 77bf776b, charger, 922 MHz):
+  - The white streaks stay gone. The flicker is back strong.
+  - About 51 ms a frame (GPU busy 50.6 ms) in the Spirit Temple, back to
+    EVT150's level: EVT153's 80 ms were its counters.
+  - The check sees only 4 mesh draws a frame of about 70. The other
+    shaders' code was given back before their programs were set (the
+    prekey table), so their position words are not known.
+  - The one timed frame, just after the scene loaded: queue 1 took 64.7
+    ms from its first pass to its last, and the mesh draws' steps 57.6
+    ms of it. Task dispatch 6.4, meshfix 3.9, mesh dispatch 28.7, draw
+    17.7. The colour pass took 33.4 ms (736 draws, 94 of them mesh), the
+    pass before it 20.8 ms (740, 94 mesh), a 128x128 pass 13.8 ms.
+
+  EVT155 goes after the speed first. It turns on `gpu_mesh_indexed` with
+  the fix pack built for it, which holds an indexed pass-through vertex
+  shader for each of the 492 mesh shaders. Until now that shader ran
+  three times a triangle; indexed, the vertex cache runs it about once a
+  vertex. The D-pad's left and down now time the next frame: the pass
+  and mesh time lines, at the place where the game is slow, up to 8
+  times a run.
 
 ### Stage prints
 
@@ -690,6 +711,7 @@ while the scene loaded. EVT152's test took no screenshot.
 | EVT150 | <img src="docs/zelda-evt/evt150.jpg" width="320" alt="EVT150"> | About 49 ms a frame. Rows of dark dots run from Navi to the screen's edge; the bloom turns them into the white trail on the left. |
 | EVT151 | <img src="docs/zelda-evt/evt151.jpg" width="320" alt="EVT151"> | A black band where draws under conditional rendering did not land; the NaN dots inside it still make the trails. |
 | EVT153 | <img src="docs/zelda-evt/evt153.jpg" width="320" alt="EVT153"> | No white streaks: Navi and the torches are clean. Thin dark dotted lines remain at the top right, and the back wall shows black triangles. About 80 ms a frame. |
+| EVT154 | <img src="docs/zelda-evt/evt154.jpg" width="320" alt="EVT154"> | Still no white streaks; dark dotted lines leave Navi. About 51 ms a frame, back to EVT150's level. The flicker is back strong (not in a still). |
 
 ### What it took
 

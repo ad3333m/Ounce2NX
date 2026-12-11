@@ -12854,10 +12854,17 @@ static void hunt_arm(uint64_t frame);
 static void hunt_end_frame(void);
 static void hunt_post(uint64_t n);
 
+/* The present after which the player asked for a timed frame (ptw_pre), 0
+   for none. */
+static uint64_t g_ptw_want;
+
 static bool pass_frame(uint64_t after_present)
 {
     if (mos_frame(after_present) || hunt_frame(after_present)) {
         return true; /* the pass mosaic's frame (EVT150), the NaN hunt's second (EVT151) */
+    }
+    if (g_ptw_want && after_present == g_ptw_want) {
+        return true; /* a timed frame the player asked for (EVT155) */
     }
     if (!g_pass_first) {
         return false;
@@ -14006,6 +14013,35 @@ static void mos_pre(uint64_t n);
 static void mos_post(uint64_t n);
 static void mos_end_frame(void);
 
+/* EVT155: the D-pad's left and down held at present n time the next frame.
+   Without diagnostics the pass and mesh time lines (pt_log) came only 30 and
+   930 presents after the first mesh draw: EVT154's run had the first, just
+   after a scene load, and ended before the second. Now the player picks the
+   place where the game is slow. It is a readback frame like those (rb_arm):
+   a full barrier ends each of its passes, so that frame runs a little
+   slower. Up to PTW_MAX a run, PTW_GAP presents apart, never while a
+   readback waits for the GPU. */
+#define PTW_MAX 8u
+#define PTW_GAP 150u
+static uint64_t g_ptw_last;
+static uint32_t g_ptw_made;
+
+static void ptw_pre(uint64_t n)
+{
+    if (g_ptw_want || g_ptw_made >= PTW_MAX || g_rb_state || !g_pass_first ||
+        (g_ptw_last && n < g_ptw_last + PTW_GAP)) {
+        return;
+    }
+    if (dd_pad_in(HidNpadButton_Left | HidNpadButton_Down) > 0) {
+        g_ptw_want = n;
+        g_ptw_last = n;
+        g_ptw_made++;
+        O2N_INFO("NVN pass time: the D-pad's left and down held at present %lu: frame %lu is timed "
+                 "(%u of %u this run)",
+                 (unsigned long)n, (unsigned long)n + 1, g_ptw_made, PTW_MAX);
+    }
+}
+
 /* At every game present n: ends a summarized frame, starts the next one. */
 static void pass_present(uint64_t n)
 {
@@ -14028,6 +14064,7 @@ static void pass_present(uint64_t n)
     }
     rb_read(n);
     mrb_log(n);
+    ptw_pre(n);
     mos_pre(n);
     g_pass_on = pass_frame(n);
     mos_post(n);
@@ -14046,7 +14083,7 @@ static void pass_present(uint64_t n)
         O2N_INFO("NVN pass: the passes of frame %lu follow", (unsigned long)n + 1);
         uint64_t d = n - g_pass_first;
         uint32_t k = diag_index(n);
-        if (d == 300 || d == 1200 || k) {
+        if (d == 300 || d == 1200 || k || g_ptw_want == n) {
             /* No crops while the last ones are still being written. */
             g_rbc_on = k != 0 && !o2n_diagfile_busy(&g_rb_df);
             if (k && !g_rbc_on) {
@@ -14056,6 +14093,9 @@ static void pass_present(uint64_t n)
             g_rb_k = k;
             rb_arm(n + 1);
         }
+    }
+    if (g_ptw_want && g_ptw_want <= n) {
+        g_ptw_want = 0; /* its frame is armed above */
     }
 }
 

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT146, version `0.1.96-evt146`.
+commits are named after it. The latest is EVT147, version `0.1.97-evt147`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -526,12 +526,31 @@ commits are named after it. The latest is EVT146, version `0.1.96-evt146`.
   - raises the service call deadline from 20 s to 90 s, so a frame
     the GPU crawls through no longer ends graphics for good. A line
     says when frames come again after a stall.
+- EVT146 (charger) stopped on a black screen after the save loaded
+  (frame 1688):
+  - this time queue 1's GPU did not move: the graphics service waited
+    for the same slice of its command ring at 5 s and at 15 s (17 s,
+    then 27 s), and the call ran out at 90 s;
+  - neither stall report had the NVN part: it was read from the
+    report's thread only once the service was marked stuck, and the
+    longer deadline put that past both reports;
+  - before it, memory ran low (58 MiB free): over 2,000 buffers had no
+    GPU memory and read the shared stand-in block.
+
+  Every run since EVT139, stalled or not, logged records dropped for
+  lack of command memory, but only when the game finalized a command
+  buffer: not when, nor what. A piece dropped for want of control
+  memory loses every record in it, event signals included. EVT147:
+  - reads the NVN report from the stall report's thread once the
+    graphics service has waited 10 s for a GPU;
+  - logs each drop as it happens: why, the record's op, its bytes and
+    the present (16 lines per kind).
 
 ### Stage prints
 
 One console screenshot per test run, scaled down to 640x360. EVT138,
-EVT141, EVT143 and EVT145 left none: black screens, and a stop while
-the scene loaded.
+EVT141, EVT143, EVT145 and EVT146 left none: black screens, and a stop
+while the scene loaded.
 
 | Run | Screenshot | What it shows |
 |---|---|---|

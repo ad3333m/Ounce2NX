@@ -6370,14 +6370,15 @@ static void dkq_window_log(uint64_t frames)
     memset(&g_dkq_w, 0, sizeof(g_dkq_w));
 }
 
-void o2n_nvn_dk_wait_note(void)
+uint32_t o2n_nvn_dk_wait_note(void)
 {
+    uint64_t most = 0;
     const uint64_t rt = __atomic_load_n(&g_rt_since, __ATOMIC_ACQUIRE);
     if (rt) {
+        most = armTicksToNs(armGetSystemTick() - rt) / 1000000ull;
         O2N_INFO("stall: the graphics service has waited %lu ms for queue %u's GPU to pass slice "
                  "%u of its command ring (room for the commands it replays)",
-                 (unsigned long)(armTicksToNs(armGetSystemTick() - rt) / 1000000ull), g_rt_q,
-                 g_rt_slice);
+                 (unsigned long)most, g_rt_q, g_rt_slice);
     }
     const uint64_t t0 = __atomic_load_n(&g_dkq_since, __ATOMIC_ACQUIRE);
     if (!t0) {
@@ -6385,11 +6386,13 @@ void o2n_nvn_dk_wait_note(void)
             O2N_INFO("stall: the graphics service is not waiting inside deko3d for a queue's "
                      "GPU");
         }
-        return;
+        return (uint32_t)most;
     }
+    const uint64_t d = armTicksToNs(armGetSystemTick() - t0) / 1000000ull;
     O2N_INFO("stall: the graphics service has waited %lu ms inside deko3d for queue %u's GPU "
              "to pass its own command memory or fence ring",
-             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull), g_dkq_q);
+             (unsigned long)d, g_dkq_q);
+    return (uint32_t)(d > most ? d : most);
 }
 
 static void ring_submit(NvnQueueHost *q)

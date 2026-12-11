@@ -303,8 +303,9 @@ void o2n_nvn_set_max_anisotropy(uint32_t max);
 uint32_t o2n_nvn_health(void *ctx);
 /* Stall report (nvn_dk.c), from any thread: whether the graphics service
    thread is waiting inside deko3d for a queue's GPU (its own command memory
-   or fence ring), and for how long. Reads two words only. */
-void o2n_nvn_dk_wait_note(void);
+   or fence ring), and for how long. Reads two words only. Returns the
+   longer wait in ms (0: none). */
+uint32_t o2n_nvn_dk_wait_note(void);
 /* Frame pacing (nvn_dk.c), run on the graphics service thread through
    o2n_gfx_run when the game goes to the background: logs the summary of the
    frames since the last one (at least 60), which a run ended from HOME

@@ -547,6 +547,9 @@ static void report(void)
     line[len] = 0;
     O2N_INFO("stall: game SVCs in the last 5 s:%s", len ? line : " none");
 
+    /* The graphics service's wait for a GPU after which the report reads
+       the NVN state from this thread. */
+    enum { STALL_GPU_WAIT_MS = 10000 };
     /* Only an idle mailbox: a call that overran would mark the service
        stuck, and graphics would stop for good. A game that keeps the
        service busy leaves it idle between its calls: up to 1 s for that. */
@@ -554,11 +557,8 @@ static void report(void)
     for (int k = 0; k < 100 && o2n_gfx_busy(&op) && !o2n_gfx_stuck(); k++) {
         svcSleepThread(10000000);
     }
-    /* Still busy: a call that runs on may overrun its 20 s in the next
-       seconds (the stall began 15 s ago); wait for that, up to 8 s. */
-    for (int k = 0; k < 80 && o2n_gfx_busy(&op) && !o2n_gfx_stuck(); k++) {
-        svcSleepThread(100000000);
-    }
+    /* Up to EVT146 it then waited up to 8 s more for a call to overrun the
+       deadline (20 s then, NVN_RPC_MS 90 s now), to read the report below. */
     if (o2n_gfx_busy(&op) && o2n_gfx_stuck()) {
         /* A call overran: the service thread waits in it (for the GPU, as a
            rule) and will not take the report. Read it from here: it only
@@ -568,10 +568,20 @@ static void report(void)
                  op);
         o2n_nvn_health(NULL);
     } else if (o2n_gfx_busy(&op)) {
-        O2N_INFO("stall: the graphics service mailbox is busy (last operation %u); no NVN "
-                 "report",
-                 op);
-        o2n_nvn_dk_wait_note();
+        O2N_INFO("stall: the graphics service mailbox is busy (last operation %u)", op);
+        const uint32_t waited = o2n_nvn_dk_wait_note();
+        if (waited >= STALL_GPU_WAIT_MS) {
+            /* EVT147: it waits for a GPU, as a stuck call does: the report
+               is read from here (EVT146's longer deadline left both
+               reports without one). */
+            O2N_INFO("stall: it has waited %u ms for a GPU; the NVN report is read from this "
+                     "thread",
+                     waited);
+            o2n_nvn_health(NULL);
+        } else {
+            O2N_INFO("stall: no NVN report (the graphics service has waited %u ms for a GPU)",
+                     waited);
+        }
     } else {
         uint32_t rc = o2n_gfx_run(o2n_nvn_health, NULL, 20000);
         if (rc) {

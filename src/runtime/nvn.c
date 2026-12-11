@@ -4767,6 +4767,37 @@ static void nvnQueuePresentTexture(NvnQueue *q, NvnWin *w, int idx)
 
 #define CB(c) ((O2nNvnCmd *)(c))
 
+/* Each drop (o2n/nvn_cmd.h), as it happens (EVT147): every run since
+   EVT139 dropped records, and the per-buffer counts came only when the
+   game finalized a buffer, so not when or what. A piece dropped for want
+   of control memory loses every record in it, event signals included.
+   16 lines per kind; the counts run on. Game threads. */
+#define DROP_LINES 16u
+static uint32_t g_drop_n[O2N_NVN_DROP_KINDS];
+
+void o2n_nvn_cmd_drop_note(const O2nNvnCmd *c, uint32_t why, uint32_t op, uint64_t bytes)
+{
+    static const char *const k_why[O2N_NVN_DROP_KINDS] = {
+        "a record put while not recording", "a record over the largest size",
+        "a record (no command memory left)", "a piece of records (no control memory left)",
+        "a called list's piece (no control memory left)"};
+    if (why >= O2N_NVN_DROP_KINDS) {
+        return;
+    }
+    const uint32_t k = __atomic_add_fetch(&g_drop_n[why], 1, __ATOMIC_RELAXED);
+    if (k > DROP_LINES) {
+        return;
+    }
+    O2N_ERR("NVN: dropped %s: op %u, %lu bytes, at present %u; command memory %lu of %lu "
+            "bytes free, control %lu of %lu; callbacks off 0x%x (drop %u of this kind)",
+            k_why[why], op, (unsigned long)bytes,
+            __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED),
+            (unsigned long)(c->cur && c->end >= c->cur ? (uint64_t)(c->end - c->cur) : 0),
+            (unsigned long)c->cmd_size,
+            (unsigned long)(c->ctl && c->ctl_end >= c->ctl ? (uint64_t)(c->ctl_end - c->ctl) : 0),
+            (unsigned long)c->ctl_size, c->cb_off, k);
+}
+
 static bool nvnCommandBufferInitialize(O2nNvnCmd *c, void *d)
 {
     FIRST("nvnCommandBufferInitialize");

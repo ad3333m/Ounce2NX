@@ -555,6 +555,18 @@ def read_cond_wait(path):
     return v
 
 
+def read_depth_equal(path):
+    """The profile's 'gpu_depth_equal = equal|lequal' value, or None."""
+    lines = read_key_lines(path, "gpu_depth_equal")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("equal", "lequal"):
+        die("%s: gpu_depth_equal must be equal or lequal" % at)
+    return v
+
+
 def read_on_off(path, key):
     """The profile's '<key> = on|off' value, or None."""
     lines = read_key_lines(path, key)
@@ -1345,6 +1357,11 @@ def ini_text(profile):
         info += "# Whether each run of copies is fenced against the 3D engine (o2n/config.h).\n"
         info += "gpu_copy_sync = %s\n" % cps
         print("game.ini: gpu_copy_sync = %s" % cps)
+    deq = read_depth_equal(profile)
+    if deq:
+        info += "# The depth test of draws that test depth equal without writing it (o2n/config.h).\n"
+        info += "gpu_depth_equal = %s\n" % deq
+        print("game.ini: gpu_depth_equal = %s" % deq)
     for key, hi, note in (("memory_backoff_ms", 60000,
                            "How long reclaim packing or service passes that found nothing stay off"),
                           ("gpu_map_headroom_mib", 1024,

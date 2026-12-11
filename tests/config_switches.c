@@ -86,6 +86,13 @@ int main(int argc, char **argv)
                    "gpu_copy_sync = fence\n"); /* line 2 */
     CHECK(gi->copy_sync == 1 && gi->copy_sync_bad_line == 2);
     free(gi);
+    gi = load(dir, "gpu_depth_equal = lequal\n");
+    CHECK(gi->depth_equal == 1 && !gi->depth_equal_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_depth_equal = lequal\n"
+                   "gpu_depth_equal = less\n"); /* line 2 */
+    CHECK(gi->depth_equal == 1 && gi->depth_equal_bad_line == 2);
+    free(gi);
     gi = load(dir, "gpu_cond_wait = on\n"
                    "gpu_cond_wait = wait\n"); /* line 2 */
     CHECK(gi->cond_wait == 1 && gi->cond_wait_bad_line == 2);

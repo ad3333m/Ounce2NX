@@ -550,6 +550,18 @@ typedef struct {
        copy_sync_bad_line; the boot refuses. */
     uint32_t copy_sync;
     uint32_t copy_sync_bad_line;
+    /* gpu_depth_equal = equal | lequal: the depth test of the game's draws
+       that test depth equal without writing it (EVT143). Zelda draws its
+       colour pass with depth equal against a copy of its depth prepass.
+       Some frames on the console have black edges and patches where the
+       colour pass drew nothing (EVT142's 11:07:38 print; the same view 3 s
+       earlier was whole): fragments whose depth did not come out exactly
+       as the prepass's. lequal tests less or equal instead, so a fragment
+       a little nearer than the prepass's still draws. equal, the default,
+       keeps the game's test. An invalid line sets depth_equal_bad_line;
+       the boot refuses. */
+    uint32_t depth_equal;
+    uint32_t depth_equal_bad_line;
     /* memory_backoff_ms = <ms>, 0..60000: 0 (the default) keeps every
        memory reclaim pass and packing stage as before. Otherwise a packing
        stage that packs less than 1 MiB turns packing off for that long (but

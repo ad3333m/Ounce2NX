@@ -1181,6 +1181,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->copy_sync_bad_line) {
                 gi->copy_sync_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_depth_equal") == 0) {
+            static const char *const k_deq[] = {"equal", "lequal"};
+            int i3 = lookup(val, k_deq, 2);
+            if (i3 >= 0) {
+                gi->depth_equal = (uint32_t)i3;
+            } else if (!gi->depth_equal_bad_line) {
+                gi->depth_equal_bad_line = lineno;
+            }
         } else if (strcmp(key, "memory_backoff_ms") == 0) {
             if (parse_u64(val, &u) && u <= 60000) {
                 gi->backoff_ms = (uint32_t)u;

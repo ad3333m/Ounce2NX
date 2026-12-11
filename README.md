@@ -20,9 +20,10 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
+commits are named after it. The latest is EVT143, version `0.1.93-evt143`.
+[Stage prints](#stage-prints) has a console screenshot of each test run.
 
-### Where it stands (2026-12-10)
+### Where it stands (2026-12-11)
 
 - The game boots to its title menu, and its movies play.
 - For a new save, the intro movie plays in full, with HD Rumble.
@@ -452,6 +453,49 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
 
   The fences' memory is now uncached on the GPU side too, so the CPU
   reads what the GPU wrote.
+- EVT142 (charger, GPU at 922 MHz) did not stop. It ran at about 50 ms
+  a frame (20 fps), GPU-bound.
+  - The black rectangle at the temple's entrance is gone from the
+    prints: the copy engine fences (EVT141) keep the depth copy in
+    order.
+  - Some frames have black edges and patches over the scene, where the
+    colour pass drew nothing. The same view 3 s earlier was whole.
+  - Navi and the torches leave rows of white glows at their earlier
+    places, and long white streaks. It looks like an effect that keeps
+    bright pixels from earlier frames.
+  - In the pause menu, some item slots are solid gold or black
+    rectangles.
+
+  The colour pass tests depth equal against the copy of the depth
+  prepass. EVT143 adds gpu_depth_equal = lequal: the game's draws that
+  test depth equal without writing it test less or equal, so a fragment
+  a little nearer than the prepass's still draws. For the glows:
+  - the frame listings show every queue 1 dispatch with the textures
+    and images it binds (size and format);
+  - the upscaler's resize logs its input and output again whenever they
+    change. EVT142 logged only the title's first two runs.
+
+### Stage prints
+
+One console screenshot per test run, scaled down to 640x360. EVT138 and
+EVT141 left none: a black screen, and a stop while the scene loaded.
+
+| Run | Screenshot | What it shows |
+|---|---|---|
+| EVT117 | <img src="docs/zelda-evt/evt117.jpg" width="320" alt="EVT117"> | The first 3D picture, once the compute push constants were bound as bank 24. Broken, about 10 fps. |
+| EVT121 | <img src="docs/zelda-evt/evt121.jpg" width="320" alt="EVT121"> | The neural upscaler's dispatch as a 2D blit: false colours, because its E5BGR9 input was copied as raw bits. |
+| EVT123 | <img src="docs/zelda-evt/evt123.jpg" width="320" alt="EVT123"> | A runtime compute resize instead of the blit: right colours, about 107 ms a frame. |
+| EVT124 | <img src="docs/zelda-evt/evt124.jpg" width="320" alt="EVT124"> | An overflowing raw-memory table rebuilt to fit. The picture is unchanged. |
+| EVT125 | <img src="docs/zelda-evt/evt125.jpg" width="320" alt="EVT125"> | Full barriers around copy-engine copies. The colour pass's depth target read back as 1.0, so most of the scene did not draw. |
+| EVT127 | <img src="docs/zelda-evt/evt127.jpg" width="320" alt="EVT127"> | The render enable set only around the game's draws and clears: the picture is right, at about 105 ms a frame. |
+| EVT128 | <img src="docs/zelda-evt/evt128.jpg" width="320" alt="EVT128"> | Lighter barriers between mesh steps. Screen blocks still flicker, and a white streak crosses the screen. |
+| EVT131 | <img src="docs/zelda-evt/evt131.jpg" width="320" alt="EVT131"> | On the charger (922 MHz), about 18-20 fps. The run stopped at the Spirit Temple's door. This print is from a second run of EVT131. |
+| EVT134 | <img src="docs/zelda-evt/evt134.jpg" width="320" alt="EVT134"> | Inside the Spirit Temple, with no fault, at 40-55 ms a frame. Stale screen blocks in a staircase, and white streaks. |
+| EVT136 | <img src="docs/zelda-evt/evt136.jpg" width="320" alt="EVT136"> | No crash, about 51 ms a frame. Black blocks where the colour pass, all of it under conditional rendering, did not draw. |
+| EVT137 | <img src="docs/zelda-evt/evt137.jpg" width="320" alt="EVT137"> | Each condition waits for its counters: 7 of 8 prints whole, but 71 ms a frame. |
+| EVT139 | <img src="docs/zelda-evt/evt139.jpg" width="320" alt="EVT139"> | Waits only when the counters may have changed: 65 ms a frame on battery. Blocks flash again. |
+| EVT140 | <img src="docs/zelda-evt/evt140.jpg" width="320" alt="EVT140"> | The same as EVT139: a black rectangle at the temple's entrance (a late depth copy). |
+| EVT142 | <img src="docs/zelda-evt/evt142.jpg" width="320" alt="EVT142"> | Copy engine fences (EVT141): the rectangle is gone, about 50 ms a frame. Black edges on some frames, and Navi's white trails. |
 
 ### What it took
 

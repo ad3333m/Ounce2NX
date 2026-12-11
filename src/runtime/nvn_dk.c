@@ -8808,6 +8808,17 @@ void o2n_nvn_set_copy_sync(bool on)
     g_copy_sync = on;
 }
 
+/* gpu_depth_equal (o2n/config.h, EVT143): the game's depth states that test
+   equal without writing depth are bound testing less or equal; how many
+   binds were. */
+static bool g_depth_lequal;
+static uint64_t g_depth_lequal_binds;
+
+void o2n_nvn_set_depth_equal(bool lequal)
+{
+    g_depth_lequal = lequal;
+}
+
 /* At the start (to_copy) or the end of a run of copies on queue q: the
    channel waits for the 3D engine's earlier work before the copies, or
    for the copies before the work after them. The 32 bytes are made at
@@ -13194,6 +13205,20 @@ static void cull_tex_rb(uint32_t qi)
    indirect records). */
 #define PASS_DISP_MAX 160u
 static uint32_t g_pass_disp_lines;
+
+/* " k:slot WxH fFMT" for a texture or image handle bound at slot k (the
+   slot as the pass summaries number textures), or " k:?ID" when the
+   handle's id is not registered. The characters written. */
+static size_t pass_tex_note(char *t, size_t n, uint32_t k, uint64_t handle, bool image)
+{
+    uint32_t id = (uint32_t)(handle & 0xFFFFFu);
+    const NvnRegEntry *e = image ? nvn_reg_find_image(id) : nvn_reg_find(false, id);
+    const NvnTexHost *h = e ? nvn_tex_host(e->slot) : NULL;
+    int w = h ? snprintf(t, n, " %s%u:%u %ux%u f0x%x", image ? "img" : "", k, e->slot,
+                         h->width, h->height, h->format)
+              : snprintf(t, n, " %s%u:?%u", image ? "img" : "", k, id);
+    return w > 0 ? ((size_t)w < n ? (size_t)w : n - 1) : 0;
+}
 static bool g_tex_lines_done; /* the texture lines of the first 24 dispatches */
 
 static void pass_dispatch_line(const NvnQueueHost *q, uint32_t qi, uint32_t op, const void *pl)
@@ -13449,13 +13474,20 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
            pyramids at slots 8 and 10. */
         pass_ids(p->tin_id, &p->ntin, q->rs.tex[5], 16);
         cull_tex_rb(qi);
-        if (g_pass_disp_lines <= PASS_DISP_MAX && !g_tex_lines_done) {
-            char t[200];
+        /* Queue 1's dispatches always (EVT143: the passes after the colour
+           pass, to find what draws Navi's white trails), others for the
+           first 24 dispatches of a listed frame. */
+        if (g_pass_disp_lines <= PASS_DISP_MAX && (!g_tex_lines_done || qi == 0)) {
+            char t[480];
             size_t len = 0;
-            for (uint32_t k = 0; k < 16 && len + 24 < sizeof(t); k++) {
+            for (uint32_t k = 0; k < 16 && len + 40 < sizeof(t); k++) {
                 if (q->rs.tex[5][k]) {
-                    len += (size_t)snprintf(t + len, sizeof(t) - len, " %u:0x%lx", k,
-                                            (unsigned long)q->rs.tex[5][k]);
+                    len += pass_tex_note(t + len, sizeof(t) - len, k, q->rs.tex[5][k], false);
+                }
+            }
+            for (uint32_t k = 0; k < 8 && len + 40 < sizeof(t); k++) {
+                if (q->rs.img[5][k]) {
+                    len += pass_tex_note(t + len, sizeof(t) - len, k, q->rs.img[5][k], true);
                 }
             }
             O2N_INFO("NVN pass dispatch q%u textures:%s", qi + 1, len ? t : " none");
@@ -13518,6 +13550,8 @@ static void pass_present(uint64_t n)
     rx_set(RX_PASS, g_pass_on && !g_o2n_gfx.diagnostics);
     if (g_pass_on) {
         g_pass_lines = g_pass_count = 0;
+        g_pass_disp_lines = 0;
+        g_tex_lines_done = false;
         memset(g_pass, 0, sizeof(g_pass));
         O2N_INFO("NVN pass: the passes of frame %lu follow", (unsigned long)n + 1);
         uint64_t d = n - g_pass_first;
@@ -14334,11 +14368,19 @@ static bool nn_up(NvnQueueHost *q, NvnReplayState *rs, const NvnShader *cs)
         }
         return false;
     }
-    if (g_nn_runs < 2) {
+    /* The first two runs, then each change of texture or image (at most 8
+       lines more: EVT142 logged the title's two runs only, and the
+       gameplay's input was not known). */
+    const NvnRegEntry *se = nvn_reg_find(false, (uint32_t)(th & 0xFFFFFu));
+    static uint32_t s_nn_src, s_nn_dst, s_nn_lines;
+    const uint32_t src_now = se ? se->slot + 1u : 0u, dst_now = de->slot + 1u;
+    if (g_nn_runs < 2 || (s_nn_lines < 8 && (src_now != s_nn_src || dst_now != s_nn_dst))) {
+        s_nn_lines += g_nn_runs >= 2;
+        s_nn_src = src_now;
+        s_nn_dst = dst_now;
         /* What the network was told about its input (push constants: bank
            24's vectors 4 to 6; 6.zw is 1 / the texture's size in its
            coordinates), against the texture's own size. */
-        const NvnRegEntry *se = nvn_reg_find(false, (uint32_t)(th & 0xFFFFFu));
         const NvnTexHost *sh = se ? nvn_tex_host(se->slot) : NULL;
         DkImageRect sr = sh ? nn_rect(sh, &se->view) : (DkImageRect){0};
         uint32_t pc[12];
@@ -14346,11 +14388,12 @@ static bool nn_up(NvnQueueHost *q, NvnReplayState *rs, const NvnShader *cs)
         float inv[2];
         memcpy(inv, rs->push_cs + 104, sizeof(inv));
         O2N_INFO("NVN: the neural upscaler's dispatch (shader %016lx) is a bilinear resize: "
-                 "texture %u (%ux%u, NVN format 0x%x) to image %u (%ux%u, NVN format 0x%x), at "
-                 "present %lu; its push constants 4-6: %08x %08x %08x %08x / %08x %08x %08x %08x "
-                 "/ %08x %08x %08x %08x (6.zw: 1/%.2f, 1/%.2f)",
-                 (unsigned long)cs->key, (unsigned)(th & 0xFFFFFu), sr.width, sr.height,
-                 sh ? sh->format : 0u, (unsigned)(ih & 0xFFFFFu), dr.width, dr.height,
+                 "texture %u (tex %u, %ux%u, NVN format 0x%x) to image %u (tex %u, %ux%u, NVN "
+                 "format 0x%x), at present %lu; its push constants 4-6: %08x %08x %08x %08x / "
+                 "%08x %08x %08x %08x / %08x %08x %08x %08x (6.zw: 1/%.2f, 1/%.2f)",
+                 (unsigned long)cs->key, (unsigned)(th & 0xFFFFFu), se ? se->slot : 0u,
+                 sr.width, sr.height, sh ? sh->format : 0u, (unsigned)(ih & 0xFFFFFu),
+                 de->slot, dr.width, dr.height,
                  dh->format, (unsigned long)g_presents_seen, pc[0], pc[1], pc[2], pc[3], pc[4],
                  pc[5], pc[6], pc[7], pc[8], pc[9], pc[10], pc[11],
                  inv[0] != 0.0f ? (double)(1.0f / inv[0]) : 0.0,
@@ -17127,9 +17170,17 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecWords *r = pl;
         DkDepthStencilState d;
         memcpy(&d, r->words, 8);
-        dkCmdBufBindDepthStencilState(cb, &d);
-        rs->ds = d;
+        rs->ds = d; /* the game's, as the pass summaries show it */
         rs->have_ds = 1;
+        if (g_depth_lequal && d.depthTestEnable && !d.depthWriteEnable &&
+            d.depthCompareOp == DkCompareOp_Equal) {
+            d.depthCompareOp = DkCompareOp_Lequal;
+            if (!g_depth_lequal_binds++) {
+                O2N_INFO("NVN: the game's first depth state that tests equal without writing "
+                         "depth is bound testing less or equal (gpu_depth_equal lequal)");
+            }
+        }
+        dkCmdBufBindDepthStencilState(cb, &d);
         break;
     }
     case OP_POLYGON: {

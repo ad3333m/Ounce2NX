@@ -1532,6 +1532,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_copy_sync must be on or off", O2N_GAME_INFO_NAME,
              gi->copy_sync_bad_line);
     }
+    if (gi->depth_equal_bad_line) {
+        FAIL("%s line %u: gpu_depth_equal must be equal or lequal", O2N_GAME_INFO_NAME,
+             gi->depth_equal_bad_line);
+    }
     if (gi->backoff_bad_line) {
         FAIL("%s line %u: memory_backoff_ms must be 0 to 60000", O2N_GAME_INFO_NAME,
              gi->backoff_bad_line);
@@ -2247,6 +2251,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: each run of copies waits for the 3D engine's earlier work, and the work "
                  "after it for the copy engine (semaphores the channel waits for; "
                  "gpu_copy_sync on)",
+                 O2N_GAME_INFO_NAME);
+    }
+    o2n_nvn_set_depth_equal(gi->depth_equal != 0);
+    if (gi->depth_equal) {
+        O2N_INFO("%s: the game's draws that test depth equal without writing it test less or "
+                 "equal (gpu_depth_equal lequal)",
                  O2N_GAME_INFO_NAME);
     }
     o2n_reclaim_set_backoff(gi->backoff_ms);

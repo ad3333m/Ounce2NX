@@ -7223,7 +7223,13 @@ S2(nvnCommandBufferResetDeviceMessageBuffer, S2_DEVCMD)
 S2(nvnCommandBufferResetDeviceMessageBufferDeferred, S2_DEVCMD)
 S2(nvnCommandBufferSetColorReductionEnable, S2_DTM)
 S2(nvnCommandBufferSetColorReductionThresholds, S2_DTM)
-S2(nvnCommandBufferSetComputeOverlapMode, S2_HINT)
+/* NVN2: whether the command buffer's later dispatches may overlap. Its
+   values are not known; the replay logs each one it sees, and counts the
+   waits gpu_compute_wait adds under each (nvn_dk.c compute_wait). */
+static void nvnCommandBufferSetComputeOverlapMode(O2nNvnCmd *c, uint32_t mode)
+{
+    put_state1(c, ST_COMPUTE_OVERLAP, mode);
+}
 S2(nvnCommandBufferSetComputeWorkloadPriority, S2_HINT)
 S2(nvnCommandBufferSetConservativeRasterMode, S2_S2U)
 S2(nvnCommandBufferSetExclusiveScissor, S2_S2U)

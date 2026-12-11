@@ -531,6 +531,18 @@ def read_trails(path):
     return v
 
 
+def read_compute_wait(path):
+    """The profile's 'gpu_compute_wait = off|on|alternate' value, or None."""
+    lines = read_key_lines(path, "gpu_compute_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "alternate"):
+        die("%s: gpu_compute_wait must be off, on or alternate" % at)
+    return v
+
+
 def read_on_off(path, key):
     """The profile's '<key> = on|off' value, or None."""
     lines = read_key_lines(path, key)
@@ -1306,6 +1318,11 @@ def ini_text(profile):
         info += "# Whether the runtime's compute and mesh trails run on the GPU (o2n/config.h).\n"
         info += "gpu_trails = %s\n" % tr
         print("game.ini: gpu_trails = %s" % tr)
+    cw = read_compute_wait(profile)
+    if cw:
+        info += "# Whether draws and dispatches wait for compute work no barrier waited for (o2n/config.h).\n"
+        info += "gpu_compute_wait = %s\n" % cw
+        print("game.ini: gpu_compute_wait = %s" % cw)
     for key, hi, note in (("memory_backoff_ms", 60000,
                            "How long reclaim packing or service passes that found nothing stay off"),
                           ("gpu_map_headroom_mib", 1024,

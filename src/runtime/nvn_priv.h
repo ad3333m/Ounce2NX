@@ -204,6 +204,7 @@ enum {
     ST_RESOLVE_DEPTH,
     ST_PROVOKING, /* mode: 0 first vertex, 1 last (NVN2) */
     ST_RENDER_COND, /* NVNconditionalRenderMode, counters' GPU address low, high */
+    ST_COMPUTE_OVERLAP, /* mode (NVN2 nvnCommandBufferSetComputeOverlapMode) */
 };
 
 typedef struct {
@@ -750,6 +751,9 @@ typedef struct {
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
+    /* The game's last nvnCommandBufferSetComputeOverlapMode value on this
+       queue (ST_COMPUTE_OVERLAP; 0 before any). Service thread. */
+    uint32_t cs_overlap;
     /* Mesh draws (nvn_dk.c mesh_draw): the queue's ring of mesh outputs, made
        at its first mesh draw, and the next free byte in it. */
     DkMemBlock mesh_mem;

@@ -6995,6 +6995,39 @@ static void compute_order_cs(NvnQueueHost *q, uint64_t key)
     }
 }
 
+/* gpu_compute_wait (o2n/config.h): the mode, whether the waits are sent
+   now (alternate switches it in fp_window_log), and the waits sent since
+   the last frame pacing summary: before draws (mesh draws included), before
+   dispatches, before event signals and fences, each by the queue's compute
+   overlap mode (0, 1, other). */
+static uint32_t g_cw_mode;
+static bool g_cw_on;
+static uint64_t g_cw_added[3][3];
+enum { CW_DRAW, CW_DISPATCH, CW_SIGNAL };
+
+void o2n_nvn_set_compute_wait(uint32_t mode)
+{
+    g_cw_mode = mode;
+    g_cw_on = mode != O2N_COMPUTE_WAIT_OFF;
+}
+
+/* Before a draw, dispatch, event signal or fence on q: compute work since
+   the last barrier that waited for it is waited for (gpu_compute_wait), as
+   the Switch 2 driver does where the game sends no barrier (EVT134: the
+   final picture's draw read the image its dispatch was still writing, a
+   staircase of stale screen blocks). deko3d's primitives barrier is a 3D
+   wait for idle, which also waits for compute jobs; the texture and shader
+   caches are invalidated for what that work wrote. */
+static void compute_wait(NvnQueueHost *q, uint32_t what)
+{
+    if (!g_cw_on || !q->cs_open) {
+        return;
+    }
+    q->cs_open = false;
+    dkCmdBufBarrier(q->cb, DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Shader);
+    g_cw_added[what][q->cs_overlap < 2 ? q->cs_overlap : 2]++;
+}
+
 /* gpu_clear_skip (o2n/config.h, o2n/clearskip.h): a clear that repeats the
    armed one is left out. One tracker for all queues: the service thread
    replays one submit at a time, and every submit starts and ends with
@@ -8485,6 +8518,7 @@ static bool draw_ready(NvnQueueHost *q)
             return false;
         }
     }
+    compute_wait(q, CW_DRAW);
     compute_order(q);
     q->draws++;
     fp_draw(q);
@@ -15125,6 +15159,7 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
     } else {
         /* NVNeventSignalMode: 0 write, 1 add; NVNeventSignalLocation: top,
            vertex pipe, bottom. */
+        compute_wait(q, CW_SIGNAL);
         DkPipelinePos pos = r->loc == 0   ? DkPipelinePos_Top
                             : r->loc == 1 ? DkPipelinePos_Rasterizer
                                           : DkPipelinePos_Bottom;
@@ -15155,6 +15190,23 @@ static void state_op(NvnQueueHost *q, const RecWords *r)
     case ST_ALPHA_REF:
         dkCmdBufSetAlphaRef(cb, st_f(r, 1));
         break;
+    case ST_COMPUTE_OVERLAP: {
+        /* Each value logged once (the first 4), with its queue. */
+        static uint32_t seen[4], nseen;
+        uint32_t i = 0;
+        while (i < nseen && seen[i] != w1) {
+            i++;
+        }
+        if (i == nseen && nseen < 4) {
+            seen[nseen++] = w1;
+            O2N_INFO("NVN: queue %u: the game set compute overlap mode %u (present %lu; %u "
+                     "value(s) seen)",
+                     (unsigned)(q - g_nvn.queues) + 1, w1, (unsigned long)g_presents_seen,
+                     (unsigned)nseen);
+        }
+        q->cs_overlap = w1;
+        break;
+    }
     case ST_BLEND_COLOR:
         dkCmdBufSetBlendConst(cb, st_f(r, 1), st_f(r, 2), st_f(r, 3), st_f(r, 4));
         break;
@@ -16763,6 +16815,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         break;
     }
     case OP_MESH_DRAW:
+        compute_wait(q, CW_DRAW);
         mesh_draw(q, pl);
         break;
     case OP_DRAW_IDX_INDIRECT: {
@@ -16798,6 +16851,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_bisect_left_out++;
             break;
         }
+        compute_wait(q, CW_DISPATCH);
         if (cs && nn_upscale_key(cs->key) && nn_up(q, rs, cs)) {
             q->draws++;
             break;
@@ -16845,6 +16899,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_FENCE: {
         const RecWords *r = pl;
         uint32_t s = r->words[0];
+        compute_wait(q, CW_SIGNAL);
         if (s && s <= NVN_MAX_SYNCS) {
             dkCmdBufSignalFence(cb, &g_nvn.syncs[s - 1].fence, true);
             list_ents(q, LIST_ENTS_DISPATCH);
@@ -17146,6 +17201,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_bisect_left_out++;
             break;
         }
+        compute_wait(q, CW_DISPATCH);
         if (g_pass_on && cs) {
             mrb_disp(cb, (uint32_t)(q - g_nvn.queues), cs->key, r->addr);
         }
@@ -19684,6 +19740,18 @@ static void fp_pass_log(uint64_t n)
              X10((g_co_open[0] + g_co_open[1] + g_co_open[2]) * 10 / n), X10(g_co_open[0] * 10 / n),
              X10(g_co_open[1] * 10 / n), X10(g_co_open[2] * 10 / n), X10(g_co_waited * 10 / n),
              X10(g_co_cs * 10 / n));
+    if (g_cw_mode != O2N_COMPUTE_WAIT_OFF) {
+        O2N_INFO_LONG("frame pacing: compute waits added a frame (overlap mode 0 / 1 / other): "
+                      "before draws %lu.%lu / %lu.%lu / %lu.%lu, before dispatches %lu.%lu / "
+                      "%lu.%lu / %lu.%lu, before signals and fences %lu.%lu / %lu.%lu / %lu.%lu; "
+                      "the waits were %s in these %lu frames (gpu_compute_wait %s)",
+                      X10(g_cw_added[0][0] * 10 / n), X10(g_cw_added[0][1] * 10 / n),
+                      X10(g_cw_added[0][2] * 10 / n), X10(g_cw_added[1][0] * 10 / n),
+                      X10(g_cw_added[1][1] * 10 / n), X10(g_cw_added[1][2] * 10 / n),
+                      X10(g_cw_added[2][0] * 10 / n), X10(g_cw_added[2][1] * 10 / n),
+                      X10(g_cw_added[2][2] * 10 / n), g_cw_on ? "on" : "off", (unsigned long)n,
+                      g_cw_mode == O2N_COMPUTE_WAIT_ON ? "on" : "alternate");
+    }
     O2N_INFO("frame pacing: graphics bind calls %lu.%lu a frame, %lu.%lu bindings a frame left "
              "out as unchanged; the bind cache was on in %lu of these %lu frames "
              "(gpu_bind_cache %s)",
@@ -20556,6 +20624,10 @@ static void fp_window_log(void)
     }
     memset(g_co_open, 0, sizeof(g_co_open));
     g_co_waited = g_co_cs = 0;
+    memset(g_cw_added, 0, sizeof(g_cw_added));
+    if (g_cw_mode == O2N_COMPUTE_WAIT_ALTERNATE && ALT_FLIP()) {
+        g_cw_on = !g_cw_on;
+    }
     g_bc_calls = g_bc_skipped = 0;
     if (g_bind_cache_mode == O2N_BIND_CACHE_ALTERNATE && ALT_FLIP()) {
         /* The bindings sent while it was off are not in the cache. */

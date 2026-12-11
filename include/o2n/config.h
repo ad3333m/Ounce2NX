@@ -298,6 +298,7 @@ typedef struct {
 enum { O2N_BARRIER_L2_OFF = 0, O2N_BARRIER_L2_ON = 1, O2N_BARRIER_L2_ALTERNATE = 2 };
 enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE = 2 };
 enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
+enum { O2N_COMPUTE_WAIT_OFF = 0, O2N_COMPUTE_WAIT_ON = 1, O2N_COMPUTE_WAIT_ALTERNATE = 2 };
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
 enum { O2N_CACHED_POOLS_UNCACHED = 0, O2N_CACHED_POOLS_CACHED = 1 };
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
@@ -483,6 +484,20 @@ typedef struct {
        sets trails_bad_line; the boot refuses. */
     uint32_t trails_off;
     uint32_t trails_bad_line;
+    /* gpu_compute_wait = off | on | alternate (O2N_COMPUTE_WAIT_*): whether
+       a draw, dispatch, mesh draw, event signal or fence that follows
+       compute work on its queue with no game barrier that waited for that
+       work waits for it first (a primitives barrier, the texture and
+       shader caches invalidated). off, the default, sends only the game's
+       barriers, and deko3d lets those dispatches and draws overlap. Zelda
+       (EVT134) draws its final picture right after the dispatch that
+       writes it, with no barrier, about 100 of its dispatches a frame
+       follow others with none, and the picture has stale screen blocks.
+       alternate switches with every frame pacing summary, like
+       gpu_barrier_l2. An invalid line sets compute_wait_bad_line; the
+       boot refuses. */
+    uint32_t compute_wait;
+    uint32_t compute_wait_bad_line;
     /* memory_backoff_ms = <ms>, 0..60000: 0 (the default) keeps every
        memory reclaim pass and packing stage as before. Otherwise a packing
        stage that packs less than 1 MiB turns packing off for that long (but

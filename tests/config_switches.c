@@ -47,6 +47,19 @@ int main(int argc, char **argv)
     CHECK(!gi->pool_share_kib && !gi->reserve_mib && !gi->mesh_task_args && !gi->mesh_indexed);
     CHECK(!gi->trails_bad_line && !gi->backoff_bad_line && !gi->headroom_bad_line);
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
+    CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_OFF && !gi->compute_wait_bad_line);
+    free(gi);
+
+    gi = load(dir, "gpu_compute_wait = on\n");
+    CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_ON && !gi->compute_wait_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_compute_wait = on\n"
+                   "gpu_compute_wait = alternate\n");
+    CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_ALTERNATE && !gi->compute_wait_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_compute_wait = on\n"
+                   "gpu_compute_wait = always\n"); /* line 2 */
+    CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_ON && gi->compute_wait_bad_line == 2);
     free(gi);
 
     gi = load(dir, "title_id = 0x01003b3f305ea000\n"

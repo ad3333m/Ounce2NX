@@ -1520,6 +1520,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->trails_bad_line) {
         FAIL("%s line %u: gpu_trails must be on or off", O2N_GAME_INFO_NAME, gi->trails_bad_line);
     }
+    if (gi->compute_wait_bad_line) {
+        FAIL("%s line %u: gpu_compute_wait must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->compute_wait_bad_line);
+    }
     if (gi->backoff_bad_line) {
         FAIL("%s line %u: memory_backoff_ms must be 0 to 60000", O2N_GAME_INFO_NAME,
              gi->backoff_bad_line);
@@ -2202,6 +2206,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: no compute or mesh trail on the GPU (gpu_trails off): the game's "
                  "dispatches overlap where its barriers allow; stall reports show no trails",
                  O2N_GAME_INFO_NAME);
+    }
+    o2n_nvn_set_compute_wait(gi->compute_wait);
+    if (gi->compute_wait != O2N_COMPUTE_WAIT_OFF) {
+        O2N_INFO("%s: draws and dispatches after compute work no game barrier waited for wait "
+                 "for it%s (gpu_compute_wait %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->compute_wait == O2N_COMPUTE_WAIT_ON ? "" : ", in turns (alternate)",
+                 gi->compute_wait == O2N_COMPUTE_WAIT_ON ? "on" : "alternate");
     }
     o2n_reclaim_set_backoff(gi->backoff_ms);
     if (gi->backoff_ms) {

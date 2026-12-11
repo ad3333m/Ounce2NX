@@ -298,6 +298,12 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
   - `gpu_trails = off` drops the compute and mesh trails. The compute
     trail made every dispatch of queues 2 to 6 run alone. Estimated gain:
     1 to 3 ms a frame.
+  - `gpu_compute_wait = on` (EVT135) makes a draw, dispatch, event signal
+    or fence wait for the compute work before it when no game barrier
+    did. Zelda draws its final picture right after the dispatch that
+    writes it, with no barrier; deko3d let the two overlap, and the
+    picture showed a staircase of stale screen blocks. `alternate`
+    switches it every 600 frames, to compare in one run.
   - `memory_backoff_ms` stops packing, and the graphics service's own
     reclaim passes, for that long after they find under 1 MiB. Near the
     memory limit those passes held the service for 250 to 360 ms at a time.

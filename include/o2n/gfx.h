@@ -238,6 +238,9 @@ void o2n_nvn_set_zcull(bool on);
 /* gpu_trails (o2n/config.h): false leaves out the compute and mesh trails.
    Boot, before the game. */
 void o2n_nvn_set_trails(bool on);
+/* gpu_compute_wait (o2n/config.h, O2N_COMPUTE_WAIT_*). Boot, before the
+   game. */
+void o2n_nvn_set_compute_wait(uint32_t mode);
 /* gpu_map_headroom_mib, gpu_map_small_headroom_mib (o2n/config.h): MiB left
    free when lazy memory is mapped for the GPU, for any map and for maps of
    1 MiB or less. Boot, before the game. */

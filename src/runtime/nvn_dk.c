@@ -4726,11 +4726,54 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
    and every later submit is lost. Such buffers share one zeroed stand-in
    block instead: the GPU reads zeros (or another stand-in buffer's data),
    its writes there are lost, and what the game writes on the CPU never
-   reaches the GPU. Made from the GPU arena at the first need. */
+   reaches the GPU.
+   EVT133 made it at the first need, when free memory had reached 0 MiB;
+   creating it failed and was never tried again. On entering the Spirit
+   Temple, a buffer whose pool range had no room then got address 0, and a
+   compute shader read at 0x4000 (GPU page fault on queue 2, game stop).
+   It is now made as soon as the game has sized its heap, while memory is
+   free (queue_init), and a failure is tried again STANDIN_RETRY_MS later
+   at the next need. */
 #define STANDIN_SIZE (8u << 20) /* run 30 had a 6.75 MiB buffer without memory */
+#define STANDIN_RETRY_MS 2000u
+static uint64_t g_presents_seen; /* tentative: defined below */
 static DkMemBlock g_standin;
-static bool g_standin_tried;
+static uint32_t g_standin_fails;
+static uint64_t g_standin_next; /* system tick of the next try after a failure */
 static uint32_t g_standin_uses;
+
+/* Makes the stand-in block unless it is there or a failure was too recent
+   (when: for the log). Service thread. */
+static bool standin_make(const char *when)
+{
+    if (g_standin) {
+        return true;
+    }
+    const uint64_t now = armGetSystemTick();
+    if (g_standin_fails && now < g_standin_next) {
+        return false;
+    }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, STANDIN_SIZE);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_standin = memblock_create(&mm);
+    if (g_standin) {
+        memset(dkMemBlockGetCpuAddr(g_standin), 0, STANDIN_SIZE);
+        O2N_INFO("NVN: the stand-in block for buffers without GPU memory (%u MiB) made %s, at "
+                 "present %lu%s",
+                 STANDIN_SIZE >> 20, when, (unsigned long)g_presents_seen,
+                 g_standin_fails ? " after failed tries" : "");
+        return true;
+    }
+    const uint32_t n = ++g_standin_fails;
+    g_standin_next = now + armNsToTicks((uint64_t)STANDIN_RETRY_MS * 1000000ull);
+    if (n <= 8 || (n & (n - 1)) == 0) {
+        O2N_ERR("NVN: the stand-in block for buffers without GPU memory failed (%s, at present "
+                "%lu; failure %u); tried again at a need %u ms or more later",
+                when, (unsigned long)g_presents_seen, n, STANDIN_RETRY_MS);
+    }
+    return false;
+}
 
 static uint64_t standin_gpu(uint32_t slot, uint64_t off, uint64_t size)
 {
@@ -4740,19 +4783,7 @@ static uint64_t standin_gpu(uint32_t slot, uint64_t off, uint64_t size)
              (unsigned long)size);
         return 0;
     }
-    if (!g_standin_tried) {
-        g_standin_tried = true;
-        DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, STANDIN_SIZE);
-        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
-        g_standin = memblock_create(&mm);
-        if (g_standin) {
-            memset(dkMemBlockGetCpuAddr(g_standin), 0, STANDIN_SIZE);
-        } else {
-            O2N_ERR("NVN: the stand-in block for buffers without GPU memory failed");
-        }
-    }
-    if (!g_standin) {
+    if (!standin_make("at a buffer's need")) {
         return 0;
     }
     uint32_t n = ++g_standin_uses;
@@ -6588,6 +6619,8 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t game_cmd)
     const bool heap_sized = __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE) != 0;
     if (heap_sized) {
         qm.commandMemorySize = game_cmdmem(!main_taken, game_cmd);
+        /* EVT134: the stand-in block while memory is free (standin_make). */
+        (void)standin_make("when the game's queues were made, after it sized its heap");
     } else {
         qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
     }
@@ -18496,7 +18529,7 @@ static uint32_t device_reset(void)
         dkMemBlockDestroy(g_standin);
         g_standin = NULL;
     }
-    g_standin_tried = false;
+    g_standin_fails = 0;
     if (g_probe_grid) {
         dkMemBlockDestroy(g_probe_grid);
         g_probe_grid = NULL;

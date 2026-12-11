@@ -1525,7 +1525,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->compute_wait_bad_line);
     }
     if (gi->cond_wait_bad_line) {
-        FAIL("%s line %u: gpu_cond_wait must be off, on or needed", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: gpu_cond_wait must be off, on, needed or stores", O2N_GAME_INFO_NAME,
              gi->cond_wait_bad_line);
     }
     if (gi->backoff_bad_line) {
@@ -2228,10 +2228,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: the first draw or clear under each conditional rendering condition "
                  "waits for the work before it%s (gpu_cond_wait %s)",
                  O2N_GAME_INFO_NAME,
-                 gi->cond_wait == O2N_COND_WAIT_NEEDED
+                 gi->cond_wait == O2N_COND_WAIT_STORES
+                     ? " when its counters may have been written since the last full wait "
+                       "(draws whose shaders store to memory included)"
+                 : gi->cond_wait == O2N_COND_WAIT_NEEDED
                      ? " when its counters may have been written since the last full wait"
                      : "",
-                 gi->cond_wait == O2N_COND_WAIT_NEEDED ? "needed" : "on");
+                 gi->cond_wait == O2N_COND_WAIT_STORES   ? "stores"
+                 : gi->cond_wait == O2N_COND_WAIT_NEEDED ? "needed"
+                                                         : "on");
     }
     o2n_reclaim_set_backoff(gi->backoff_ms);
     if (gi->backoff_ms) {

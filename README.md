@@ -388,6 +388,20 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
   Earlier EVTs stopped the same way at gameplay start (EVT118, 122, 129
   and 131). EVT139 changes nothing else. Each event wait in the stall
   report now shows the event's current value.
+- EVT139 (battery, GPU at 614 MHz) did not stop.
+  - Frames took about 65 ms in the temple (GPU busy 64 ms).
+  - needed waited before about 12 of 148 conditions a frame.
+  - Most of the picture was right, but screen blocks still flashed
+    black or stale, worst while the scene loaded.
+
+  The conditions on the objects compare counters no report writes. The
+  CPU sees zero in them, even in their time words, so a shader must
+  write them. EVT140 adds gpu_cond_wait = stores: needed, plus any of
+  the game's draws whose shaders store to memory. The hardware header's
+  does-global-store bit marks those shaders; uam sets it for buffer and
+  image stores and for atomics. After such a draw, the next condition
+  waits. The pacing line counts these draws and waits, and the first
+  16 storing shaders are logged.
 
 ### What it took
 

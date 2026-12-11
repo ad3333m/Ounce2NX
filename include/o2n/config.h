@@ -304,7 +304,12 @@ enum {
     O2N_COMPUTE_WAIT_ALTERNATE = 2,
     O2N_COMPUTE_WAIT_DRAWS = 3
 };
-enum { O2N_COND_WAIT_OFF = 0, O2N_COND_WAIT_ON = 1, O2N_COND_WAIT_NEEDED = 2 };
+enum {
+    O2N_COND_WAIT_OFF = 0,
+    O2N_COND_WAIT_ON = 1,
+    O2N_COND_WAIT_NEEDED = 2,
+    O2N_COND_WAIT_STORES = 3
+};
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
 enum { O2N_CACHED_POOLS_UNCACHED = 0, O2N_CACHED_POOLS_CACHED = 1 };
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
@@ -507,7 +512,8 @@ typedef struct {
        refuses. */
     uint32_t compute_wait;
     uint32_t compute_wait_bad_line;
-    /* gpu_cond_wait = off | on | needed (O2N_COND_WAIT_*): whether the
+    /* gpu_cond_wait = off | on | needed | stores (O2N_COND_WAIT_*): whether
+       the
        first draw or clear under a condition the game set with
        SetRenderEnableConditional waits for all the work before it (a
        full barrier), so the two counters the condition compares have
@@ -516,7 +522,11 @@ typedef struct {
        71 ms); needed waits only when the counters may have been written
        since the queue's last full wait: a report to them, the game's
        compute work, a wait on a sync or an event, or more reports than
-       the runtime tracks. The GPU's front end reads the counters when the
+       the runtime tracks (EVT139: about 12 waits a frame, but screen blocks
+       still flashed black); stores is needed plus the game's draws whose
+       shaders store to memory (buffers, images, atomics: the hardware
+       header's does-global-store bit), for counters a shader writes.
+       The GPU's front end reads the counters when the
        render enable command gets there; the reports that write them are
        written when the work before them finishes. OpenGL drivers for this
        GPU wait for the query the same way before a conditional render

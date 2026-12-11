@@ -544,14 +544,14 @@ def read_compute_wait(path):
 
 
 def read_cond_wait(path):
-    """The profile's 'gpu_cond_wait = off|on|needed' value, or None."""
+    """The profile's 'gpu_cond_wait = off|on|needed|stores' value, or None."""
     lines = read_key_lines(path, "gpu_cond_wait")
     if not lines:
         return None
     at, v = lines[-1]
     v = v.strip()
-    if v not in ("off", "on", "needed"):
-        die("%s: gpu_cond_wait must be off, on or needed" % at)
+    if v not in ("off", "on", "needed", "stores"):
+        die("%s: gpu_cond_wait must be off, on, needed or stores" % at)
     return v
 
 

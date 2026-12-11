@@ -588,6 +588,10 @@ typedef struct {
     /* A task shader's compute form (O2N_PACK_TASK): run by mesh_draw before
        the mesh shader, never bound as the game's compute shader. */
     uint8_t task;
+    /* A graphics shader whose hardware header says it stores to memory
+       (does-global-store: uam sets it for buffer and image stores and
+       atomics; nvn_dk.c sh_attrs). gpu_cond_wait stores. */
+    uint8_t stores;
     /* gpu_mesh_indexed (nvn_dk.c mesh_vsi): a mesh shader's indexed
        pass-through vertex shader (O2N_PACK_MESH_VSI_XOR), looked up at its
        first draw with the setting on: 0 not yet, 1 found (vsi), 2 not in the

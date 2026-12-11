@@ -1166,8 +1166,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->compute_wait_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_cond_wait") == 0) {
-            static const char *const k_cdw[] = {"off", "on", "needed"};
-            int i2 = lookup(val, k_cdw, 3);
+            static const char *const k_cdw[] = {"off", "on", "needed", "stores"};
+            int i2 = lookup(val, k_cdw, 4);
             if (i2 >= 0) {
                 gi->cond_wait = (uint32_t)i2;
             } else if (!gi->cond_wait_bad_line) {

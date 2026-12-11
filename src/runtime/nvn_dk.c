@@ -13205,27 +13205,88 @@ static void cull_tex_rb(uint32_t qi)
    indirect records). */
 #define PASS_DISP_MAX 160u
 static uint32_t g_pass_disp_lines;
+/* Per queue, a listed frame each (EVT145: EVT144's queue 2 used all 160
+   before queue 1's first dispatch). */
+static uint32_t g_pass_disp_q[PASS_QUEUES];
 
-/* " k:slot WxH fFMT" for a texture or image handle bound at slot k (the
-   slot as the pass summaries number textures), or " k:?ID" when the
-   handle's id is not registered. The characters written. */
+/* " k:slot WxH fFMT;" for a texture or image handle bound at slot k (the
+   slot as the pass summaries number textures), or " k:?ID;" when the
+   handle's id is not registered. The characters written; none for a
+   texture of 4x4 or less (the game's dummies fill most slots). */
 static size_t pass_tex_note(char *t, size_t n, uint32_t k, uint64_t handle, bool image)
 {
     uint32_t id = (uint32_t)(handle & 0xFFFFFu);
     const NvnRegEntry *e = image ? nvn_reg_find_image(id) : nvn_reg_find(false, id);
     const NvnTexHost *h = e ? nvn_tex_host(e->slot) : NULL;
-    int w = h ? snprintf(t, n, " %s%u:%u %ux%u f0x%x", image ? "img" : "", k, e->slot,
+    if (h && !image && h->width <= 4 && h->height <= 4) {
+        return 0;
+    }
+    int w = h ? snprintf(t, n, " %s%u:%u %ux%u f0x%x;", image ? "img" : "", k, e->slot,
                          h->width, h->height, h->format)
-              : snprintf(t, n, " %s%u:?%u", image ? "img" : "", k, id);
+              : snprintf(t, n, " %s%u:?%u;", image ? "img" : "", k, id);
     return w > 0 ? ((size_t)w < n ? (size_t)w : n - 1) : 0;
+}
+
+/* The notes of n texture handles and m image handles into t (cap bytes).
+   The characters written. */
+static size_t pass_tex_text(char *t, size_t cap, const uint64_t *tex, uint32_t n,
+                            const uint64_t *img, uint32_t m)
+{
+    size_t len = 0;
+    t[0] = 0;
+    for (uint32_t i = 0; i < n + m && len + 48 < cap; i++) {
+        const bool image = i >= n;
+        const uint32_t k = image ? i - n : i;
+        const uint64_t h = image ? img[k] : tex[k];
+        if (h) {
+            len += pass_tex_note(t + len, cap - len, k, h, image);
+        }
+    }
+    return len;
+}
+
+/* EVT145: on a listed frame, the shaders (deko3d stage: key) and the
+   fragment stage's textures and images of the first two draws of each
+   queue 1 pass, PASS_DRAW_MAX lines a frame: the bloom and streak passes
+   are a draw or two each, and EVT142-144 left Navi's white rows and
+   streaks unexplained. */
+#define PASS_DRAW_MAX 260u
+static uint32_t g_pass_draw_lines;
+
+static void pass_draw_line(const NvnQueueHost *q, uint32_t qi, uint32_t draw)
+{
+    if (g_pass_draw_lines >= PASS_DRAW_MAX) {
+        return;
+    }
+    g_pass_draw_lines++;
+    static const char *const k_st[5] = {"vs", "tcs", "tes", "gs", "fs"};
+    const NvnReplayState *rs = &q->rs;
+    char keys[200];
+    size_t len = 0;
+    keys[0] = 0;
+    for (uint32_t st = 0; st < DkStage_MaxGraphics && st < 5; st++) {
+        const NvnProgHost *p = rs->gprog[st] ? nvn_prog_host(rs->gprog[st]) : NULL;
+        for (uint32_t i = 0; p && i < p->n && i < NVN_STAGES && len + 28 < sizeof(keys); i++) {
+            if (p->sh[i] && p->sh[i]->dk_stage == st) {
+                len += (size_t)snprintf(keys + len, sizeof(keys) - len, " %s %016lx", k_st[st],
+                                        (unsigned long)p->sh[i]->key);
+            }
+        }
+    }
+    char t[900];
+    const size_t tl = pass_tex_text(t, sizeof(t), rs->tex[1], 32, rs->img[1], 8);
+    O2N_INFO_LONG("NVN pass draw q%u pass %lu draw %u: shaders%s; fragment textures:%s", qi + 1,
+                  (unsigned long)g_pass_count, draw + 1, len ? keys : " none",
+                  tl ? t : " none");
 }
 static bool g_tex_lines_done; /* the texture lines of the first 24 dispatches */
 
 static void pass_dispatch_line(const NvnQueueHost *q, uint32_t qi, uint32_t op, const void *pl)
 {
-    if (g_pass_disp_lines >= PASS_DISP_MAX) {
+    if (qi >= PASS_QUEUES || g_pass_disp_q[qi] >= PASS_DISP_MAX) {
         return;
     }
+    g_pass_disp_q[qi]++;
     g_pass_disp_lines++;
     const NvnReplayState *rs = &q->rs;
     char gr[48];
@@ -13435,6 +13496,9 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_DRAW_INDIRECT:
     case OP_DRAW_IDX_INDIRECT:
     case OP_MESH_DRAW:
+        if (qi == 0 && p->draws < 2) {
+            pass_draw_line(q, qi, p->draws);
+        }
         if (!p->draws) {
             pass_ids(p->tin_id, &p->ntin, q->rs.tex[1], 1); /* fragment stage */
             p->ds0 = q->rs.ds;
@@ -13477,20 +13541,11 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         /* Queue 1's dispatches always (EVT143: the passes after the colour
            pass, to find what draws Navi's white trails), others for the
            first 24 dispatches of a listed frame. */
-        if (g_pass_disp_lines <= PASS_DISP_MAX && (!g_tex_lines_done || qi == 0)) {
-            char t[480];
-            size_t len = 0;
-            for (uint32_t k = 0; k < 16 && len + 40 < sizeof(t); k++) {
-                if (q->rs.tex[5][k]) {
-                    len += pass_tex_note(t + len, sizeof(t) - len, k, q->rs.tex[5][k], false);
-                }
-            }
-            for (uint32_t k = 0; k < 8 && len + 40 < sizeof(t); k++) {
-                if (q->rs.img[5][k]) {
-                    len += pass_tex_note(t + len, sizeof(t) - len, k, q->rs.img[5][k], true);
-                }
-            }
-            O2N_INFO("NVN pass dispatch q%u textures:%s", qi + 1, len ? t : " none");
+        if (qi == 0 ? g_pass_disp_q[0] <= PASS_DISP_MAX
+                    : g_pass_disp_lines <= PASS_DISP_MAX && !g_tex_lines_done) {
+            char t[900];
+            const size_t len = pass_tex_text(t, sizeof(t), q->rs.tex[5], 16, q->rs.img[5], 8);
+            O2N_INFO_LONG("NVN pass dispatch q%u textures:%s", qi + 1, len ? t : " none");
             g_tex_lines_done = g_pass_disp_lines >= 24;
         }
         break;
@@ -13552,6 +13607,8 @@ static void pass_present(uint64_t n)
         g_pass_lines = g_pass_count = 0;
         g_pass_disp_lines = 0;
         g_tex_lines_done = false;
+        memset(g_pass_disp_q, 0, sizeof(g_pass_disp_q));
+        g_pass_draw_lines = 0;
         memset(g_pass, 0, sizeof(g_pass));
         O2N_INFO("NVN pass: the passes of frame %lu follow", (unsigned long)n + 1);
         uint64_t d = n - g_pass_first;

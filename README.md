@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT144, version `0.1.94-evt144`.
+commits are named after it. The latest is EVT145, version `0.1.95-evt145`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -491,6 +491,21 @@ commits are named after it. The latest is EVT144, version `0.1.94-evt144`.
   indirect draw, dispatch and mesh draw there also gets the words at its
   GPU address as they are at the stall: a count or grid size that no one
   wrote yet would keep the GPU busy for seconds.
+- EVT144 (charger, GPU at 922 MHz) did not stop and felt a little
+  faster, but looked worse:
+  - large black triangles and boxes drew over doorways and stairs;
+  - the game keeps that geometry out with the equal depth test. With
+    less or equal it is nearer than the prepass's depth, so it draws.
+
+  So the colour pass draws geometry that the depth prepass does not
+  have, and the equal test is part of the picture. EVT145 goes back to
+  gpu_depth_equal = equal. Its listings:
+  - give each queue its own budget of dispatch lines (EVT144's queue 2
+    used all 160 before queue 1's first dispatch);
+  - log the shaders and fragment textures of the first two draws of
+    each queue 1 pass, to read the bloom and streak passes;
+  - leave out the game's 4x4 dummy textures, and split long lines
+    instead of cutting them at 240 characters.
 
 ### Stage prints
 
@@ -514,6 +529,7 @@ loaded.
 | EVT139 | <img src="docs/zelda-evt/evt139.jpg" width="320" alt="EVT139"> | Waits only when the counters may have changed: 65 ms a frame on battery. Blocks flash again. |
 | EVT140 | <img src="docs/zelda-evt/evt140.jpg" width="320" alt="EVT140"> | The same as EVT139: a black rectangle at the temple's entrance (a late depth copy). |
 | EVT142 | <img src="docs/zelda-evt/evt142.jpg" width="320" alt="EVT142"> | Copy engine fences (EVT141): the rectangle is gone, about 50 ms a frame. Black edges on some frames, and Navi's white trails. |
+| EVT144 | <img src="docs/zelda-evt/evt144.jpg" width="320" alt="EVT144"> | Depth test less or equal instead of equal: black triangles and boxes over doorways and stairs. EVT145 goes back to equal. |
 
 ### What it took
 

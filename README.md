@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT143, version `0.1.93-evt143`.
+commits are named after it. The latest is EVT144, version `0.1.94-evt144`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -474,11 +474,29 @@ commits are named after it. The latest is EVT143, version `0.1.93-evt143`.
     and images it binds (size and format);
   - the upscaler's resize logs its input and output again whenever they
     change. EVT142 logged only the title's first two runs.
+- EVT143 stopped on a black screen as gameplay started (frame 1069),
+  the intermittent stop of EVT118, 122, 129, 131, 138 and 141.
+  - The graphics service waited 14 s for room in queue 1's command
+    ring.
+  - Queue 1's GPU was in list 2424, 32 records (1027009-1027040)
+    with no event wait and no runtime wait. Queue 2 waited on an
+    event that queue 1 signals.
+  - The copy engine fences are not the cause: the last one the
+    channel reached was released.
+
+  The flight recorder keeps the last 32768 records of each queue, so it
+  still held that list, about 20,000 records back, but the stall report
+  dumped only the last 121. EVT144 (EVT143 plus this) dumps the list
+  each queue's GPU stopped in, with the 128 records before it. Each
+  indirect draw, dispatch and mesh draw there also gets the words at its
+  GPU address as they are at the stall: a count or grid size that no one
+  wrote yet would keep the GPU busy for seconds.
 
 ### Stage prints
 
-One console screenshot per test run, scaled down to 640x360. EVT138 and
-EVT141 left none: a black screen, and a stop while the scene loaded.
+One console screenshot per test run, scaled down to 640x360. EVT138,
+EVT141 and EVT143 left none: black screens, and a stop while the scene
+loaded.
 
 | Run | Screenshot | What it shows |
 |---|---|---|

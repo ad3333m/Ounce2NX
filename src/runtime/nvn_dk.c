@@ -12388,9 +12388,9 @@ static void fr_dump_range(uint32_t qi, uint64_t lo, uint64_t hi, const char *why
         }
         const char *name = op < OP_COUNT && k_op_name[op] ? k_op_name[op] : "?";
         if (k == 2) {
-            O2N_INFO("NVN fr q%u #%lu %s: %u payload bytes (the game has reused that command "
-                     "memory since)",
-                     qi + 1, (unsigned long)i, name, size);
+            O2N_INFO("NVN fr q%u #%lu %s: %u payload bytes, first word 0x%x (the game has "
+                     "reused that command memory since)",
+                     qi + 1, (unsigned long)i, name, size, g_fr[qi][i & (FR_N - 1)].w0);
             continue;
         }
         char d[200];
@@ -22468,6 +22468,65 @@ static void rw_stall_log(uint32_t qi, uint64_t lo, uint64_t hi)
             w0, w1);
 }
 
+/* EVT144: at a stall, the records of the list queue qi's GPU stopped in
+   (lo-hi) and the 128 before it, from the flight recorder. EVT143 stopped
+   with queue 1's GPU in a 32-record list with no event wait, about 20,000
+   records behind the last one replayed: the recorder (32768 a queue) still
+   held it, but the report dumped the last 121 only. Each indirect draw,
+   dispatch and mesh draw there also gets the words at its GPU address as
+   they are now: a count or grid size no one wrote yet would keep the GPU
+   busy for seconds. */
+static void fr_dump_stuck(uint32_t qi, uint64_t lo, uint64_t hi)
+{
+    if (qi >= FR_QUEUES) {
+        return;
+    }
+    const uint64_t from = lo > 128 ? lo - 128 : 1;
+    fr_dump_range(qi, from, hi, "the list the GPU stopped in, from 128 records before it",
+                  FR_DUMP_MAX, false);
+    uint32_t shown = 0;
+    for (uint64_t i = from; i <= hi && shown < 64; i++) {
+        uint8_t buf[64];
+        memset(buf, 0, sizeof(buf));
+        uint32_t op, size, kept;
+        if (fr_get(qi, i, &op, &size, buf, sizeof(buf), &kept) != 1) {
+            continue;
+        }
+        uint64_t a = 0;
+        if ((op == OP_DRAW_INDIRECT || op == OP_DRAW_IDX_INDIRECT) &&
+            kept >= sizeof(RecDrawIndirect)) {
+            RecDrawIndirect r;
+            memcpy(&r, buf, sizeof(r));
+            a = r.indirect;
+        } else if (op == OP_DISPATCH_INDIRECT && kept >= sizeof(RecBuffer)) {
+            RecBuffer r;
+            memcpy(&r, buf, sizeof(r));
+            a = r.addr;
+        } else if (op == OP_MESH_DRAW && kept >= sizeof(RecMeshDraw)) {
+            RecMeshDraw r;
+            memcpy(&r, buf, sizeof(r));
+            a = r.ind;
+        }
+        if (!a) {
+            continue;
+        }
+        shown++;
+        const uint8_t *p = gpu_cpu(a, 20);
+        if (!p || !o2n_gate_readable((uint64_t)(uintptr_t)p, 20)) {
+            O2N_INFO("NVN fr q%u #%lu: its indirect words at 0x%lx: %s", qi + 1,
+                     (unsigned long)i, (unsigned long)a,
+                     p ? "not readable by the CPU" : "in no CPU-visible pool range");
+            continue;
+        }
+        uint32_t w[5];
+        memcpy(w, p, sizeof(w));
+        O2N_INFO("NVN fr q%u #%lu: its indirect words at 0x%lx now: %u %u %u %u %u (0x%x 0x%x "
+                 "0x%x 0x%x 0x%x)",
+                 qi + 1, (unsigned long)i, (unsigned long)a, w[0], w[1], w[2], w[3], w[4],
+                 w[0], w[1], w[2], w[3], w[4]);
+    }
+}
+
 /* At a stall report (EVT119): for each queue with sent lists the GPU has
    not passed, the event operations and sync waits of the oldest of them,
    the list the GPU stopped in. A queue waiting on another queue's signal,
@@ -22516,6 +22575,7 @@ static void ev_stall_log(void)
                     n && g_ev[qi][elo % EV_RING].rec > lo ? " that the trail still holds" : "");
         }
         rw_stall_log(qi, lo, hi);
+        fr_dump_stuck(qi, lo, hi);
     }
 }
 

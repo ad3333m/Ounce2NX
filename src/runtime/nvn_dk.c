@@ -13256,11 +13256,37 @@ static size_t pass_tex_text(char *t, size_t cap, const uint64_t *tex, uint32_t n
    queue 1 pass, PASS_DRAW_MAX lines a frame: the bloom and streak passes
    are a draw or two each, and EVT142-144 left Navi's white rows and
    streaks unexplained. */
-#define PASS_DRAW_MAX 260u
+#define PASS_DRAW_MAX 420u
 static uint32_t g_pass_draw_lines;
+/* EVT148: past a pass's first two draws, a shaders-only line for each
+   graphics program pair the pass had not drawn with yet (EVT147's pass
+   95, 235 draws of effects, showed two). The pass's pairs so far. */
+#define PASS_PAIRS 48u
+static uint64_t g_pass_pairs[PASS_PAIRS];
+static uint32_t g_pass_npairs;
 
 static void pass_draw_line(const NvnQueueHost *q, uint32_t qi, uint32_t draw)
 {
+    const NvnReplayState *rs0 = &q->rs;
+    const uint64_t pair = (uint64_t)rs0->gprog[DkStage_Vertex] << 32 |
+                          rs0->gprog[DkStage_Fragment];
+    if (!draw) {
+        g_pass_npairs = 0;
+    }
+    for (uint32_t i = 0; i < g_pass_npairs; i++) {
+        if (g_pass_pairs[i] == pair) {
+            if (draw >= 2) {
+                return;
+            }
+            break;
+        }
+    }
+    if (draw >= 2 && g_pass_npairs >= PASS_PAIRS) {
+        return;
+    }
+    if (g_pass_npairs < PASS_PAIRS) {
+        g_pass_pairs[g_pass_npairs++] = pair;
+    }
     if (g_pass_draw_lines >= PASS_DRAW_MAX) {
         return;
     }
@@ -13278,6 +13304,11 @@ static void pass_draw_line(const NvnQueueHost *q, uint32_t qi, uint32_t draw)
                                         (unsigned long)p->sh[i]->key);
             }
         }
+    }
+    if (draw >= 2) {
+        O2N_INFO("NVN pass draw q%u pass %lu draw %u: shaders%s (a new pair)", qi + 1,
+                 (unsigned long)g_pass_count, draw + 1, len ? keys : " none");
+        return;
     }
     char t[900];
     const size_t tl = pass_tex_text(t, sizeof(t), rs->tex[1], 32, rs->img[1], 8);
@@ -13502,7 +13533,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_DRAW_INDIRECT:
     case OP_DRAW_IDX_INDIRECT:
     case OP_MESH_DRAW:
-        if (qi == 0 && p->draws < 2) {
+        if (qi == 0) {
             pass_draw_line(q, qi, p->draws);
         }
         if (!p->draws) {

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT147, version `0.1.97-evt147`.
+commits are named after it. The latest is EVT148, version `0.1.98-evt148`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -545,6 +545,19 @@ commits are named after it. The latest is EVT147, version `0.1.97-evt147`.
     graphics service has waited 10 s for a GPU;
   - logs each drop as it happens: why, the record's op, its bytes and
     the present (16 lines per kind).
+- EVT147 (charger, 922 MHz) did not stop: gameplay ran at about
+  60 ms a frame.
+  - Its drops were all records put into command buffers that never
+    had command memory (0 of 0 bytes). No piece was dropped for want
+    of control memory.
+  - The prints show Navi's light as long white streaks of blurred
+    glows at her earlier positions (the torches too).
+
+  EVT148 bisects the fragment shaders around the colour pass: the
+  light passes before it and the effect and bloom passes after it, 31
+  shaders (gpu_bisect, 11 phases of 4 s; the phase number is in the
+  top-left corner). Its listing also logs each new shader pair of a
+  queue 1 pass past its first two draws.
 
 ### Stage prints
 

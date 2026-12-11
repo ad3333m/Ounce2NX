@@ -1528,6 +1528,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_cond_wait must be off, on, needed or stores", O2N_GAME_INFO_NAME,
              gi->cond_wait_bad_line);
     }
+    if (gi->copy_sync_bad_line) {
+        FAIL("%s line %u: gpu_copy_sync must be on or off", O2N_GAME_INFO_NAME,
+             gi->copy_sync_bad_line);
+    }
     if (gi->backoff_bad_line) {
         FAIL("%s line %u: memory_backoff_ms must be 0 to 60000", O2N_GAME_INFO_NAME,
              gi->backoff_bad_line);
@@ -2237,6 +2241,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->cond_wait == O2N_COND_WAIT_STORES   ? "stores"
                  : gi->cond_wait == O2N_COND_WAIT_NEEDED ? "needed"
                                                          : "on");
+    }
+    o2n_nvn_set_copy_sync(gi->copy_sync != 0);
+    if (gi->copy_sync) {
+        O2N_INFO("%s: each run of copies waits for the 3D engine's earlier work, and the work "
+                 "after it for the copy engine (semaphores the channel waits for; "
+                 "gpu_copy_sync on)",
+                 O2N_GAME_INFO_NAME);
     }
     o2n_reclaim_set_backoff(gi->backoff_ms);
     if (gi->backoff_ms) {

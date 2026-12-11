@@ -245,6 +245,9 @@ void o2n_nvn_set_compute_wait(uint32_t mode);
    clear under each conditional rendering condition waits for the work
    before it, always or when needed. Boot, before the game. */
 void o2n_nvn_set_cond_wait(uint32_t mode);
+/* gpu_copy_sync (o2n/config.h): fence each run of copies against the 3D
+   engine. */
+void o2n_nvn_set_copy_sync(bool on);
 /* gpu_map_headroom_mib, gpu_map_small_headroom_mib (o2n/config.h): MiB left
    free when lazy memory is mapped for the GPU, for any map and for maps of
    1 MiB or less. Boot, before the game. */

@@ -6759,6 +6759,11 @@ static uint32_t queue_fini(uint32_t slot)
         q->mesh_mem = NULL;
         q->mesh_off = 0;
     }
+    if (q->ce_sync_mem) {
+        dkMemBlockDestroy(q->ce_sync_mem);
+        q->ce_sync_mem = NULL;
+        q->ce_sync_seq = 0;
+    }
     if (r->c0) {
         dkMemBlockDestroy(r->c0);
         r->c0 = NULL;
@@ -8736,6 +8741,55 @@ static uint64_t g_off_drops[3];
    whether each queue's last command was in one. */
 static uint64_t g_ce_runs;
 static bool g_ce_run[NVN_MAX_QUEUES];
+
+/* gpu_copy_sync (o2n/config.h, EVT141): o2n-deko3d.patch's fence between
+   the 3D engine and the copy engine, and how many were sent. */
+void o2n_dkCmdBufEngineSync(DkCmdBuf obj, DkGpuAddr sem, uint32_t payload, bool to_copy);
+static bool g_copy_sync;
+static uint64_t g_ce_syncs;
+
+void o2n_nvn_set_copy_sync(bool on)
+{
+    g_copy_sync = on;
+}
+
+/* At the start (to_copy) or the end of a run of copies on queue q: the
+   channel waits for the 3D engine's earlier work before the copies, or
+   for the copies before the work after them. The 16 bytes are made at
+   the first run and zeroed; each fence takes the next payload. */
+static void ce_sync(NvnQueueHost *q, bool to_copy)
+{
+    if (!g_copy_sync) {
+        return;
+    }
+    if (!q->ce_sync_mem) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, 0x1000);
+        q->ce_sync_mem = memblock_create(&mm);
+        if (!q->ce_sync_mem) {
+            ONCE("NVN: the copy engine fences' memory failed: runs of copies keep the "
+                 "barriers only");
+            return;
+        }
+        memset(dkMemBlockGetCpuAddr(q->ce_sync_mem), 0, 16);
+        q->ce_sync_seq = 0;
+    }
+    if (++q->ce_sync_seq == 0) {
+        /* After 2^32 fences the words would have to go back to 0: keep the
+           barriers from here on. */
+        q->ce_sync_seq = UINT32_MAX;
+        ONCE("NVN: the copy engine fences ran out of payloads: barriers only");
+        return;
+    }
+    o2n_dkCmdBufEngineSync(q->cb, dkMemBlockGetGpuAddr(q->ce_sync_mem), q->ce_sync_seq,
+                           to_copy);
+    if (g_ce_syncs++ == 0) {
+        O2N_INFO("NVN: first copy engine fence (queue %u, %s the copies): the channel waits "
+                 "for a semaphore at 0x%lx (gpu_copy_sync on)",
+                 (uint32_t)(q - g_nvn.queues) + 1, to_copy ? "before" : "after",
+                 (unsigned long)dkMemBlockGetGpuAddr(q->ce_sync_mem));
+    }
+}
 /* SetRenderEnableConditional calls (rc_set), the game's draws and clears
    sent under one (rc_begin), and the conditions ended (rc_off). */
 static uint64_t g_rc_sets, g_rc_draws, g_rc_offs;
@@ -16736,6 +16790,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             if (ce) {
                 tc_flush(cb, rs);
                 dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+                ce_sync(q, true);
                 rcw_clear(qi);
                 if (g_ce_runs++ == 0) {
                     O2N_INFO("NVN: first run of copies (queue %u, record %lu): copies wait for "
@@ -16744,6 +16799,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                              qi + 1, (unsigned long)q->records);
                 }
             } else {
+                ce_sync(q, false);
                 dkCmdBufBarrier(cb, DkBarrier_Full,
                                 DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
                 rcw_clear(qi);

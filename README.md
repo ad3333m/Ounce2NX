@@ -402,6 +402,31 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
   image stores and for atomics. After such a draw, the next condition
   waits. The pacing line counts these draws and waits, and the first
   16 storing shaders are logged.
+- EVT140 (charger, GPU at 922 MHz) looked the same as EVT139.
+  - Only 3 of the game's shaders store to memory, in about 2 draws a
+    frame. They added no wait.
+  - Both prints at the temple's entrance show a black rectangle at the
+    same place as EVT139's, and a dark mosaic over the rest.
+
+  The rectangle is shaped like a memory range: it starts mid-row and
+  ends at a row's end. The game copies its depth prepass into the colour
+  pass's depth target with the copy engine, and the colour pass tests
+  depth equal. A copy that lands late leaves part of the target with the
+  last frame's depth:
+  - where the camera moved, nothing draws, and the screen goes black or
+    mosaic;
+  - with a still camera, the picture comes out right.
+
+  The full barriers around a run of copies order the 3D and compute
+  work only. EVT141 adds gpu_copy_sync = on:
+  - before each run, the 3D engine releases a semaphore once its
+    earlier work is done, and the channel waits for it;
+  - after the run, the copy engine releases one after its copies, and
+    the channel waits for that.
+
+  These are the nvc0 fences: a 3D QUERY_GET with fence, a copy engine
+  one-word semaphore, and a host acquire. They come from a new call in
+  o2n-deko3d.patch.
 
 ### What it took
 
@@ -543,6 +568,8 @@ Nintendo. Game names belong to their owners.
 
 ## Credits
 
+- [traumzip](https://github.com/traumzip): Ounce2NX itself, which this
+  fork builds on
 - [devkitPro](https://devkitpro.org/), [libnx](https://github.com/switchbrew/libnx),
   deko3d and uam: toolchain, system library and graphics
 - [nxnative](https://github.com/seedds/nxnative): the video decoder

@@ -534,6 +534,22 @@ typedef struct {
        refuses. */
     uint32_t cond_wait;
     uint32_t cond_wait_bad_line;
+    /* gpu_copy_sync = off | on: whether each run of copies on the copy
+       engine is fenced against the 3D engine (EVT141). deko3d sends texture
+       and buffer copies to the copy engine, which runs beside the 3D and
+       compute work of its channel; the full barriers around a run order
+       the 3D and compute work. on: before the run the 3D engine releases
+       a semaphore once its earlier work is done and the channel waits for
+       it before the copies; after the run the copy engine releases one
+       after its copies and the channel waits for that before the next
+       work. Zelda copies its depth prepass into the colour pass's depth
+       target, and the colour pass tests depth equal: a copy that lands
+       late leaves a range of the target with the last frame's depth
+       (black and mosaic screen blocks while the camera moves). off, the
+       default, keeps the barriers only. An invalid line sets
+       copy_sync_bad_line; the boot refuses. */
+    uint32_t copy_sync;
+    uint32_t copy_sync_bad_line;
     /* memory_backoff_ms = <ms>, 0..60000: 0 (the default) keeps every
        memory reclaim pass and packing stage as before. Otherwise a packing
        stage that packs less than 1 MiB turns packing off for that long (but

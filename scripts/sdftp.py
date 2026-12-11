@@ -1340,6 +1340,11 @@ def ini_text(profile):
         info += "# Whether conditional rendering waits for the counters it compares (o2n/config.h).\n"
         info += "gpu_cond_wait = %s\n" % cdw
         print("game.ini: gpu_cond_wait = %s" % cdw)
+    cps = read_on_off(profile, "gpu_copy_sync")
+    if cps:
+        info += "# Whether each run of copies is fenced against the 3D engine (o2n/config.h).\n"
+        info += "gpu_copy_sync = %s\n" % cps
+        print("game.ini: gpu_copy_sync = %s" % cps)
     for key, hi, note in (("memory_backoff_ms", 60000,
                            "How long reclaim packing or service passes that found nothing stay off"),
                           ("gpu_map_headroom_mib", 1024,

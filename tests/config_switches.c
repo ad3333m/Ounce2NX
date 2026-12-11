@@ -79,6 +79,13 @@ int main(int argc, char **argv)
     gi = load(dir, "gpu_cond_wait = stores\n");
     CHECK(gi->cond_wait == O2N_COND_WAIT_STORES && !gi->cond_wait_bad_line);
     free(gi);
+    gi = load(dir, "gpu_copy_sync = on\n");
+    CHECK(gi->copy_sync == 1 && !gi->copy_sync_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_copy_sync = on\n"
+                   "gpu_copy_sync = fence\n"); /* line 2 */
+    CHECK(gi->copy_sync == 1 && gi->copy_sync_bad_line == 2);
+    free(gi);
     gi = load(dir, "gpu_cond_wait = on\n"
                    "gpu_cond_wait = wait\n"); /* line 2 */
     CHECK(gi->cond_wait == 1 && gi->cond_wait_bad_line == 2);

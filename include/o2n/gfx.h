@@ -235,9 +235,9 @@ void o2n_nvn_set_tiled_cache(uint32_t mode);
 /* gpu_zcull (o2n/config.h): false makes the game's queues without Zcull. Boot,
    before the game. */
 void o2n_nvn_set_zcull(bool on);
-/* gpu_trails (o2n/config.h): false leaves out the compute and mesh trails.
-   Boot, before the game. */
-void o2n_nvn_set_trails(bool on);
+/* gpu_trails (o2n/config.h): whether the compute trail and the mesh trail
+   run. Boot, before the game. */
+void o2n_nvn_set_trails(bool compute, bool mesh);
 /* gpu_compute_wait (o2n/config.h, O2N_COMPUTE_WAIT_*). Boot, before the
    game. */
 void o2n_nvn_set_compute_wait(uint32_t mode);

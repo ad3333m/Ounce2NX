@@ -520,14 +520,14 @@ def read_zcull(path):
 
 
 def read_trails(path):
-    """The profile's 'gpu_trails = on|off' value, or None."""
+    """The profile's 'gpu_trails = on|off|mesh' value, or None."""
     lines = read_key_lines(path, "gpu_trails")
     if not lines:
         return None
     at, v = lines[-1]
     v = v.strip()
-    if v not in ("on", "off"):
-        die("%s: gpu_trails must be on or off" % at)
+    if v not in ("on", "off", "mesh"):
+        die("%s: gpu_trails must be on, off or mesh" % at)
     return v
 
 

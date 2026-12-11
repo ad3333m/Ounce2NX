@@ -1516,6 +1516,13 @@ void o2n_stall_tick(void)
     u64 now = armGetSystemTick();
     if (f != g_last_frames) {
         uint32_t recent = f - g_last_frames;
+        if (g_reports_this_stall) {
+            /* EVT146: a GPU that crawled through a frame may finish it. */
+            O2N_INFO("stall: frames presented again after %lu ms without one (%u frames "
+                     "since game entry)",
+                     (unsigned long)(armTicksToNs(now - g_last_change) / 1000000ull),
+                     f - g_base_frames);
+        }
         g_last_frames = f;
         g_last_change = now;
         g_reports_this_stall = 0;

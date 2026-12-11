@@ -491,8 +491,10 @@ typedef struct {
        mesh draw (the mesh trail). The stall report reads them. off (1)
        leaves both out: the game's dispatches then overlap where its own
        barriers allow, as on its console (Zelda: 84 of 123 dispatches a
-       frame have no barrier of the game's between them). An invalid line
-       sets trails_bad_line; the boot refuses. */
+       frame have no barrier of the game's between them). mesh (2) keeps
+       the mesh trail alone: timestamps, no wait (EVT146: where the GPU is
+       when a frame takes seconds). An invalid line sets trails_bad_line;
+       the boot refuses. */
     uint32_t trails_off;
     uint32_t trails_bad_line;
     /* gpu_compute_wait = off | on | alternate | draws (O2N_COMPUTE_WAIT_*): whether

@@ -1518,7 +1518,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_zcull must be on or off", O2N_GAME_INFO_NAME, gi->zcull_bad_line);
     }
     if (gi->trails_bad_line) {
-        FAIL("%s line %u: gpu_trails must be on or off", O2N_GAME_INFO_NAME, gi->trails_bad_line);
+        FAIL("%s line %u: gpu_trails must be on, off or mesh", O2N_GAME_INFO_NAME,
+             gi->trails_bad_line);
     }
     if (gi->compute_wait_bad_line) {
         FAIL("%s line %u: gpu_compute_wait must be off, on, alternate or draws", O2N_GAME_INFO_NAME,
@@ -2213,8 +2214,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: the game's queues are made without Zcull (gpu_zcull off)",
                  O2N_GAME_INFO_NAME);
     }
-    o2n_nvn_set_trails(!gi->trails_off);
-    if (gi->trails_off) {
+    o2n_nvn_set_trails(gi->trails_off == 0, gi->trails_off != 1);
+    if (gi->trails_off == 2) {
+        O2N_INFO("%s: the mesh trail alone on the GPU (gpu_trails mesh): a timestamp after "
+                 "each step of a mesh draw, no wait; no compute trail",
+                 O2N_GAME_INFO_NAME);
+    } else if (gi->trails_off) {
         O2N_INFO("%s: no compute or mesh trail on the GPU (gpu_trails off): the game's "
                  "dispatches overlap where its barriers allow; stall reports show no trails",
                  O2N_GAME_INFO_NAME);

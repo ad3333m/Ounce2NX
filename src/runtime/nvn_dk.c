@@ -10049,10 +10049,13 @@ static TtDraw g_tt_d[TT_SLOTS];
    a frame have no barrier of the game's between them (EVT128). Off leaves
    both out (no block is made; stall reports say so). */
 static bool g_trails_off;
+/* gpu_trails = off: no mesh trail either (mesh keeps it). */
+static bool g_mesh_trail_off;
 
-void o2n_nvn_set_trails(bool on)
+void o2n_nvn_set_trails(bool compute, bool mesh)
 {
-    g_trails_off = !on;
+    g_trails_off = !compute;
+    g_mesh_trail_off = !mesh;
 }
 
 /* The trail slot of the next mesh draw, TT_SLOTS when there is no trail. Its
@@ -10060,7 +10063,7 @@ void o2n_nvn_set_trails(bool on)
    draws ago. Service thread. */
 static uint32_t tt_take(void)
 {
-    if (g_trails_off) {
+    if (g_mesh_trail_off) {
         return TT_SLOTS;
     }
     if (!g_tt_state) {
@@ -22284,8 +22287,8 @@ static void task_trail_log(uint32_t k)
     }
     if (g_tt_state != 1) {
         O2N_ERR("NVN: mesh trail %s: %s", when,
-                g_trails_off ? "off (gpu_trails off)"
-                : g_tt_state ? "its block could not be made"
+                g_mesh_trail_off ? "off (gpu_trails off)"
+                : g_tt_state     ? "its block could not be made"
                              : "no mesh draw yet");
         return;
     }
@@ -22802,7 +22805,7 @@ static const CtDispatch *ct_log(uint32_t qi)
         if (qi) {
             g_ct_logged[qi] = true;
             O2N_ERR("NVN: compute trail q%u: %s", qi + 1,
-                    g_trails_off         ? "off (gpu_trails off)"
+                    g_trails_off         ? "off (gpu_trails off or mesh)"
                     : g_ct_state == 2    ? "its block could not be made"
                                          : "no dispatch marked");
         }

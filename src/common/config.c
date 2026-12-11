@@ -1150,8 +1150,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->zcull_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_trails") == 0) {
-            static const char *const k_tr[] = {"on", "off"};
-            int i2 = lookup(val, k_tr, 2);
+            static const char *const k_tr[] = {"on", "off", "mesh"};
+            int i2 = lookup(val, k_tr, 3);
             if (i2 >= 0) {
                 gi->trails_off = (uint32_t)i2;
             } else if (!gi->trails_bad_line) {

@@ -36,8 +36,12 @@
 #define NVN_PROG_BLOCK 1024
 #define NVN_PROG_BLOCKS 32 /* 32768 programs */
 
-/* RPC deadline for ordinary service-thread work; waits poll in slices. */
-#define NVN_RPC_MS 20000u
+/* RPC deadline for ordinary service-thread work; waits poll in slices.
+   Past it the graphics service is taken as stuck and every later call
+   fails. 20 s up to EVT145; EVT122 and EVT145 hit it while queue 1's GPU
+   still moved, through a frame of tens of seconds, and the game never
+   drew again. */
+#define NVN_RPC_MS 90000u
 #define NVN_WAIT_SLICE_NS 2000000ull
 
 /* --- recorded commands (nvn_cmd.h records) -------------------------------- */

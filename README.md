@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT145, version `0.1.95-evt145`.
+commits are named after it. The latest is EVT146, version `0.1.96-evt146`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -506,12 +506,32 @@ commits are named after it. The latest is EVT145, version `0.1.95-evt145`.
     each queue 1 pass, to read the bloom and streak passes;
   - leave out the game's 4x4 dummy textures, and split long lines
     instead of cutting them at 240 characters.
+- EVT145 (charger) stopped on a black screen as gameplay started
+  (frame 1073), as EVT143 had:
+  - queue 1's GPU was in a depth prepass list (80 draws, 43 of them
+    mesh draws, an occlusion counter after each) with no wait and no
+    indirect draw;
+  - it still moved: the graphics service waited 15 s for one slice
+    of the command ring, then 2 ms for the slice ten further on;
+  - after 20 s the service call deadline marked the graphics service
+    stuck, and every later call failed (800,000 errors), so the game
+    could not draw again even when the GPU caught up.
+
+  EVT144 went through the same point at 78 ms a frame. So the GPU
+  sometimes crawls through a frame there. EVT146:
+  - adds gpu_trails = mesh: the mesh trail alone, a GPU timestamp
+    after each step of a mesh draw and no wait. The stall report then
+    names the longest mesh draws and the longest gaps between them,
+    with their records;
+  - raises the service call deadline from 20 s to 90 s, so a frame
+    the GPU crawls through no longer ends graphics for good. A line
+    says when frames come again after a stall.
 
 ### Stage prints
 
 One console screenshot per test run, scaled down to 640x360. EVT138,
-EVT141 and EVT143 left none: black screens, and a stop while the scene
-loaded.
+EVT141, EVT143 and EVT145 left none: black screens, and a stop while
+the scene loaded.
 
 | Run | Screenshot | What it shows |
 |---|---|---|

@@ -130,6 +130,10 @@ int main(int argc, char **argv)
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
     free(gi);
 
+    gi = load(dir, "gpu_trails = mesh\n");
+    CHECK(gi->trails_off == 2 && !gi->trails_bad_line);
+    free(gi);
+
     /* Bad lines: the first one of each key is kept, the value left alone. */
     gi = load(dir, "gpu_pool_share_kib = 64\n"        /* line 1: under 128 */
                    "gpu_pool_share_kib = 1000\n"      /* line 2: not a power of two */

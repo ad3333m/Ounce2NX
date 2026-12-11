@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT148, version `0.1.98-evt148`.
+commits are named after it. The latest is EVT149, version `0.1.99-evt149`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -558,6 +558,20 @@ commits are named after it. The latest is EVT148, version `0.1.98-evt148`.
   shaders (gpu_bisect, 11 phases of 4 s; the phase number is in the
   top-left corner). Its listing also logs each new shader pair of a
   queue 1 pass past its first two draws.
+- EVT148 stopped on a black screen at its first gameplay frame. It was a
+  deadlock:
+  - queue 1's GPU waited at the frame's start for an event the game's
+    CPU sets;
+  - meanwhile the game sent the rest of the frame, more than the 16 MiB
+    command ring holds;
+  - the graphics service waited for ring room while holding its mailbox;
+  - the game's main thread, which sets the event, waited for the mailbox
+    (nvnSyncWait).
+
+  EVT149 does not wait for good: when the GPU has not passed the ring's
+  next slice in 250 ms, the commands go on in spill slices of 256 KiB
+  (at most 128 a queue, made on demand) until it does. Blocks the GPU has
+  passed go back once the ring has room again. The shader bisect stays.
 
 ### Stage prints
 

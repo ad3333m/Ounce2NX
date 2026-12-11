@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT160, version `0.1.110-evt160`.
+commits are named after it. The latest is EVT161, version `0.1.111-evt161`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -795,6 +795,21 @@ commits are named after it. The latest is EVT160, version `0.1.110-evt160`.
   128, after the same reclaim pass. A buffer without room only draws
   wrong, but a render target without pages stops the GPU. A log line
   counts the runs that were mapped only thanks to the smaller headroom.
+- EVT160's result: no GPU fault, and the game reached the temple's hall.
+  It then ran out of memory (frame 2468):
+  - Free memory went 153, 110, 24 and then 0 MiB. Packing stayed at
+    269 MiB, where EVT157 went from 262 to 562 MiB at the same point.
+  - When a GPU map is refused, the service runs a reclaim pass (at most
+    every 250 ms), and each pass ends with a packing stage. EVT159 had
+    taken that pass away from buffer windows, to save the service's
+    time. Those passes were what kept EVT157 at 80 MiB or more.
+  - Pool 73's window was refused with 52 MiB free, under the buffer
+    blocks' 64 MiB, so the hall's buffers still read the stand-in block
+    and the black rectangle was still there.
+
+  EVT161 runs the window's reclaim pass again before a buffer block is
+  tried. A buffer that gets its block then answers later queries without
+  a pass, which is where EVT157's service time went.
 
 ### Stage prints
 
@@ -826,6 +841,7 @@ while the scene loaded. EVT152's test took no screenshot.
 | EVT155 | <img src="docs/zelda-evt/evt155.jpg" width="320" alt="EVT155"> | Mesh draws indexed: no new fault. Milder flicker, still slow (45 ms a frame). Dark dotted lines from Navi and a small black triangle by the stairs remain. |
 | EVT156 | <img src="docs/zelda-evt/evt156.jpg" width="320" alt="EVT156"> | Task shaders write the mesh arguments: no fault, no gain (45 ms a frame). Dark dotted lines from Navi remain. |
 | EVT157 | <img src="docs/zelda-evt/evt157.jpg" width="320" alt="EVT157"> | Compact raw helpers: faster mesh shaders, no fault. Black rectangles over the hall: pool 73 buffers without GPU memory (the map was refused at 108 MiB free). |
+| EVT160 | <img src="docs/zelda-evt/evt160.jpg" width="320" alt="EVT160"> | Temple hall reached with no GPU fault; black rectangle still there (pool 73 refused at 52 MiB free), then out of memory: packing had lost the service's passes. |
 
 ### What it took
 

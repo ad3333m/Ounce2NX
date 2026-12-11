@@ -2880,9 +2880,6 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
 #define GPU_MAP_HEADROOM (128ull << 20)
 /* gpu_map_buffer_headroom_mib (o2n/config.h): 0 for off. */
 static uint64_t g_map_buffer_headroom;
-/* Service thread, while range_gpu tries a buffer's window with buffer blocks
-   on: gpu_commit_room runs no reclaim pass before it refuses. */
-static bool g_commit_quick;
 /* Service thread, while o2n_nvn_commit maps a virtual pool's run: the most
    headroom gpu_commit_room keeps (0: no cap); runs mapped only thanks to it. */
 static uint64_t g_commit_room_cap;
@@ -3508,7 +3505,8 @@ static void gb_status(void)
 /* Maps the lazy memory and the given-back memory in [addr, addr + size) for
    a GPU memory block, if the process has room for it (and the headroom) and
    logs why not. A buffer's own block (range_gpu) passes its headroom in
-   buf_room: no reclaim pass, and nothing logged here. */
+   buf_room: no reclaim pass (its window's ran just before), and nothing
+   logged here. */
 static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
                                 uint64_t buf_room);
 
@@ -3551,7 +3549,7 @@ static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, ui
        of the headroom, given back first when the rest is short. */
     uint64_t held = o2n_nvn_reserve_held();
     room = room > held ? room - held : 0;
-    if (used + need + room > total && !buf_room && !g_commit_quick) {
+    if (used + need + room > total && !buf_room) {
         /* Zero pages of the game's heap first (o2n/reclaim.h); the map is
            refused if the pass finds too little, so it counts as failed. */
         if (o2n_reclaim_now(used + need + room - total + (32ull << 20), true)) {
@@ -4839,9 +4837,13 @@ static bool tex_kept_in_pool(uint32_t slot, void *arg)
    memory ran a reclaim pass first, 57 ms a frame of the service's time
    ("pool range"). EVT158 kept 64 MiB instead: the GPU then took the room
    the game's packing needed for its store, packing stopped ("the store
-   refused room"), and the game ran out at the next scene. With buffer
-   blocks a buffer's window runs no reclaim pass (the supervisor's go on);
-   its own block is refused while the headroom is short. */
+   refused room"), and the game ran out at the next scene. A buffer block
+   is tried after its window's reclaim pass, and refused while the
+   headroom is short.
+   EVT159-160 skipped that pass for a buffer's window: the service's passes
+   (at most every 250 ms, each with a packing stage) are what kept memory
+   at 80 MiB or more in EVT157 (packing went from 262 to 562 MiB there).
+   Without them packing stayed at 269 MiB and EVT160 ran out of memory. */
 static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data, bool buf)
 {
     if (!slot || slot > NVN_MAX_POOLS) {
@@ -4858,9 +4860,7 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data,
         }
         return off < h->size ? h->gpu + off : 0;
     }
-    g_commit_quick = buf;
     NvnRange *e = range_get(slot, off, size);
-    g_commit_quick = false;
     if (!e && buf) {
         if (g_buf_blocks < BUF_BLOCKS_MAX) {
             e = range_make(slot, off, size, false, g_map_buffer_headroom);

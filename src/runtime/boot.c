@@ -2288,8 +2288,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_buffer_headroom(gi->buffer_headroom_mib);
     if (gi->buffer_headroom_mib) {
         O2N_INFO("%s: a buffer whose 2 MiB window finds no room gets a GPU block over its "
-                 "256 KiB grains while %u MiB stay free, without a reclaim pass "
-                 "(gpu_map_buffer_headroom_mib)",
+                 "256 KiB grains while %u MiB stay free (gpu_map_buffer_headroom_mib)",
                  O2N_GAME_INFO_NAME, gi->buffer_headroom_mib);
     }
     o2n_nvn_set_pool_share(gi->pool_share_kib);

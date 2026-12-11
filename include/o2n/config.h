@@ -588,10 +588,10 @@ typedef struct {
     /* gpu_map_buffer_headroom_mib = <MiB>, 0..1024: 0 (the default) leaves
        a buffer whose 2 MiB window finds no room reading the stand-in block.
        Otherwise it gets a GPU block over its 256 KiB grains while that many
-       MiB stay free (256 such blocks at most), and its window runs no
-       reclaim pass first (one ran at every query of such a buffer: EVT157,
-       57 ms a frame). An invalid line sets buffer_headroom_bad_line; the
-       boot refuses. */
+       MiB stay free (256 such blocks at most), after its window's reclaim
+       pass; the block then answers later queries of that buffer without a
+       pass. An invalid line sets buffer_headroom_bad_line; the boot
+       refuses. */
     uint32_t buffer_headroom_mib;
     uint32_t buffer_headroom_bad_line;
     /* gpu_pool_share_kib = <KiB>: 0 (the default) gives every memory pool

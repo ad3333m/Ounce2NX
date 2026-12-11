@@ -12008,10 +12008,19 @@ static void pt_end(uint32_t qi, const PassSum *p, uint32_t pass)
     }
 }
 
+/* GPU timestamp ticks to us: the Switch 1 GPU timer runs at 614.4 MHz
+   (gpu_timestamps above). Until EVT131 the pass, mesh and compute times
+   took the ticks for nanoseconds, so they read 1/1.6276 of the real time
+   (EVT128's 50.6 ms of passes on queue 1 were 82.3 ms). */
+static uint64_t gpu_us(uint64_t ticks)
+{
+    return ticks * 5u / 3072u;
+}
+
 /* GPU time from t0 to t1 in us; UINT64_MAX when either was not reached. */
 static uint64_t pt_us(uint64_t t0, uint64_t t1)
 {
-    return t0 && t1 && t1 >= t0 ? (t1 - t0) / 1000u : UINT64_MAX;
+    return t0 && t1 && t1 >= t0 ? gpu_us(t1 - t0) : UINT64_MAX;
 }
 
 static bool tt_step_made(const TtDraw *t, uint32_t s);
@@ -12112,7 +12121,7 @@ static void pt_log(void)
                     ok = false;
                     break;
                 }
-                ds[k] = (v - prev) / 1000u;
+                ds[k] = gpu_us(v - prev);
                 prev = v;
             }
             if (!ok) {
@@ -12120,7 +12129,7 @@ static void pt_log(void)
                 continue;
             }
             nd++;
-            uint64_t tot = (prev - t0) / 1000u;
+            uint64_t tot = gpu_us(prev - t0);
             all += tot;
             for (uint32_t k = 1; k < TT_STEPS; k++) {
                 step[k] += ds[k];
@@ -14409,6 +14418,467 @@ static EvEntry g_ev[NVN_MAX_QUEUES][EV_RING];
 static uint64_t g_ev_n[NVN_MAX_QUEUES];
 static uint8_t g_sync_from[NVN_MAX_SYNCS]; /* the queue that last fenced a sync, from 1 */
 
+/* --- wait timeline (EVT131) ----------------------------------------------------------
+ *
+ * EVT128's gameplay frames held the queue that presents 95-112 ms each: its
+ * passes took 84 ms of that and queue 2's dispatches 22 ms (with gpu_us), and
+ * the Switch 1 GPU runs one queue at a time. Which queue waited for which,
+ * and how long, was not measured. On queues 1 to WT_QUEUES: a GPU timestamp
+ * at the start and the end of each of the game's submits, and right before
+ * and after each event wait and command-buffer sync wait in its lists. With
+ * each frame pacing summary, per queue: the time in submits, the gaps between
+ * them (with a queue wait before the next one or not) and the time held at
+ * waits, by the queue that signals (the last queue the runtime saw signal
+ * that event, or fence that sync; none: the CPU), and one frame's timeline.
+ * A stall report gives the submit and the wait each queue stopped in. No
+ * barrier is added: the timestamp before a wait is written when the queue
+ * gets to it, so the time held at a wait can include the end of the work
+ * before it. Made at the second present, from the heap (nothing static but
+ * the pointer: the boot memory margin). Service thread, except
+ * wt_stall_where (a hint read from the stall reporter).
+ */
+#define WT_QUEUES 4u
+#define WT_SLOTS 512u /* per queue (Zelda: about 16 a frame on queue 1) */
+#define WT_SIG 64u    /* events whose last signalling queue is kept */
+#define WT_LINES 80u  /* timeline lines per summary */
+#define WT_TL 160u    /* timeline entries gathered */
+#define WT_LATE 64u   /* presents after which an entry the GPU did not write is given up */
+#define WT_SRC_CPU 0xFFu
+#define WT_BYTES ((size_t)WT_QUEUES * WT_SLOTS * 2u * sizeof(TtMark))
+_Static_assert((WT_BYTES & 0xFFFu) == 0, "wait timeline block");
+enum { WT_SUBMIT, WT_EVENT, WT_SYNC };
+typedef struct {
+    uint64_t gpu;      /* an event wait: the event */
+    uint32_t present;  /* g_presents_seen when it was recorded */
+    uint32_t value;    /* an event wait: the value; a sync wait: the sync */
+    uint8_t kind, src; /* src: the signalling queue from 1, WT_SRC_CPU, or 0 (a submit) */
+    uint8_t qwait;     /* a submit: a queue wait came right before it (src: its sync's queue) */
+    uint8_t pad;
+} WtEnt;
+typedef struct {
+    uint64_t sub_n, sub_t, gap_n, gap_t, gapw_n, gapw_t, wait_n, wait_t, lost;
+    uint64_t src_t[WT_QUEUES + 1], src_n[WT_QUEUES + 1]; /* [0]: the CPU */
+    uint64_t max_t;
+    WtEnt max_e;
+} WtWin;
+typedef struct {
+    uint64_t t0, t1;
+    uint32_t qi, d;
+} WtLine;
+typedef struct {
+    DkMemBlock mb;
+    volatile TtMark *cpu;
+    DkGpuAddr gpu;
+    WtEnt e[WT_QUEUES][WT_SLOTS];
+    uint64_t n[WT_QUEUES], rd[WT_QUEUES]; /* entries made, and read */
+    uint64_t last_end[WT_QUEUES];         /* the last read submit's end (0: none) */
+    uint32_t open[WT_QUEUES];             /* the submit being recorded: its slot + 1 */
+    uint8_t qwait[WT_QUEUES];             /* a queue wait since the last submit: its source */
+    uint64_t sig_gpu[WT_SIG];
+    uint8_t sig_q[WT_SIG];
+    uint32_t sig_next;
+    WtWin w[WT_QUEUES];
+    WtLine tl[WT_TL];
+} WtState;
+static WtState *g_wt;
+static uint8_t g_wt_state; /* 0 not made yet, 1 on, 2 failed */
+
+static bool wt_ready(void)
+{
+    if (g_wt_state == 0 && g_presents_seen >= 2) {
+        g_wt_state = 2;
+        WtState *s = calloc(1, sizeof(WtState));
+        DkMemBlock mb = NULL;
+        if (s) {
+            DkMemBlockMaker mm;
+            dkMemBlockMakerDefaults(&mm, g_nvn.dev, WT_BYTES);
+            mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+            mb = memblock_create(&mm);
+        }
+        if (!mb) {
+            free(s);
+            O2N_ERR("NVN: wait timeline: no memory for it; waits are not timed");
+            return false;
+        }
+        s->mb = mb;
+        s->cpu = dkMemBlockGetCpuAddr(mb);
+        s->gpu = dkMemBlockGetGpuAddr(mb);
+        memset((void *)s->cpu, 0, WT_BYTES);
+        g_wt = s;
+        g_wt_state = 1;
+        O2N_INFO("NVN: wait timeline: GPU timestamps at the start and end of each submit of "
+                 "queues 1-%u and around each event wait and sync wait in their lists (no "
+                 "barrier added); with each frame pacing summary, the time each queue spent in "
+                 "submits, between them and held at waits, and one frame's timeline; at a stall, "
+                 "where each queue stopped (block 0x%lx..0x%lx)",
+                 WT_QUEUES, (unsigned long)s->gpu, (unsigned long)(s->gpu + WT_BYTES));
+    }
+    return g_wt_state == 1;
+}
+
+static volatile TtMark *wt_mark(uint32_t qi, uint32_t d)
+{
+    return g_wt->cpu + ((size_t)qi * WT_SLOTS + d) * 2u;
+}
+
+static DkGpuAddr wt_mark_gpu(uint32_t qi, uint32_t d, uint32_t k)
+{
+    return g_wt->gpu + (((DkGpuAddr)qi * WT_SLOTS + d) * 2u + k) * sizeof(TtMark);
+}
+
+/* A new entry on queue q, its first timestamp written into cb: its slot + 1,
+   0 for none. */
+static uint32_t wt_begin(NvnQueueHost *q, DkCmdBuf cb, uint8_t kind, uint64_t gpu, uint32_t value,
+                         uint8_t src)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qi >= WT_QUEUES || !cb || !wt_ready()) {
+        return 0;
+    }
+    WtState *s = g_wt;
+    if (s->n[qi] - s->rd[qi] >= WT_SLOTS) {
+        /* The reader is a ring behind (the GPU stopped): the oldest goes. */
+        s->w[qi].lost++;
+        s->rd[qi]++;
+        s->last_end[qi] = 0;
+    }
+    const uint32_t d = (uint32_t)(s->n[qi]++ % WT_SLOTS);
+    volatile TtMark *m = wt_mark(qi, d);
+    m[0].value = m[0].ts = m[1].value = m[1].ts = 0;
+    s->e[qi][d] = (WtEnt){gpu, (uint32_t)g_presents_seen, value, kind, src, 0, 0};
+    dkCmdBufReportCounter(cb, DkCounter_Timestamp, wt_mark_gpu(qi, d, 0));
+    return d + 1;
+}
+
+static void wt_end(NvnQueueHost *q, DkCmdBuf cb, uint32_t slot)
+{
+    if (slot && cb) {
+        dkCmdBufReportCounter(cb, DkCounter_Timestamp,
+                              wt_mark_gpu((uint32_t)(q - g_nvn.queues), slot - 1, 1));
+    }
+}
+
+static void wt_submit_start(NvnQueueHost *q)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    const uint32_t slot = wt_begin(q, q->cb, WT_SUBMIT, 0, 0, 0);
+    if (slot) {
+        WtEnt *e = &g_wt->e[qi][slot - 1];
+        e->qwait = g_wt->qwait[qi] != 0;
+        e->src = g_wt->qwait[qi];
+        g_wt->qwait[qi] = 0;
+        g_wt->open[qi] = slot;
+    }
+}
+
+static void wt_submit_end(NvnQueueHost *q)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (g_wt && qi < WT_QUEUES && g_wt->open[qi]) {
+        wt_end(q, q->cb, g_wt->open[qi]);
+        g_wt->open[qi] = 0;
+    }
+}
+
+/* A queue wait on sync s (dkQueueWaitFence, between submits): the next
+   submit's gap is charged to it. */
+static void wt_queue_wait(uint32_t qi, uint32_t s)
+{
+    if (g_wt && qi < WT_QUEUES) {
+        const uint8_t from = s && s <= NVN_MAX_SYNCS ? g_sync_from[s - 1] : 0;
+        g_wt->qwait[qi] = from ? from : WT_SRC_CPU;
+    }
+}
+
+/* Queue qi signalled the event at gpu. */
+static void wt_signal(uint64_t gpu, uint32_t qi)
+{
+    if (!g_wt || qi >= WT_QUEUES) {
+        return;
+    }
+    WtState *s = g_wt;
+    uint32_t i = 0;
+    while (i < WT_SIG && s->sig_gpu[i] != gpu) {
+        i++;
+    }
+    if (i == WT_SIG) {
+        i = s->sig_next++ % WT_SIG;
+        s->sig_gpu[i] = gpu;
+    }
+    s->sig_q[i] = (uint8_t)(qi + 1);
+}
+
+/* The queue (from 1) that last signalled the event at gpu; WT_SRC_CPU when
+   none did (the CPU signals it, or no queue since the timeline began). */
+static uint8_t wt_event_src(uint64_t gpu)
+{
+    if (!g_wt) {
+        return WT_SRC_CPU;
+    }
+    for (uint32_t i = 0; i < WT_SIG; i++) {
+        if (g_wt->sig_gpu[i] == gpu && g_wt->sig_q[i]) {
+            return g_wt->sig_q[i];
+        }
+    }
+    return WT_SRC_CPU;
+}
+
+/* Reads the entries the GPU wrote, oldest first, into the window (each
+   present and before each summary). */
+static void wt_read(void)
+{
+    if (g_wt_state != 1) {
+        return;
+    }
+    WtState *s = g_wt;
+    const uint64_t now = g_presents_seen;
+    for (uint32_t qi = 0; qi < WT_QUEUES; qi++) {
+        WtWin *w = &s->w[qi];
+        while (s->rd[qi] < s->n[qi]) {
+            const uint32_t d = (uint32_t)(s->rd[qi] % WT_SLOTS);
+            const WtEnt *e = &s->e[qi][d];
+            const volatile TtMark *m = wt_mark(qi, d);
+            const uint64_t t0 = m[0].ts, t1 = m[1].ts;
+            if (!t0 || !t1) {
+                if (now <= (uint64_t)e->present + WT_LATE || s->open[qi] == d + 1) {
+                    break;
+                }
+                w->lost++;
+                s->last_end[qi] = 0;
+                s->rd[qi]++;
+                continue;
+            }
+            const uint64_t t = t1 >= t0 ? t1 - t0 : 0;
+            if (e->kind == WT_SUBMIT) {
+                w->sub_n++;
+                w->sub_t += t;
+                if (s->last_end[qi] && t0 > s->last_end[qi]) {
+                    const uint64_t g = t0 - s->last_end[qi];
+                    if (e->qwait) {
+                        w->gapw_n++;
+                        w->gapw_t += g;
+                    } else {
+                        w->gap_n++;
+                        w->gap_t += g;
+                    }
+                }
+                s->last_end[qi] = t1;
+            } else {
+                const uint32_t k = e->src >= 1 && e->src <= WT_QUEUES ? e->src : 0;
+                w->wait_n++;
+                w->wait_t += t;
+                w->src_t[k] += t;
+                w->src_n[k]++;
+                if (t > w->max_t) {
+                    w->max_t = t;
+                    w->max_e = *e;
+                }
+            }
+            s->rd[qi]++;
+        }
+    }
+}
+
+/* Ticks a frame as "12.3" (ms, one decimal). */
+static void wt_ms(char *buf, size_t size, uint64_t ticks, uint64_t frames)
+{
+    const uint64_t v = frames ? gpu_us(ticks) / 100u / frames : 0;
+    snprintf(buf, size, "%lu.%lu", (unsigned long)(v / 10u), (unsigned long)(v % 10u));
+}
+
+static const char *wt_who(uint8_t src, char *buf, size_t size)
+{
+    if (src >= 1 && src <= WT_QUEUES) {
+        snprintf(buf, size, "queue %u", src);
+    } else {
+        snprintf(buf, size, "no queue (the CPU)");
+    }
+    return buf;
+}
+
+/* One frame's entries on every queue, in GPU time order, from the first
+   one's start. */
+static void wt_timeline(void)
+{
+    WtState *s = g_wt;
+    /* The newest frame every queue has read past. */
+    uint64_t f = g_presents_seen > 2 ? g_presents_seen - 2 : 0;
+    for (uint32_t qi = 0; qi < WT_QUEUES; qi++) {
+        if (s->rd[qi] < s->n[qi]) {
+            const uint32_t p = s->e[qi][s->rd[qi] % WT_SLOTS].present;
+            if (p && p - 1u < f) {
+                f = p - 1u;
+            }
+        }
+    }
+    uint32_t nl = 0, more = 0;
+    uint64_t base = UINT64_MAX;
+    for (uint32_t qi = 0; qi < WT_QUEUES; qi++) {
+        const uint64_t lo = s->n[qi] > WT_SLOTS ? s->n[qi] - WT_SLOTS : 0;
+        for (uint64_t k = lo; k < s->rd[qi]; k++) {
+            const uint32_t d = (uint32_t)(k % WT_SLOTS);
+            if (s->e[qi][d].present != (uint32_t)f) {
+                continue;
+            }
+            const volatile TtMark *m = wt_mark(qi, d);
+            const uint64_t t0 = m[0].ts, t1 = m[1].ts;
+            if (!t0 || !t1) {
+                continue;
+            }
+            if (nl == WT_TL) {
+                more++;
+                continue;
+            }
+            uint32_t at = nl++;
+            while (at > 0 && s->tl[at - 1].t0 > t0) {
+                s->tl[at] = s->tl[at - 1];
+                at--;
+            }
+            s->tl[at] = (WtLine){t0, t1, qi, d};
+            base = t0 < base ? t0 : base;
+        }
+    }
+    if (!nl) {
+        return;
+    }
+    O2N_INFO("NVN wait timeline: frame %lu: %u entries%s, in GPU time from the first one's start "
+             "(ms):",
+             (unsigned long)f, nl + more, more ? " (the first ones gathered)" : "");
+    for (uint32_t i = 0; i < nl && i < WT_LINES; i++) {
+        const WtLine *l = &s->tl[i];
+        const WtEnt *e = &s->e[l->qi][l->d];
+        const uint64_t a = gpu_us(l->t0 - base) / 10u, len = gpu_us(l->t1 - l->t0) / 10u;
+        char who[24];
+        if (e->kind == WT_SUBMIT) {
+            char after[48] = "";
+            if (e->qwait) {
+                snprintf(after, sizeof(after), ", after a queue wait on %s",
+                         wt_who(e->src, who, sizeof(who)));
+            }
+            O2N_INFO("NVN wait timeline:   +%lu.%02lu q%u submit, %lu.%02lu ms%s",
+                     (unsigned long)(a / 100u), (unsigned long)(a % 100u), l->qi + 1,
+                     (unsigned long)(len / 100u), (unsigned long)(len % 100u), after);
+        } else if (e->kind == WT_EVENT) {
+            O2N_INFO("NVN wait timeline:   +%lu.%02lu q%u held %lu.%02lu ms at an event wait "
+                     "(0x%lx for 0x%x, signalled by %s)",
+                     (unsigned long)(a / 100u), (unsigned long)(a % 100u), l->qi + 1,
+                     (unsigned long)(len / 100u), (unsigned long)(len % 100u),
+                     (unsigned long)e->gpu, e->value, wt_who(e->src, who, sizeof(who)));
+        } else {
+            O2N_INFO("NVN wait timeline:   +%lu.%02lu q%u held %lu.%02lu ms at a sync wait (sync "
+                     "%u, fenced by %s)",
+                     (unsigned long)(a / 100u), (unsigned long)(a % 100u), l->qi + 1,
+                     (unsigned long)(len / 100u), (unsigned long)(len % 100u), e->value,
+                     wt_who(e->src, who, sizeof(who)));
+        }
+    }
+    if (nl > WT_LINES) {
+        O2N_INFO("NVN wait timeline:   %u more entries not shown", nl - WT_LINES);
+    }
+}
+
+/* With each frame pacing summary (frames: the window's). */
+static void wt_window_log(uint64_t frames)
+{
+    if (g_wt_state != 1 || !frames) {
+        return;
+    }
+    wt_read();
+    WtState *s = g_wt;
+    for (uint32_t qi = 0; qi < WT_QUEUES; qi++) {
+        WtWin *w = &s->w[qi];
+        if (!w->sub_n && !w->wait_n) {
+            continue;
+        }
+        char sub[16], gap[16], gapw[16], held[16], src[WT_QUEUES + 1][16];
+        wt_ms(sub, sizeof(sub), w->sub_t, frames);
+        wt_ms(gap, sizeof(gap), w->gap_t, frames);
+        wt_ms(gapw, sizeof(gapw), w->gapw_t, frames);
+        wt_ms(held, sizeof(held), w->wait_t, frames);
+        for (uint32_t k = 0; k <= WT_QUEUES; k++) {
+            wt_ms(src[k], sizeof(src[k]), w->src_t[k], frames);
+        }
+        const uint64_t sn = w->sub_n * 10u / frames, wn = w->wait_n * 10u / frames;
+        O2N_INFO("NVN waits: queue %u: %lu.%lu submits a frame, %s ms a frame in them; between "
+                 "them %s ms a frame with no queue wait before the next (%lu gaps) and %s after a "
+                 "queue wait (%lu); held %s ms a frame at %lu.%lu waits a frame, signalled by "
+                 "queue 1 %s, 2 %s, 3 %s, 4 %s, no queue (the CPU) %s; %lu entries given up",
+                 qi + 1, (unsigned long)(sn / 10u), (unsigned long)(sn % 10u), sub, gap,
+                 (unsigned long)w->gap_n, gapw, (unsigned long)w->gapw_n, held,
+                 (unsigned long)(wn / 10u), (unsigned long)(wn % 10u), src[1], src[2], src[3],
+                 src[4], src[0], (unsigned long)w->lost);
+        if (w->max_t) {
+            char who[24];
+            const WtEnt *e = &w->max_e;
+            O2N_INFO("NVN waits:   queue %u's longest wait: %lu us at %s %u (event 0x%lx), "
+                     "signalled by %s, frame %u",
+                     qi + 1, (unsigned long)gpu_us(w->max_t),
+                     e->kind == WT_EVENT ? "an event wait for value" : "a sync wait on sync",
+                     e->value, (unsigned long)e->gpu, wt_who(e->src, who, sizeof(who)),
+                     e->present);
+        }
+    }
+    wt_timeline();
+    memset(s->w, 0, sizeof(s->w));
+}
+
+/* In a stall: per queue, the submit it is in, the wait it is held at and the
+   first entry it has not reached. Reads what the service thread may still
+   write: a hint. */
+static void wt_stall_where(void)
+{
+    if (g_wt_state != 1) {
+        O2N_INFO("stall: wait timeline: %s", g_wt_state ? "failed" : "not made yet");
+        return;
+    }
+    WtState *s = g_wt;
+    for (uint32_t qi = 0; qi < WT_QUEUES; qi++) {
+        const uint64_t n = s->n[qi];
+        if (!n) {
+            continue;
+        }
+        uint64_t k = s->rd[qi];
+        if (n - k > WT_SLOTS) {
+            k = n - WT_SLOTS;
+        }
+        uint32_t shown = 0;
+        bool all = true;
+        for (; k < n && shown < 4; k++) {
+            const uint32_t d = (uint32_t)(k % WT_SLOTS);
+            const WtEnt *e = &s->e[qi][d];
+            const volatile TtMark *m = wt_mark(qi, d);
+            const bool r0 = m[0].ts != 0, r1 = m[1].ts != 0;
+            if (r0 && r1) {
+                continue;
+            }
+            all = false;
+            char who[24], what[96];
+            if (e->kind == WT_SUBMIT) {
+                snprintf(what, sizeof(what), "a submit from frame %u", e->present);
+            } else if (e->kind == WT_EVENT) {
+                snprintf(what, sizeof(what), "an event wait (0x%lx for 0x%x, signalled by %s)",
+                         (unsigned long)e->gpu, e->value, wt_who(e->src, who, sizeof(who)));
+            } else {
+                snprintf(what, sizeof(what), "a sync wait (sync %u, fenced by %s)", e->value,
+                         wt_who(e->src, who, sizeof(who)));
+            }
+            if (!r0) {
+                O2N_INFO("stall: wait timeline: queue %u has not reached %s (frame %u)", qi + 1,
+                         what, e->present);
+                break;
+            }
+            O2N_INFO("stall: wait timeline: queue %u is %s %s", qi + 1,
+                     e->kind == WT_SUBMIT ? "inside" : "held at", what);
+            shown++;
+        }
+        if (all) {
+            O2N_INFO("stall: wait timeline: queue %u wrote all %lu of its entries since the last "
+                     "read",
+                     qi + 1, (unsigned long)(n - s->rd[qi]));
+        }
+    }
+}
+
 static EvEntry *ev_take(uint32_t qi, uint8_t kind)
 {
     if (qi >= NVN_MAX_QUEUES) {
@@ -14484,7 +14954,9 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
             ONCE("NVN: an event wait for an equal value runs as greater or equal (value 0x%x)",
                  r->value);
         }
+        const uint32_t wt = wt_begin(q, q->cb, WT_EVENT, r->gpu, r->value, wt_event_src(r->gpu));
         dkCmdBufWaitVariable(q->cb, &v, DkVarCompareOp_Sequential, r->value);
+        wt_end(q, q->cb, wt);
     } else {
         /* NVNeventSignalMode: 0 write, 1 add; NVNeventSignalLocation: top,
            vertex pipe, bottom. */
@@ -14492,6 +14964,7 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
                             : r->loc == 1 ? DkPipelinePos_Rasterizer
                                           : DkPipelinePos_Bottom;
         dkCmdBufSignalVariable(q->cb, &v, r->mode ? DkVarOp_Add : DkVarOp_Set, r->value, pos);
+        wt_signal(r->gpu, (uint32_t)(q - g_nvn.queues));
     }
 }
 
@@ -16221,7 +16694,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         uint32_t s = r->words[0];
         bool fenced = s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1;
         if (fenced) {
+            const uint32_t wt =
+                wt_begin(q, cb, WT_SYNC, 0, s, g_sync_from[s - 1] ? g_sync_from[s - 1] : WT_SRC_CPU);
             dkCmdBufWaitFence(cb, &g_nvn.syncs[s - 1].fence);
+            wt_end(q, cb, wt);
             list_ents(q, LIST_ENTS_DISPATCH);
         } else {
             g_wait_unfenced++;
@@ -16691,6 +17167,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     cs_submit_edge();
     tc_sync(q->cb, &q->rs);
     bool timed = fp_mark(q, O2N_PT_SUBMIT_START);
+    wt_submit_start(q);
     ds_mark(q, O2N_DT_NONE, DS_START);
     g_split[slot - 1].t0 = armGetSystemTick();
     g_split[slot - 1].n = 0;
@@ -16716,6 +17193,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     if (g_split[slot - 1].timed) {
         fp_mark(q, O2N_PT_SUBMIT_END);
     }
+    wt_submit_end(q);
     ds_mark(q, O2N_DT_NONE, DS_END);
     q->rs.unshown = 0;
     rc_off(q);
@@ -19211,6 +19689,68 @@ static ClkrstSession g_clk[3];
 static bool g_clk_open;
 static void fp_clocks(uint32_t mhz[3]);
 
+/* EVT131: the SoC's temperature (ts) and the charger and battery (psm) on
+   each clocks line. A clock tool can lower the GPU clock on heat or on
+   battery: in EVT127 and EVT128 it went from 922 to 614 MHz as gameplay
+   began, at full load, with the CPU and memory clocks unchanged. Opened
+   with the clock sessions, at boot; a service the runtime may not open is
+   left out of the lines. */
+static TsSession g_temp;
+static bool g_ts_session, g_ts_old, g_psm;
+
+static void clocks_extra_open(void)
+{
+    if (R_SUCCEEDED(tsInitialize())) {
+        if (hosversionAtLeast(10, 0, 0)) {
+            g_ts_session = R_SUCCEEDED(tsOpenSession(&g_temp, TsDeviceCode_LocationExternal));
+        } else {
+            g_ts_old = true; /* tsGetTemperature: 1.0.0 to 13.2.1 */
+        }
+    }
+    g_psm = R_SUCCEEDED(psmInitialize());
+    O2N_INFO("clocks: SoC temperature %s, charger and battery %s (on each clocks line)",
+             g_ts_session || g_ts_old ? "read" : "not readable (ts)",
+             g_psm ? "read" : "not readable (psm)");
+}
+
+/* ", SoC 52 C, no charger, battery 81%": what the services gave. */
+static void clocks_extra(char *buf, size_t size)
+{
+    size_t at = 0;
+    buf[0] = 0;
+    int c = INT32_MIN;
+    if (g_ts_session) {
+        float t = 0.0f;
+        if (R_SUCCEEDED(tsSessionGetTemperature(&g_temp, &t))) {
+            c = (int)(t + 0.5f);
+        }
+    } else if (g_ts_old) {
+        s32 t = 0;
+        if (R_SUCCEEDED(tsGetTemperature(TsLocation_External, &t))) {
+            c = t;
+        }
+    }
+    if (c != INT32_MIN) {
+        int n = snprintf(buf + at, size - at, ", SoC %d C", c);
+        at = n > 0 && (size_t)n < size - at ? at + (size_t)n : at;
+    }
+    if (g_psm) {
+        PsmChargerType ct = PsmChargerType_Unconnected;
+        u32 pct = 0;
+        if (R_SUCCEEDED(psmGetChargerType(&ct))) {
+            const char *s = ct == PsmChargerType_Unconnected  ? "no charger"
+                            : ct == PsmChargerType_EnoughPower ? "charger"
+                            : ct == PsmChargerType_LowPower    ? "low-power charger"
+                                                               : "unsupported charger";
+            int n = snprintf(buf + at, size - at, ", %s", s);
+            at = n > 0 && (size_t)n < size - at ? at + (size_t)n : at;
+        }
+        if (R_SUCCEEDED(psmGetBatteryChargePercentage(&pct))) {
+            snprintf(buf + at, size - at, ", battery %u%%", pct);
+        }
+    }
+}
+
 void o2n_nvn_clocks_open(void)
 {
     static const PcvModuleId mod[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
@@ -19230,11 +19770,14 @@ void o2n_nvn_clocks_open(void)
         return;
     }
     g_clk_open = true;
+    clocks_extra_open();
     uint32_t mhz[3];
     fp_clocks(mhz);
+    char extra[96];
+    clocks_extra(extra, sizeof(extra));
     O2N_INFO("clocks at boot: CPU %u MHz, GPU %u MHz, memory %u MHz (set by the system or a "
-             "clock tool)",
-             mhz[0], mhz[1], mhz[2]);
+             "clock tool)%s",
+             mhz[0], mhz[1], mhz[2], extra);
 }
 
 /* The three clocks now, in MHz; 0 where unreadable. */
@@ -19258,7 +19801,19 @@ void o2n_nvn_clocks_log(void)
     }
     uint32_t mhz[3];
     fp_clocks(mhz);
-    O2N_INFO("clocks now: CPU %u MHz, GPU %u MHz, memory %u MHz", mhz[0], mhz[1], mhz[2]);
+    char extra[96];
+    clocks_extra(extra, sizeof(extra));
+    /* A change since the last census, with the frame it was seen at. */
+    static uint32_t last[3];
+    char moved[96] = "";
+    if (last[1] && (mhz[0] != last[0] || mhz[1] != last[1] || mhz[2] != last[2])) {
+        snprintf(moved, sizeof(moved), "; changed since the last line (was %u, %u, %u MHz), frame %lu",
+                 last[0], last[1], last[2],
+                 (unsigned long)__atomic_load_n(&g_presents_seen, __ATOMIC_RELAXED));
+    }
+    memcpy(last, mhz, sizeof(last));
+    O2N_INFO("clocks now: CPU %u MHz, GPU %u MHz, memory %u MHz%s%s", mhz[0], mhz[1], mhz[2], extra,
+             moved);
 }
 
 /* CPU time in the frames of a report (o2n/cpuload.h): each core's busy time
@@ -19771,10 +20326,13 @@ static void fp_window_log(void)
     uint32_t mhz[3];
     fp_clocks(mhz);
     if (mhz[0] || mhz[1] || mhz[2]) {
-        O2N_INFO("frame pacing: clocks now: CPU %u MHz, GPU %u MHz, memory %u MHz (set by the "
+        char extra[96];
+        clocks_extra(extra, sizeof(extra));
+        O2N_INFO("frame pacing: clocks now: CPU %u MHz, GPU %u MHz, memory %u MHz%s (set by the "
                  "system or a clock tool; compare runs only at the same clocks)",
-                 mhz[0], mhz[1], mhz[2]);
+                 mhz[0], mhz[1], mhz[2], extra);
     }
+    wt_window_log(n);
     uint64_t ld = armTicksToNs(g_fp.w.ld) / n / 100000ull;
     uint64_t ldr = armTicksToNs(g_fp.w.ld_read) / n / 100000ull;
     uint64_t bk = armTicksToNs(g_fp.w.blk) / n / 100000ull;
@@ -20144,6 +20702,7 @@ static void fp_read(uint64_t r)
 /* At each present of the game's (service thread). */
 static void fp_present(uint32_t qslot)
 {
+    wt_read();
     vp_scene_frame();
     if (g_fp.failed) {
         return;
@@ -20307,6 +20866,12 @@ uint32_t o2n_nvn_health(void *ctx)
     O2N_INFO("stall: NVN syncs: %u fenced, %u not passed by the GPU%s%s", fenced, open,
              open ? ":" : "", line);
     O2N_INFO("stall: %u deko3d error(s) so far", g_dk_errors);
+    /* EVT131: with no game present for 4 s (the 5 s and 15 s stall
+       reports), where each queue stopped, from the wait timeline. */
+    if (g_ovl.last_present &&
+        armTicksToNs(armGetSystemTick() - g_ovl.last_present) >= 4000000000ull) {
+        wt_stall_where();
+    }
     /* Only in a stall (no game present for 10 s), not at the timed samples
        of a game that runs. */
     static bool fr_dumped;
@@ -20715,7 +21280,7 @@ static void tt_draw_log(uint32_t d)
             at += snprintf(line + at, sizeof(line) - (size_t)at, " %s -", k_tt_step[s]);
         } else {
             at += snprintf(line + at, sizeof(line) - (size_t)at, " %s +%lu us", k_tt_step[s],
-                           (unsigned long)(v >= t0 ? (v - t0) / 1000u : 0));
+                           (unsigned long)(v >= t0 ? gpu_us(v - t0) : 0));
         }
     }
     O2N_ERR("NVN: mesh trail:   %s", line);
@@ -21207,7 +21772,7 @@ static void ct_line(uint32_t qi, uint64_t s, const char *what)
     }
     char took[40] = "";
     if (t0 && t1 >= t0) {
-        snprintf(took, sizeof(took), ", %lu us", (unsigned long)((t1 - t0) / 1000u));
+        snprintf(took, sizeof(took), ", %lu us", (unsigned long)gpu_us(t1 - t0));
     }
     char raw[48] = "";
     if (c->raw) {
@@ -22067,6 +22632,7 @@ static uint32_t service_call(NvnCall *c)
         bool fenced = s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1;
         if (qok && g_nvn.queues[q - 1].q && fenced) {
             dkQueueWaitFence(g_nvn.queues[q - 1].q, &g_nvn.syncs[s - 1].fence);
+            wt_queue_wait(q - 1, s);
         } else if (!fenced) {
             g_wait_unfenced++;
         }

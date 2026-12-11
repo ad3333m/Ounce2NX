@@ -286,6 +286,36 @@ static void *arena_alloc(size_t align, size_t size)
     return p;
 }
 
+/* A block of the program or texture table (never freed): from the GPU
+   arena, zeroed, else from the runtime heap. EVT135 crashed when the heap
+   was at its 80 MiB (O2N_LAUNCHER_HEAP) in gameplay: a program block's calloc
+   failed, nvnProgramSetShaders failed, and the game used the program anyway.
+   g_tbl_blocks: program, texture blocks made; g_tbl_arena: in the arena. */
+static uint32_t g_tbl_blocks[2], g_tbl_arena;
+
+static void *table_block(size_t size, uint32_t which)
+{
+    void *p = arena_alloc(64, size);
+    if (p) {
+        memset(p, 0, size);
+        g_tbl_arena++;
+    } else {
+        p = calloc(1, size);
+    }
+    if (p) {
+        g_tbl_blocks[which]++;
+    } else {
+        struct mallinfo mi = mallinfo();
+        O2N_ERR("NVN: a %s table block (%lu KiB) could not be made: the GPU arena and the runtime "
+                "heap are full (heap: %lu KiB from the system, %lu KiB in use, %lu KiB free "
+                "inside it)",
+                which ? "texture" : "program", (unsigned long)(size >> 10),
+                (unsigned long)(mi.arena >> 10), (unsigned long)(mi.uordblks >> 10),
+                (unsigned long)(mi.fordblks >> 10));
+    }
+    return p;
+}
+
 /* Gives the arena's free end back to the system, in GPU_ARENA_STEP steps
    (after a big-scratch queue is released). */
 static void arena_trim(void)
@@ -463,6 +493,9 @@ static bool side_free(void *p)
 }
 
 static uint64_t g_dk_allocs; /* deko3d allocations that succeeded */
+/* Shader records made so far (load_shader), and their bytes: the heap census
+   in the frame pacing summary. Service thread. */
+static uint64_t g_shrec_n, g_shrec_bytes;
 
 static DkResult dk_alloc(void *user, size_t align, size_t size, void **out)
 {
@@ -1963,6 +1996,10 @@ static NvnShader *load_shader(uint64_t key)
         }
     }
     NvnShader *s = calloc(1, sizeof(*s) + pe->nc2tex * sizeof(NvnC2Tex));
+    if (s) {
+        g_shrec_n++;
+        g_shrec_bytes += sizeof(*s) + pe->nc2tex * sizeof(NvnC2Tex);
+    }
     DkMemBlock mb;
     uint32_t off;
     if (!s || !code_alloc(dh->code_size, &mb, &off)) {
@@ -5618,7 +5655,7 @@ static uint32_t tex_init(NvnCall *c)
         NvnTexHost *blk = g_nvn.tex[b];
         if (!blk) {
             o2n_spin_unlock(&g_nvn.lock);
-            blk = calloc(NVN_TEX_BLOCK, sizeof(NvnTexHost));
+            blk = table_block((size_t)NVN_TEX_BLOCK * sizeof(NvnTexHost), 1);
             o2n_spin_lock(&g_nvn.lock);
             if (!blk) {
                 break;
@@ -7001,7 +7038,7 @@ static void compute_order_cs(NvnQueueHost *q, uint64_t key)
    dispatches, before event signals and fences, each by the queue's compute
    overlap mode (0, 1, other). */
 static uint32_t g_cw_mode;
-static bool g_cw_on;
+static bool g_cw_on, g_cw_dispatch;
 static uint64_t g_cw_added[3][3];
 enum { CW_DRAW, CW_DISPATCH, CW_SIGNAL };
 
@@ -7009,6 +7046,7 @@ void o2n_nvn_set_compute_wait(uint32_t mode)
 {
     g_cw_mode = mode;
     g_cw_on = mode != O2N_COMPUTE_WAIT_OFF;
+    g_cw_dispatch = mode != O2N_COMPUTE_WAIT_DRAWS;
 }
 
 /* Before a draw, dispatch, event signal or fence on q: compute work since
@@ -7020,7 +7058,7 @@ void o2n_nvn_set_compute_wait(uint32_t mode)
    caches are invalidated for what that work wrote. */
 static void compute_wait(NvnQueueHost *q, uint32_t what)
 {
-    if (!g_cw_on || !q->cs_open) {
+    if (!g_cw_on || !q->cs_open || (what == CW_DISPATCH && !g_cw_dispatch)) {
         return;
     }
     q->cs_open = false;
@@ -19750,7 +19788,21 @@ static void fp_pass_log(uint64_t n)
                       X10(g_cw_added[1][1] * 10 / n), X10(g_cw_added[1][2] * 10 / n),
                       X10(g_cw_added[2][0] * 10 / n), X10(g_cw_added[2][1] * 10 / n),
                       X10(g_cw_added[2][2] * 10 / n), g_cw_on ? "on" : "off", (unsigned long)n,
-                      g_cw_mode == O2N_COMPUTE_WAIT_ON ? "on" : "alternate");
+                      g_cw_mode == O2N_COMPUTE_WAIT_ON      ? "on"
+                      : g_cw_mode == O2N_COMPUTE_WAIT_DRAWS ? "draws"
+                                                            : "alternate");
+    }
+    {
+        /* The runtime heap (O2N_LAUNCHER_HEAP, 80 MiB): EVT133-135 reached it
+           in gameplay. */
+        struct mallinfo mi = mallinfo();
+        O2N_INFO("frame pacing: runtime heap %lu KiB from the system, %lu KiB in use, %lu KiB "
+                 "free inside it; shader records made %lu (%lu KiB); table blocks: %u of "
+                 "programs, %u of textures, %u of them in the GPU arena",
+                 (unsigned long)(mi.arena >> 10), (unsigned long)(mi.uordblks >> 10),
+                 (unsigned long)(mi.fordblks >> 10), (unsigned long)g_shrec_n,
+                 (unsigned long)(g_shrec_bytes >> 10), g_tbl_blocks[0], g_tbl_blocks[1],
+                 g_tbl_arena);
     }
     O2N_INFO("frame pacing: graphics bind calls %lu.%lu a frame, %lu.%lu bindings a frame left "
              "out as unchanged; the bind cache was on in %lu of these %lu frames "
@@ -22951,7 +23003,7 @@ static uint32_t service_call(NvnCall *c)
     case NC_PROG_BLOCK: {
         uint32_t b = (uint32_t)c->a[0];
         if (b < NVN_PROG_BLOCKS && !g_nvn.prog[b]) {
-            NvnProgHost *blk = calloc(NVN_PROG_BLOCK, sizeof(NvnProgHost));
+            NvnProgHost *blk = table_block((size_t)NVN_PROG_BLOCK * sizeof(NvnProgHost), 0);
             if (blk) {
                 __atomic_store_n(&g_nvn.prog[b], blk, __ATOMIC_RELEASE);
             } else {

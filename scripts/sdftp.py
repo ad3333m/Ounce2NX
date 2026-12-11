@@ -532,14 +532,14 @@ def read_trails(path):
 
 
 def read_compute_wait(path):
-    """The profile's 'gpu_compute_wait = off|on|alternate' value, or None."""
+    """The profile's 'gpu_compute_wait = off|on|alternate|draws' value, or None."""
     lines = read_key_lines(path, "gpu_compute_wait")
     if not lines:
         return None
     at, v = lines[-1]
     v = v.strip()
-    if v not in ("off", "on", "alternate"):
-        die("%s: gpu_compute_wait must be off, on or alternate" % at)
+    if v not in ("off", "on", "alternate", "draws"):
+        die("%s: gpu_compute_wait must be off, on, alternate or draws" % at)
     return v
 
 

@@ -303,7 +303,14 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
     did. Zelda draws its final picture right after the dispatch that
     writes it, with no barrier; deko3d let the two overlap, and the
     picture showed a staircase of stale screen blocks. `alternate`
-    switches it every 600 frames, to compare in one run.
+    switches it every 600 frames, to compare in one run. `draws` (EVT136)
+    waits only before draws, signals and fences: in EVT135, `on` put about
+    80 waits a frame between dispatches and took frames from about 50 to
+    110 ms.
+- EVT136: the program and texture tables grow in the GPU arena. In EVT135
+  the runtime heap (80 MiB) was full in gameplay, a new program block
+  failed, and the game crashed. The frame pacing summary now shows what
+  the heap holds.
   - `memory_backoff_ms` stops packing, and the graphics service's own
     reclaim passes, for that long after they find under 1 MiB. Near the
     memory limit those passes held the service for 250 to 360 ms at a time.

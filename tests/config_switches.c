@@ -57,6 +57,9 @@ int main(int argc, char **argv)
                    "gpu_compute_wait = alternate\n");
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_ALTERNATE && !gi->compute_wait_bad_line);
     free(gi);
+    gi = load(dir, "gpu_compute_wait = draws\n");
+    CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS && !gi->compute_wait_bad_line);
+    free(gi);
     gi = load(dir, "gpu_compute_wait = on\n"
                    "gpu_compute_wait = always\n"); /* line 2 */
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_ON && gi->compute_wait_bad_line == 2);

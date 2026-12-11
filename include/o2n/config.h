@@ -298,7 +298,12 @@ typedef struct {
 enum { O2N_BARRIER_L2_OFF = 0, O2N_BARRIER_L2_ON = 1, O2N_BARRIER_L2_ALTERNATE = 2 };
 enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE = 2 };
 enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
-enum { O2N_COMPUTE_WAIT_OFF = 0, O2N_COMPUTE_WAIT_ON = 1, O2N_COMPUTE_WAIT_ALTERNATE = 2 };
+enum {
+    O2N_COMPUTE_WAIT_OFF = 0,
+    O2N_COMPUTE_WAIT_ON = 1,
+    O2N_COMPUTE_WAIT_ALTERNATE = 2,
+    O2N_COMPUTE_WAIT_DRAWS = 3
+};
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
 enum { O2N_CACHED_POOLS_UNCACHED = 0, O2N_CACHED_POOLS_CACHED = 1 };
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
@@ -484,7 +489,7 @@ typedef struct {
        sets trails_bad_line; the boot refuses. */
     uint32_t trails_off;
     uint32_t trails_bad_line;
-    /* gpu_compute_wait = off | on | alternate (O2N_COMPUTE_WAIT_*): whether
+    /* gpu_compute_wait = off | on | alternate | draws (O2N_COMPUTE_WAIT_*): whether
        a draw, dispatch, mesh draw, event signal or fence that follows
        compute work on its queue with no game barrier that waited for that
        work waits for it first (a primitives barrier, the texture and
@@ -494,8 +499,11 @@ typedef struct {
        writes it, with no barrier, about 100 of its dispatches a frame
        follow others with none, and the picture has stale screen blocks.
        alternate switches with every frame pacing summary, like
-       gpu_barrier_l2. An invalid line sets compute_wait_bad_line; the
-       boot refuses. */
+       gpu_barrier_l2. draws waits only before draws, mesh draws, event
+       signals and fences; dispatches still overlap (EVT135: on, about 80
+       waits a frame between dispatches, took Zelda's frames from about 50
+       to 110 ms). An invalid line sets compute_wait_bad_line; the boot
+       refuses. */
     uint32_t compute_wait;
     uint32_t compute_wait_bad_line;
     /* memory_backoff_ms = <ms>, 0..60000: 0 (the default) keeps every

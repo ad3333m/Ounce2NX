@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT149, version `0.1.99-evt149`.
+commits are named after it. The latest is EVT150, version `0.1.100-evt150`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -572,6 +572,22 @@ commits are named after it. The latest is EVT149, version `0.1.99-evt149`.
   next slice in 250 ms, the commands go on in spill slices of 256 KiB
   (at most 128 a queue, made on demand) until it does. Blocks the GPU has
   passed go back once the ring has room again. The shader bisect stays.
+- EVT149 (charger, 922 MHz) did not stop, and its ring never needed
+  spill slices. Gameplay ran at 49 to 65 ms a frame.
+  - The bisect prints, two static views and one print per phase,
+    showed that the trails go through the bloom chain: with the bloom
+    blur left out they turn into rows of sharp dots.
+  - The trails need several of the listed shaders, so the bisect could
+    not single one out.
+  - Every print also had a large black stair-step area that EVT147,
+    without the bisect, did not have.
+
+  EVT150 takes the bisect off the card and adds a pass mosaic. With
+  both sticks pressed in, the next frame's queue 1 passes go to
+  mosaic-<k>.bmp in the log folder (up to 3 a run): each pass's first
+  colour target, scaled into a 256x144 tile, for the frame's last 70
+  passes. A log line names each tile's pass, so the mosaic shows which
+  pass first has the trails.
 
 ### Stage prints
 

@@ -12637,8 +12637,14 @@ static uint32_t diag_index(uint64_t n)
 
 static uint32_t g_pass_lines, g_pass_count;
 
+static bool mos_frame(uint64_t after_present);
+static void mos_pass(uint32_t qi, const PassSum *p, uint32_t pass);
+
 static bool pass_frame(uint64_t after_present)
 {
+    if (mos_frame(after_present)) {
+        return true; /* the pass mosaic's frame (EVT150) */
+    }
     if (!g_pass_first) {
         return false;
     }
@@ -13271,6 +13277,7 @@ static void pass_flush(uint32_t qi)
     p->open = false;
     pt_end(qi, p, g_pass_count);
     rb_pass(qi, p, g_pass_count);
+    mos_pass(qi, p, g_pass_count);
     g_pass_count++;
     if (g_pass_lines++ >= PASS_MAX_LINES) {
         return;
@@ -13779,10 +13786,16 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     }
 }
 
+static void mos_pre(uint64_t n);
+static void mos_post(uint64_t n);
+static void mos_end_frame(void);
+
 /* At every game present n: ends a summarized frame, starts the next one. */
 static void pass_present(uint64_t n)
 {
     g_presents_seen = n;
+    /* The queues' last passes are not in the mosaic either. */
+    mos_end_frame();
     if (g_pass_on) {
         /* The queues' last passes are not read back: their work is already
            submitted (the present probe reads the window texture). */
@@ -13798,7 +13811,9 @@ static void pass_present(uint64_t n)
     }
     rb_read(n);
     mrb_log(n);
+    mos_pre(n);
     g_pass_on = pass_frame(n);
+    mos_post(n);
     g_pass_cond_lines = 0;
     /* Without diagnostics the replay's record hooks are off: a pass frame
        armed by the first mesh draw turns on the pass summary's alone. */
@@ -18722,6 +18737,280 @@ static void shot_record(NvnQueueHost *q, const NvnWinHost *w, const NvnTexHost *
     g_shot.tw = t->width;
     g_shot.th = t->height;
     memcpy(g_shot.crop, w->crop, sizeof(g_shot.crop));
+}
+
+/* --- pass mosaic (EVT150, diagnostic) ---------------------------------------------
+ *
+ * Both sticks pressed in at once (dd_sticks_in) at present n make frame n + 1
+ * a pass summary frame. Each of its queue 1 passes that drew ends with its
+ * first colour target (the first viewport's part) scaled by the 2D engine
+ * into a tile of a mosaic: MOS_COLS x MOS_ROWS tiles of MOS_TW x MOS_TH,
+ * RGBA8, so values above 1 show white. Tiles go round: the mosaic keeps the
+ * frame's last MOS_COLS x MOS_ROWS passes, and a log line names each tile's
+ * pass (the last line for a tile holds). The frame's pass listing gives
+ * their shaders. Written as mosaic-<k>.bmp to the log folder, up to MOS_MAX a
+ * run, MOS_GAP presents apart. EVT149's shader bisect showed that Navi's
+ * trails go through the bloom chain; the mosaic shows which pass first has
+ * them. */
+#define MOS_TW 256u
+#define MOS_TH 144u
+#define MOS_COLS 5u
+#define MOS_ROWS 14u
+#define MOS_TILES (MOS_COLS * MOS_ROWS)
+#define MOS_W (MOS_TW * MOS_COLS)
+#define MOS_H (MOS_TH * MOS_ROWS)
+#define MOS_PITCH (MOS_W * 4u)
+#define MOS_MAX 3u
+#define MOS_GAP 300u
+static struct {
+    DkMemBlock mem;
+    DkImage img;
+    DkFence fence;
+    uint32_t state; /* 0 idle, 1 recording, 2 waiting for the GPU, 3 being written */
+    uint64_t want;  /* the present after which the frame is dumped; 0: none */
+    uint64_t frame, last;
+    uint32_t tiles, skipped, made;
+    bool fenced;
+    volatile uint32_t written; /* set by the file's done call (launcher main thread) */
+} g_mos;
+static O2nDiagFile g_mos_df;
+static uint8_t g_mos_hdr[54];
+static uint8_t g_mos_line[MOS_W * 3u];
+static const volatile uint32_t *g_mos_cpu;
+
+static bool mos_frame(uint64_t after_present)
+{
+    return g_mos.want && g_mos.want == after_present;
+}
+
+/* Colour formats the 2D engine converts to RGBA8. */
+static bool mos_format_ok(uint32_t f)
+{
+    switch (f) {
+    case DkImageFormat_R8_Unorm:
+    case DkImageFormat_RG8_Unorm:
+    case DkImageFormat_RGBA8_Unorm:
+    case DkImageFormat_RGBA8_Unorm_sRGB:
+    case DkImageFormat_RGBX8_Unorm:
+    case DkImageFormat_BGRA8_Unorm:
+    case DkImageFormat_BGRA8_Unorm_sRGB:
+    case DkImageFormat_BGRX8_Unorm:
+    case DkImageFormat_RGB10A2_Unorm:
+    case DkImageFormat_RG11B10_Float:
+    case DkImageFormat_R16_Float:
+    case DkImageFormat_RG16_Float:
+    case DkImageFormat_RGBA16_Float:
+    case DkImageFormat_R32_Float:
+    case DkImageFormat_RG32_Float:
+    case DkImageFormat_RGBA32_Float:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void mos_pass(uint32_t qi, const PassSum *p, uint32_t pass)
+{
+    if (g_mos.state != 1 || qi != 0 || !p->ncolor || !p->draws) {
+        return;
+    }
+    NvnQueueHost *q = &g_nvn.queues[0];
+    const RecTarget *rt = &p->color[0];
+    const NvnTexHost *t = nvn_tex_host(rt->tex);
+    DkImageView v;
+    if (!q->cb || !rt->tex || !t || !t->ok || t->buffer || !t->width || !t->height ||
+        !target_view(rt, &v)) {
+        g_mos.skipped++;
+        return;
+    }
+    const O2nNvnFormat *nf = o2n_nvn_format(t->format);
+    const uint32_t f = v.format ? (uint32_t)v.format : (nf ? nf->image : 0u);
+    uint32_t lw = t->width >> v.mipLevelOffset, lh = t->height >> v.mipLevelOffset;
+    lw = lw ? lw : 1;
+    lh = lh ? lh : 1;
+    const uint32_t sw = p->vw > 0 && (uint32_t)p->vw <= lw ? (uint32_t)p->vw : lw;
+    const uint32_t sh = p->vh > 0 && (uint32_t)p->vh <= lh ? (uint32_t)p->vh : lh;
+    if (!mos_format_ok(f) || sw < 16 || sh < 8) {
+        g_mos.skipped++;
+        return;
+    }
+    const uint32_t k = g_mos.tiles++ % MOS_TILES;
+    DkImageView dv;
+    dkImageViewDefaults(&dv, &g_mos.img);
+    DkImageRect sr = {0, 0, v.layerOffset, sw, sh, 1};
+    DkImageRect dr = {(k % MOS_COLS) * MOS_TW, (k / MOS_COLS) * MOS_TH, 0, MOS_TW, MOS_TH, 1};
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    dkCmdBufBlitImage(q->cb, &v, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
+    dkCmdBufSignalFence(q->cb, &g_mos.fence, true);
+    g_mos.fenced = true;
+    O2N_INFO("NVN mosaic: tile %u (row %u, column %u): pass %lu, colour tex %u (%ux%u fmt 0x%x, "
+             "level %u layer %u), %ux%u shown, %u draws (%u under conditional rendering), %u "
+             "clears",
+             k + 1, k / MOS_COLS + 1, k % MOS_COLS + 1, (unsigned long)pass, rt->tex, lw, lh,
+             t->format, (unsigned)v.mipLevelOffset, (unsigned)v.layerOffset, sw, sh, p->draws,
+             p->cond, p->clears);
+}
+
+static bool mos_make(void)
+{
+    DkImageLayoutMaker lm;
+    dkImageLayoutMakerDefaults(&lm, g_nvn.dev);
+    lm.flags = DkImageFlags_PitchLinear | DkImageFlags_Usage2DEngine;
+    lm.format = DkImageFormat_RGBA8_Unorm;
+    lm.dimensions[0] = MOS_W;
+    lm.dimensions[1] = MOS_H;
+    lm.pitchStride = MOS_PITCH;
+    DkImageLayout l;
+    dkImageLayoutInitialize(&l, &lm);
+    uint32_t size = ((uint32_t)dkImageLayoutGetSize(&l) + DK_MEMBLOCK_ALIGNMENT - 1) &
+                    ~(DK_MEMBLOCK_ALIGNMENT - 1);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, size);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    g_mos.mem = memblock_create(&mm);
+    if (!g_mos.mem) {
+        O2N_INFO("NVN mosaic: no memory block (%u KiB); no mosaic", size >> 10);
+        return false;
+    }
+    dkImageInitialize(&g_mos.img, &l, g_mos.mem, 0);
+    /* Dark grey where no pass lands. */
+    memset(dkMemBlockGetCpuAddr(g_mos.mem), 0x20, (size_t)MOS_PITCH * MOS_H);
+    return true;
+}
+
+static size_t mos_fill(O2nDiagFile *d, uint64_t at, uint8_t *buf, size_t max)
+{
+    (void)d;
+    const uint32_t row = MOS_W * 3u;
+    if (at < sizeof(g_mos_hdr)) {
+        size_t n = sizeof(g_mos_hdr) - (size_t)at;
+        n = n < max ? n : max;
+        memcpy(buf, g_mos_hdr + at, n);
+        return n;
+    }
+    uint64_t img_at = at - sizeof(g_mos_hdr);
+    uint32_t y = (uint32_t)(img_at / row), skip = (uint32_t)(img_at % row);
+    size_t n = 0;
+    while (n < max && y < MOS_H) {
+        size_t left = max - n, k = row - skip < left ? row - skip : left;
+        bool direct = !skip && k == row;
+        uint8_t *dst = direct ? buf + n : g_mos_line;
+        const volatile uint32_t *r = g_mos_cpu + (size_t)(MOS_H - 1 - y) * (MOS_PITCH / 4u);
+        for (uint32_t x = 0; x < MOS_W; x++) {
+            uint32_t px = r[x]; /* R, G, B, A bytes */
+            dst[3 * x] = (uint8_t)(px >> 16);
+            dst[3 * x + 1] = (uint8_t)(px >> 8);
+            dst[3 * x + 2] = (uint8_t)px;
+        }
+        if (!direct) {
+            memcpy(buf + n, g_mos_line + skip, k);
+        }
+        n += k;
+        skip = 0;
+        y++;
+    }
+    return n;
+}
+
+static void mos_done(O2nDiagFile *d, bool ok)
+{
+    O2N_INFO("NVN mosaic: frame %lu: %u passes in %u tiles (%u left out) %s %s",
+             (unsigned long)g_mos.frame, g_mos.tiles,
+             g_mos.tiles < MOS_TILES ? g_mos.tiles : MOS_TILES, g_mos.skipped,
+             ok ? "written to" : "could not be written to", d->path);
+    __atomic_store_n(&g_mos.written, 1u, __ATOMIC_RELEASE);
+}
+
+/* Before the next frame is chosen: both sticks start a mosaic. */
+static void mos_pre(uint64_t n)
+{
+    if (g_mos.state || g_mos.want || g_mos.made >= MOS_MAX ||
+        (g_mos.last && n < g_mos.last + MOS_GAP) || !g_pass_first) {
+        return;
+    }
+    if (dd_sticks_in() > 0) {
+        g_mos.want = n;
+        O2N_INFO("NVN mosaic: both sticks pressed in at present %lu: the passes of the next "
+                 "frame go to mosaic-%u.bmp",
+                 (unsigned long)n, g_mos.made + 1);
+    }
+}
+
+/* The frame's work is submitted: no more tiles. */
+static void mos_end_frame(void)
+{
+    if (g_mos.state == 1) {
+        g_mos.state = 2;
+    }
+}
+
+/* After the next frame is chosen: arms the mosaic, writes a finished one,
+   gives its memory back once written. */
+static void mos_post(uint64_t n)
+{
+    if (g_mos.want == n) {
+        g_mos.want = 0;
+        g_mos.last = n;
+        if (g_pass_on && mos_make()) {
+            g_mos.state = 1;
+            g_mos.tiles = g_mos.skipped = 0;
+            g_mos.fenced = false;
+            g_mos.frame = n + 1;
+            g_mos.made++;
+        }
+        return;
+    }
+    if (g_mos.state == 2) {
+        if (!g_mos.fenced) {
+            O2N_INFO("NVN mosaic: frame %lu: no pass could be shown (%u left out)",
+                     (unsigned long)g_mos.frame, g_mos.skipped);
+            dkMemBlockDestroy(g_mos.mem);
+            g_mos.mem = NULL;
+            g_mos.state = 0;
+            return;
+        }
+        if (dkFenceWait(&g_mos.fence, 0) != DkResult_Success || o2n_diagfile_busy(&g_mos_df)) {
+            return;
+        }
+        O2nDiagFile *d = &g_mos_df;
+        o2n_snprintf(d->path, sizeof(d->path), "%s/mosaic-%u.bmp", o2n_log_dir(), g_mos.made);
+        const uint32_t row = MOS_W * 3u, img = row * MOS_H;
+        uint8_t *h = g_mos_hdr;
+        memset(h, 0, sizeof(g_mos_hdr));
+        const uint32_t v[] = {54u + img, 0, 54, 40, MOS_W, MOS_H};
+        h[0] = 'B';
+        h[1] = 'M';
+        memcpy(h + 2, &v[0], 4);
+        memcpy(h + 10, &v[2], 4);
+        memcpy(h + 14, &v[3], 4);
+        memcpy(h + 18, &v[4], 4);
+        memcpy(h + 22, &v[5], 4);
+        h[26] = 1;  /* planes */
+        h[28] = 24; /* bits per pixel */
+        memcpy(h + 34, &img, 4);
+        g_mos_cpu = (const volatile uint32_t *)dkMemBlockGetCpuAddr(g_mos.mem);
+        d->size = sizeof(g_mos_hdr) + img;
+        d->fill = mos_fill;
+        d->segs = NULL;
+        d->nsegs = 0;
+        d->done = mos_done;
+        d->ctx = NULL;
+        __atomic_store_n(&g_mos.written, 0u, __ATOMIC_RELEASE);
+        if (!o2n_diagfile_post(d)) {
+            O2N_ERR("NVN mosaic: the diagnostic file queue is full; %s is left out", d->path);
+            dkMemBlockDestroy(g_mos.mem);
+            g_mos.mem = NULL;
+            g_mos.state = 0;
+            return;
+        }
+        g_mos.state = 3;
+        return;
+    }
+    if (g_mos.state == 3 && __atomic_load_n(&g_mos.written, __ATOMIC_ACQUIRE)) {
+        dkMemBlockDestroy(g_mos.mem);
+        g_mos.mem = NULL;
+        g_mos.state = 0;
+    }
 }
 
 /* --- status overlay ------------------------------------------------------------------ */

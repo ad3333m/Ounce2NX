@@ -12639,11 +12639,17 @@ static uint32_t g_pass_lines, g_pass_count;
 
 static bool mos_frame(uint64_t after_present);
 static void mos_pass(uint32_t qi, const PassSum *p, uint32_t pass);
+static bool hunt_frame(uint64_t after_present);
+static void hunt_pass(uint32_t qi, const PassSum *p, uint32_t pass);
+static void hunt_draw(uint32_t qi, const PassSum *p, uint32_t op);
+static void hunt_arm(uint64_t frame);
+static void hunt_end_frame(void);
+static void hunt_post(uint64_t n);
 
 static bool pass_frame(uint64_t after_present)
 {
-    if (mos_frame(after_present)) {
-        return true; /* the pass mosaic's frame (EVT150) */
+    if (mos_frame(after_present) || hunt_frame(after_present)) {
+        return true; /* the pass mosaic's frame (EVT150), the NaN hunt's second (EVT151) */
     }
     if (!g_pass_first) {
         return false;
@@ -13278,6 +13284,7 @@ static void pass_flush(uint32_t qi)
     pt_end(qi, p, g_pass_count);
     rb_pass(qi, p, g_pass_count);
     mos_pass(qi, p, g_pass_count);
+    hunt_pass(qi, p, g_pass_count);
     g_pass_count++;
     if (g_pass_lines++ >= PASS_MAX_LINES) {
         return;
@@ -13703,6 +13710,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
     case OP_DRAW_INDIRECT:
     case OP_DRAW_IDX_INDIRECT:
     case OP_MESH_DRAW:
+        hunt_draw(qi, p, op);
         if (qi == 0) {
             pass_draw_line(q, qi, p->draws);
         }
@@ -13796,6 +13804,7 @@ static void pass_present(uint64_t n)
     g_presents_seen = n;
     /* The queues' last passes are not in the mosaic either. */
     mos_end_frame();
+    hunt_end_frame();
     if (g_pass_on) {
         /* The queues' last passes are not read back: their work is already
            submitted (the present probe reads the window texture). */
@@ -13814,6 +13823,7 @@ static void pass_present(uint64_t n)
     mos_pre(n);
     g_pass_on = pass_frame(n);
     mos_post(n);
+    hunt_post(n);
     g_pass_cond_lines = 0;
     /* Without diagnostics the replay's record hooks are off: a pass frame
        armed by the first mesh draw turns on the pass summary's alone. */
@@ -18951,6 +18961,9 @@ static void mos_post(uint64_t n)
     if (g_mos.want == n) {
         g_mos.want = 0;
         g_mos.last = n;
+        if (g_pass_on) {
+            hunt_arm(n + 1);
+        }
         if (g_pass_on && mos_make()) {
             g_mos.state = 1;
             g_mos.tiles = g_mos.skipped = 0;
@@ -19010,6 +19023,666 @@ static void mos_post(uint64_t n)
         dkMemBlockDestroy(g_mos.mem);
         g_mos.mem = NULL;
         g_mos.state = 0;
+    }
+}
+
+/* --- NaN hunt (EVT151, diagnostic) --------------------------------------------------
+ *
+ * EVT150's mosaic: Navi's and the torches' trails are already in the colour
+ * pass's picture (queue 1 pass 63, 213 draws under conditional rendering),
+ * as rows of dark dots on straight lines from the light to the screen's
+ * edge. The bloom chain makes them white streaks: its first step clamps with
+ * a min, and NVIDIA's min of a NaN and a number is the number. The dots
+ * cross the floor, a step and a wall without bending: likely a sliver
+ * triangle thinner than a pixel (a vertex far away), whose colour is not
+ * finite. The hunt has two frames:
+ * - the mosaic's frame: each queue 1 pass into a float colour target of
+ *   HUNT_MIN_PIX pixels or more ends with a raw copy of the target's first
+ *   viewport (copy engine, up to HUNT1_BUDGET in all). Once the GPU is done,
+ *   each copy's pixels that are not finite (a channel NaN or infinite) and
+ *   very bright ones are counted; the first copy with some is written as
+ *   hunt-<k>.bmp (NaN magenta, infinite yellow, very bright cyan, the rest
+ *   tone mapped);
+ * - HUNT_GAP presents later, HUNT_PIX of those pixels are copied before each
+ *   draw of every queue 1 pass into that texture and at each such pass's
+ *   end. The draw before the copy where a pixel stops being finite drew it:
+ *   logged with its program's shaders.
+ * The view should stay still between the two frames. */
+#define HUNT_MIN_PIX (256u * 144u)
+#define HUNT1_BUDGET (16u << 20)
+#define HUNT1_MAX 32u
+#define HUNT_PIX 8u
+#define HUNT_ROWS 2048u
+#define HUNT_GAP 10u
+#define HUNT_HOT 4096.0f /* a finite channel this high counts as very bright */
+#define HUNT_END 0xFFFFu /* a row's draw: the pass's end */
+#define HUNT_BMP_W 1280u
+typedef struct {
+    uint32_t pass, tex, w, h, nvfmt, dkfmt, bpp, off, draws;
+    uint32_t bad, nan, inf, hot;
+    uint32_t x0, y0, x1, y1;
+} HuntCap;
+typedef struct {
+    uint16_t pass, draw;
+    uint8_t op, cond, nkeys, pad;
+    uint64_t key[3];
+} HuntRow;
+static struct {
+    uint32_t state; /* 0 idle, 1 frame 1, 2 its copies, 3 waiting, 4 frame 2, 5 its copies */
+    DkMemBlock mem, mem2;
+    DkFence fence, fence2;
+    bool fenced, fenced2, over, bmp_busy;
+    uint64_t frame1, frame2;
+    uint32_t k, ncap, used, skipped, sel, mode; /* mode: 1 not finite, 2 very bright */
+    HuntCap cap[HUNT1_MAX];
+    uint32_t tex, dkfmt, bpp, npix, rows, passes2, size2;
+    uint16_t px[HUNT_PIX], py[HUNT_PIX];
+    volatile uint32_t bmp_written; /* set by the file's done call (launcher main thread) */
+} g_hunt;
+static HuntRow g_hunt_rows[HUNT_ROWS];
+static O2nDiagFile g_hunt_df;
+static uint8_t g_hunt_hdr[54];
+static uint8_t g_hunt_line[HUNT_BMP_W * 3u + 4u];
+static const HuntCap *g_hunt_bc;
+static const uint8_t *g_hunt_bcpu;
+
+static uint32_t hunt_bpp(uint32_t dk)
+{
+    switch (dk) {
+    case DkImageFormat_R16_Float:
+        return 2;
+    case DkImageFormat_RG11B10_Float:
+    case DkImageFormat_R32_Float:
+    case DkImageFormat_RG16_Float:
+        return 4;
+    case DkImageFormat_RGBA16_Float:
+    case DkImageFormat_RG32_Float:
+        return 8;
+    case DkImageFormat_RGBA32_Float:
+        return 16;
+    default:
+        return 0;
+    }
+}
+
+/* A float of 5 exponent bits (bias 15) and mb mantissa bits. */
+static float hunt_f(uint32_t e, uint32_t m, uint32_t mb)
+{
+    uint32_t u = e ? ((e + 112u) << 23) | (m << (23u - mb)) : (113u - mb) << 23;
+    float f;
+    memcpy(&f, &u, 4);
+    return e ? f : (float)m * f;
+}
+
+/* A texel: 0 finite, 1 a channel NaN, 2 a channel infinite (none NaN), 3
+   finite with a channel at HUNT_HOT or more; rgb its first three channels. */
+static uint32_t hunt_texel(uint32_t dk, const uint8_t *p, float rgb[3])
+{
+    uint32_t cls = 0;
+    rgb[0] = rgb[1] = rgb[2] = 0.0f;
+    if (dk == DkImageFormat_RG11B10_Float) {
+        uint32_t v;
+        memcpy(&v, p, 4);
+        static const uint32_t sh[3] = {0, 11, 22}, mb[3] = {6, 6, 5};
+        for (uint32_t c = 0; c < 3; c++) {
+            uint32_t f = v >> sh[c], m = f & ((1u << mb[c]) - 1u), e = (f >> mb[c]) & 31u;
+            if (e == 31u) {
+                cls = m ? 1u : cls ? cls : 2u;
+            } else {
+                rgb[c] = hunt_f(e, m, mb[c]);
+            }
+        }
+    } else {
+        const bool half = dk == DkImageFormat_R16_Float || dk == DkImageFormat_RG16_Float ||
+                          dk == DkImageFormat_RGBA16_Float;
+        const uint32_t n = dk == DkImageFormat_R16_Float || dk == DkImageFormat_R32_Float   ? 1u
+                           : dk == DkImageFormat_RG16_Float || dk == DkImageFormat_RG32_Float ? 2u
+                                                                                               : 4u;
+        for (uint32_t c = 0; c < n; c++) {
+            float x = 0.0f;
+            if (half) {
+                uint16_t h;
+                memcpy(&h, p + 2 * c, 2);
+                if ((h & 0x7c00u) == 0x7c00u) {
+                    cls = (h & 0x3ffu) ? 1u : cls ? cls : 2u;
+                    continue;
+                }
+                x = hunt_f((h >> 10) & 31u, h & 0x3ffu, 10);
+                x = (h & 0x8000u) ? -x : x;
+            } else {
+                uint32_t u;
+                memcpy(&u, p + 4 * c, 4);
+                if ((u & 0x7f800000u) == 0x7f800000u) {
+                    cls = (u & 0x7fffffu) ? 1u : cls ? cls : 2u;
+                    continue;
+                }
+                memcpy(&x, &u, 4);
+            }
+            if (c < 3) {
+                rgb[c] = x;
+            }
+        }
+        if (n == 1) {
+            rgb[1] = rgb[2] = rgb[0];
+        }
+    }
+    if (!cls && (rgb[0] >= HUNT_HOT || rgb[1] >= HUNT_HOT || rgb[2] >= HUNT_HOT)) {
+        cls = 3;
+    }
+    return cls;
+}
+
+static const char *hunt_cls(uint32_t c)
+{
+    return c == 1 ? "NaN" : c == 2 ? "infinite" : c == 3 ? "very bright" : "finite";
+}
+
+/* The target view of a pass's first colour target and its first viewport's
+   size. */
+static bool hunt_view(const PassSum *p, DkImageView *v, uint32_t *f, uint32_t *sw, uint32_t *sh)
+{
+    const RecTarget *rt = &p->color[0];
+    const NvnTexHost *t = nvn_tex_host(rt->tex);
+    if (!p->ncolor || !rt->tex || !t || !t->ok || t->buffer || !t->width || !t->height ||
+        !target_view(rt, v)) {
+        return false;
+    }
+    const O2nNvnFormat *nf = o2n_nvn_format(t->format);
+    *f = v->format ? (uint32_t)v->format : (nf ? nf->image : 0u);
+    uint32_t lw = t->width >> v->mipLevelOffset, lh = t->height >> v->mipLevelOffset;
+    lw = lw ? lw : 1;
+    lh = lh ? lh : 1;
+    *sw = p->vw > 0 && (uint32_t)p->vw <= lw ? (uint32_t)p->vw : lw;
+    *sh = p->vh > 0 && (uint32_t)p->vh <= lh ? (uint32_t)p->vh : lh;
+    return true;
+}
+
+static DkMemBlock hunt_block(uint32_t size)
+{
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, size);
+    mm.flags = DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached;
+    DkMemBlock m = memblock_create(&mm);
+    if (m) {
+        dkMemBlockFlushCpuCache(m, 0, size);
+    }
+    return m;
+}
+
+static void hunt_free1(void)
+{
+    if (g_hunt.mem) {
+        dkMemBlockDestroy(g_hunt.mem);
+        g_hunt.mem = NULL;
+    }
+}
+
+static void hunt_free2(void)
+{
+    if (g_hunt.mem2) {
+        dkMemBlockDestroy(g_hunt.mem2);
+        g_hunt.mem2 = NULL;
+    }
+}
+
+static bool hunt_frame(uint64_t after_present)
+{
+    return g_hunt.state == 3 && after_present + 1 == g_hunt.frame2;
+}
+
+/* The mosaic's frame is the hunt's first. */
+static void hunt_arm(uint64_t frame)
+{
+    if (g_hunt.state || g_hunt.bmp_busy) {
+        O2N_INFO("NVN hunt: the last hunt is not done: none at frame %lu", (unsigned long)frame);
+        return;
+    }
+    g_hunt.mem = hunt_block(HUNT1_BUDGET);
+    if (!g_hunt.mem) {
+        O2N_INFO("NVN hunt: no memory block (%u KiB): no hunt", HUNT1_BUDGET >> 10);
+        return;
+    }
+    g_hunt.state = 1;
+    g_hunt.frame1 = frame;
+    g_hunt.ncap = g_hunt.used = g_hunt.skipped = 0;
+    g_hunt.fenced = false;
+    g_hunt.k++;
+    O2N_INFO("NVN hunt %u: frame %lu's queue 1 passes into float targets of %u pixels or more "
+             "are copied whole",
+             g_hunt.k, (unsigned long)frame, HUNT_MIN_PIX);
+}
+
+/* Frame 2: one row, HUNT_PIX pixels of the target as they are before the
+   pass's draw number draw (the draw is the next record), or at its end. */
+static void hunt_row(const PassSum *p, uint32_t pass, uint32_t draw, uint32_t op)
+{
+    if (g_hunt.rows >= HUNT_ROWS) {
+        g_hunt.over = true;
+        return;
+    }
+    NvnQueueHost *q = &g_nvn.queues[0];
+    DkImageView v;
+    if (!q->cb || !target_view(&p->color[0], &v)) {
+        return;
+    }
+    HuntRow *r = &g_hunt_rows[g_hunt.rows];
+    memset(r, 0, sizeof(*r));
+    r->pass = (uint16_t)pass;
+    r->draw = (uint16_t)draw;
+    r->op = op == OP_DRAW            ? 1
+            : op == OP_DRAW_IDX      ? 2
+            : op == OP_DRAW_INDIRECT ? 3
+            : op == OP_DRAW_IDX_INDIRECT ? 4
+            : op == OP_MESH_DRAW         ? 5
+                                         : 0;
+    r->cond = q->rs.render_cond != 0;
+    if (draw != HUNT_END) {
+        uint32_t slot = q->rs.gprog[DkStage_Fragment] ? q->rs.gprog[DkStage_Fragment]
+                                                      : q->rs.gprog[DkStage_Vertex];
+        const NvnProgHost *ph = slot ? nvn_prog_host(slot) : NULL;
+        for (uint32_t i = 0; ph && i < ph->n && i < NVN_STAGES && r->nkeys < 3; i++) {
+            r->key[r->nkeys++] = ph->sh[i] ? ph->sh[i]->key : ph->key[i];
+        }
+    }
+    const DkGpuAddr base =
+        dkMemBlockGetGpuAddr(g_hunt.mem2) + (DkGpuAddr)g_hunt.rows * HUNT_PIX * g_hunt.bpp;
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    ce_sync(q, true);
+    for (uint32_t i = 0; i < g_hunt.npix; i++) {
+        DkImageRect rr = {g_hunt.px[i], g_hunt.py[i], v.layerOffset, 1, 1, 1};
+        DkCopyBuf d = {base + (DkGpuAddr)i * g_hunt.bpp, 0, 0};
+        dkCmdBufCopyImageToBuffer(q->cb, &v, &rr, &d, 0);
+    }
+    ce_sync(q, false);
+    if (draw == HUNT_END) {
+        dkCmdBufSignalFence(q->cb, &g_hunt.fence2, true);
+        g_hunt.fenced2 = true;
+        g_hunt.passes2++;
+    }
+    g_hunt.rows++;
+}
+
+static void hunt_draw(uint32_t qi, const PassSum *p, uint32_t op)
+{
+    if (g_hunt.state == 4 && qi == 0 && p->ncolor && p->color[0].tex == g_hunt.tex) {
+        hunt_row(p, g_pass_count, p->draws, op);
+    }
+}
+
+/* At a pass's end: frame 1's copy of it, frame 2's last row of it. */
+static void hunt_pass(uint32_t qi, const PassSum *p, uint32_t pass)
+{
+    if (qi != 0 || !p->draws) {
+        return;
+    }
+    if (g_hunt.state == 4) {
+        if (p->ncolor && p->color[0].tex == g_hunt.tex) {
+            hunt_row(p, pass, HUNT_END, 0);
+        }
+        return;
+    }
+    if (g_hunt.state != 1) {
+        return;
+    }
+    NvnQueueHost *q = &g_nvn.queues[0];
+    DkImageView v;
+    uint32_t f = 0, sw = 0, sh = 0;
+    if (!q->cb || !hunt_view(p, &v, &f, &sw, &sh)) {
+        return;
+    }
+    const uint32_t bpp = hunt_bpp(f);
+    if (!bpp || sw * sh < HUNT_MIN_PIX) {
+        return;
+    }
+    const uint32_t size = (sw * sh * bpp + 4095u) & ~4095u;
+    if (g_hunt.ncap >= HUNT1_MAX || g_hunt.used + size > HUNT1_BUDGET) {
+        g_hunt.skipped++;
+        return;
+    }
+    HuntCap *c = &g_hunt.cap[g_hunt.ncap++];
+    memset(c, 0, sizeof(*c));
+    c->pass = pass;
+    c->tex = p->color[0].tex;
+    c->w = sw;
+    c->h = sh;
+    const NvnTexHost *t = nvn_tex_host(c->tex);
+    c->nvfmt = t ? t->format : 0;
+    c->dkfmt = f;
+    c->bpp = bpp;
+    c->off = g_hunt.used;
+    c->draws = p->draws;
+    g_hunt.used += size;
+    DkImageRect r = {0, 0, v.layerOffset, sw, sh, 1};
+    DkCopyBuf d = {dkMemBlockGetGpuAddr(g_hunt.mem) + c->off, 0, 0}; /* packed rows */
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    ce_sync(q, true);
+    dkCmdBufCopyImageToBuffer(q->cb, &v, &r, &d, 0);
+    ce_sync(q, false);
+    dkCmdBufSignalFence(q->cb, &g_hunt.fence, true);
+    g_hunt.fenced = true;
+}
+
+static void hunt_end_frame(void)
+{
+    if (g_hunt.state == 1) {
+        g_hunt.state = 2;
+    } else if (g_hunt.state == 4) {
+        g_hunt.state = 5;
+    }
+}
+
+static size_t hunt_fill(O2nDiagFile *d, uint64_t at, uint8_t *buf, size_t max)
+{
+    (void)d;
+    const HuntCap *c = g_hunt_bc;
+    const uint32_t row = (c->w * 3u + 3u) & ~3u;
+    if (at < sizeof(g_hunt_hdr)) {
+        size_t n = sizeof(g_hunt_hdr) - (size_t)at;
+        n = n < max ? n : max;
+        memcpy(buf, g_hunt_hdr + at, n);
+        return n;
+    }
+    uint64_t img_at = at - sizeof(g_hunt_hdr);
+    uint32_t y = (uint32_t)(img_at / row), skip = (uint32_t)(img_at % row);
+    size_t n = 0;
+    while (n < max && y < c->h) {
+        const uint8_t *src = g_hunt_bcpu + c->off + (size_t)(c->h - 1 - y) * c->w * c->bpp;
+        memset(g_hunt_line, 0, row);
+        for (uint32_t x = 0; x < c->w; x++) {
+            float rgb[3];
+            uint32_t cls = hunt_texel(c->dkfmt, src + (size_t)x * c->bpp, rgb);
+            uint8_t *o = g_hunt_line + 3 * x; /* B, G, R */
+            if (cls == 1) {
+                o[0] = 255, o[1] = 0, o[2] = 255;
+            } else if (cls == 2) {
+                o[0] = 0, o[1] = 255, o[2] = 255;
+            } else if (cls == 3) {
+                o[0] = 255, o[1] = 255, o[2] = 0;
+            } else {
+                for (uint32_t k = 0; k < 3; k++) {
+                    float v = rgb[2 - k] > 0.0f ? rgb[2 - k] : 0.0f;
+                    o[k] = (uint8_t)(255.0f * __builtin_sqrtf(v / (1.0f + v)));
+                }
+            }
+        }
+        size_t left = max - n, k = row - skip < left ? row - skip : left;
+        memcpy(buf + n, g_hunt_line + skip, k);
+        n += k;
+        skip = 0;
+        y++;
+    }
+    return n;
+}
+
+static void hunt_done(O2nDiagFile *d, bool ok)
+{
+    O2N_INFO("NVN hunt %u: pass %u's copy %s %s", g_hunt.k, g_hunt_bc->pass,
+             ok ? "written to" : "could not be written to", d->path);
+    __atomic_store_n(&g_hunt.bmp_written, 1u, __ATOMIC_RELEASE);
+}
+
+/* Frame 1's copies: counts, the pixels for frame 2, the picture. */
+static void hunt_scan1(uint64_t n)
+{
+    dkMemBlockFlushCpuCache(g_hunt.mem, 0, HUNT1_BUDGET);
+    const uint8_t *b = (const uint8_t *)dkMemBlockGetCpuAddr(g_hunt.mem);
+    uint32_t first_bad = UINT32_MAX, first_hot = UINT32_MAX;
+    for (uint32_t i = 0; i < g_hunt.ncap; i++) {
+        HuntCap *c = &g_hunt.cap[i];
+        c->x0 = c->y0 = UINT32_MAX;
+        for (uint32_t y = 0; y < c->h; y++) {
+            for (uint32_t x = 0; x < c->w; x++) {
+                float rgb[3];
+                uint32_t cls =
+                    hunt_texel(c->dkfmt, b + c->off + ((size_t)y * c->w + x) * c->bpp, rgb);
+                if (cls == 3) {
+                    c->hot++;
+                } else if (cls) {
+                    c->bad++;
+                    c->nan += cls == 1;
+                    c->inf += cls == 2;
+                    c->x0 = x < c->x0 ? x : c->x0;
+                    c->y0 = y < c->y0 ? y : c->y0;
+                    c->x1 = x > c->x1 ? x : c->x1;
+                    c->y1 = y > c->y1 ? y : c->y1;
+                }
+            }
+        }
+        if (c->bad && first_bad == UINT32_MAX) {
+            first_bad = i;
+        }
+        if (c->hot && first_hot == UINT32_MAX) {
+            first_hot = i;
+        }
+        char box[64] = "";
+        if (c->bad) {
+            snprintf(box, sizeof(box), " in %u,%u to %u,%u", c->x0, c->y0, c->x1, c->y1);
+        }
+        O2N_INFO("NVN hunt %u: frame %lu pass %u (colour tex %u, %ux%u, NVN format 0x%x, %u "
+                 "draws): %u pixels not finite (%u NaN, %u infinite)%s; %u very bright (a "
+                 "channel of %u or more)",
+                 g_hunt.k, (unsigned long)g_hunt.frame1, c->pass, c->tex, c->w, c->h, c->nvfmt,
+                 c->draws, c->bad, c->nan, c->inf, box, c->hot, (uint32_t)HUNT_HOT);
+    }
+    if (g_hunt.skipped) {
+        O2N_INFO("NVN hunt %u: %u more passes left out (over %u KiB)", g_hunt.k, g_hunt.skipped,
+                 HUNT1_BUDGET >> 10);
+    }
+    g_hunt.sel = first_bad != UINT32_MAX ? first_bad : first_hot;
+    g_hunt.mode = first_bad != UINT32_MAX ? 1u : 2u;
+    if (g_hunt.sel == UINT32_MAX) {
+        O2N_INFO("NVN hunt %u: no pass had a pixel that is not finite or very bright: no second "
+                 "frame",
+                 g_hunt.k);
+        hunt_free1();
+        g_hunt.state = 0;
+        return;
+    }
+    const HuntCap *c = &g_hunt.cap[g_hunt.sel];
+    const uint32_t m = g_hunt.mode == 1 ? c->bad : c->hot;
+    g_hunt.npix = m < HUNT_PIX ? m : HUNT_PIX;
+    /* Spread over the matching pixels in row order. */
+    uint32_t seen = 0, got = 0;
+    char list[HUNT_PIX * 32];
+    size_t len = 0;
+    list[0] = 0;
+    for (uint32_t y = 0; y < c->h && got < g_hunt.npix; y++) {
+        for (uint32_t x = 0; x < c->w && got < g_hunt.npix; x++) {
+            float rgb[3];
+            const uint8_t *t = b + c->off + ((size_t)y * c->w + x) * c->bpp;
+            uint32_t cls = hunt_texel(c->dkfmt, t, rgb);
+            bool match = g_hunt.mode == 1 ? cls == 1 || cls == 2 : cls == 3;
+            if (!match) {
+                continue;
+            }
+            if (seen++ == (2u * got + 1u) * m / (2u * g_hunt.npix)) {
+                uint32_t bits;
+                memcpy(&bits, t, 4);
+                g_hunt.px[got] = (uint16_t)x;
+                g_hunt.py[got] = (uint16_t)y;
+                got++;
+                len += (size_t)snprintf(list + len, sizeof(list) - len, " %u,%u (%s, 0x%08x)", x,
+                                        y, hunt_cls(cls), bits);
+            }
+        }
+    }
+    g_hunt.npix = got;
+    g_hunt.tex = c->tex;
+    g_hunt.dkfmt = c->dkfmt;
+    g_hunt.bpp = c->bpp;
+    g_hunt.frame2 = n + HUNT_GAP;
+    g_hunt.state = 3;
+    O2N_INFO("NVN hunt %u: frame %lu follows the %s pixels of pass %u (tex %u) before each draw "
+             "into tex %u:%s",
+             g_hunt.k, (unsigned long)g_hunt.frame2,
+             g_hunt.mode == 1 ? "not finite" : "very bright", c->pass, c->tex, c->tex, list);
+    /* The picture of the pass. */
+    if (c->w > HUNT_BMP_W || o2n_diagfile_busy(&g_hunt_df)) {
+        hunt_free1();
+        return;
+    }
+    O2nDiagFile *d = &g_hunt_df;
+    o2n_snprintf(d->path, sizeof(d->path), "%s/hunt-%u.bmp", o2n_log_dir(), g_hunt.k);
+    const uint32_t row = (c->w * 3u + 3u) & ~3u, img = row * c->h;
+    uint8_t *h = g_hunt_hdr;
+    memset(h, 0, sizeof(g_hunt_hdr));
+    const uint32_t v[] = {54u + img, 54, 40, c->w, c->h};
+    h[0] = 'B';
+    h[1] = 'M';
+    memcpy(h + 2, &v[0], 4);
+    memcpy(h + 10, &v[1], 4);
+    memcpy(h + 14, &v[2], 4);
+    memcpy(h + 18, &v[3], 4);
+    memcpy(h + 22, &v[4], 4);
+    h[26] = 1;
+    h[28] = 24;
+    memcpy(h + 34, &img, 4);
+    g_hunt_bc = c;
+    g_hunt_bcpu = b;
+    d->size = sizeof(g_hunt_hdr) + img;
+    d->fill = hunt_fill;
+    d->segs = NULL;
+    d->nsegs = 0;
+    d->done = hunt_done;
+    d->ctx = NULL;
+    __atomic_store_n(&g_hunt.bmp_written, 0u, __ATOMIC_RELEASE);
+    if (!o2n_diagfile_post(d)) {
+        O2N_ERR("NVN hunt: the diagnostic file queue is full; %s is left out", d->path);
+        hunt_free1();
+        return;
+    }
+    g_hunt.bmp_busy = true;
+}
+
+static void hunt_cause(char *s, size_t n, const HuntRow *r)
+{
+    static const char *const k_op[6] = {"?", "draw", "indexed draw", "indirect draw",
+                                        "indexed indirect draw", "mesh draw"};
+    if (r->draw == HUNT_END) {
+        snprintf(s, n, "the work after pass %u's end", (unsigned)r->pass);
+        return;
+    }
+    size_t len = (size_t)snprintf(s, n, "pass %u draw %u (%s%s; shaders", (unsigned)r->pass,
+                                  r->draw + 1u, k_op[r->op < 6 ? r->op : 0],
+                                  r->cond ? ", conditional" : "");
+    for (uint32_t i = 0; i < r->nkeys && len + 20 < n; i++) {
+        len += (size_t)snprintf(s + len, n - len, " %016lx", (unsigned long)r->key[i]);
+    }
+    if (len + 2 < n) {
+        snprintf(s + len, n - len, ")");
+    }
+}
+
+/* Frame 2's rows: where each pixel changed. */
+static void hunt_scan2(void)
+{
+    dkMemBlockFlushCpuCache(g_hunt.mem2, 0, g_hunt.size2);
+    const uint8_t *b = (const uint8_t *)dkMemBlockGetCpuAddr(g_hunt.mem2);
+    O2N_INFO("NVN hunt %u: frame %lu: %u rows in %u passes into tex %u%s", g_hunt.k,
+             (unsigned long)g_hunt.frame2, g_hunt.rows, g_hunt.passes2, g_hunt.tex,
+             g_hunt.over ? " (more draws than rows: the last ones left out)" : "");
+    static uint16_t made[HUNT_ROWS];
+    memset(made, 0, sizeof(made));
+    for (uint32_t i = 0; i < g_hunt.npix; i++) {
+        uint32_t prev = 4, lines = 0;
+        for (uint32_t r = 0; r < g_hunt.rows; r++) {
+            float rgb[3];
+            const uint8_t *t = b + ((size_t)r * HUNT_PIX + i) * g_hunt.bpp;
+            uint32_t cls = hunt_texel(g_hunt.dkfmt, t, rgb);
+            uint32_t bits;
+            memcpy(&bits, t, 4);
+            if (cls == prev) {
+                continue;
+            }
+            char cause[160];
+            if (r == 0) {
+                snprintf(cause, sizeof(cause), "before pass %u draw %u",
+                         (unsigned)g_hunt_rows[0].pass, g_hunt_rows[0].draw + 1u);
+            } else {
+                hunt_cause(cause, sizeof(cause), &g_hunt_rows[r - 1]);
+                if (cls == 1 || cls == 2) {
+                    made[r - 1]++;
+                }
+            }
+            if (lines++ < 10) {
+                O2N_INFO("NVN hunt %u: pixel %u,%u: %s (0x%08x) %s %s", g_hunt.k,
+                         (unsigned)g_hunt.px[i], (unsigned)g_hunt.py[i], hunt_cls(cls), bits,
+                         r ? "after" : "already",
+                         cause);
+            }
+            prev = cls;
+        }
+        if (lines > 10) {
+            O2N_INFO("NVN hunt %u: pixel %u,%u: %u more changes", g_hunt.k,
+                     (unsigned)g_hunt.px[i], (unsigned)g_hunt.py[i], lines - 10);
+        }
+    }
+    for (uint32_t n = 0; n < 12; n++) {
+        uint32_t best = UINT32_MAX;
+        for (uint32_t r = 0; r < g_hunt.rows; r++) {
+            if (made[r] && (best == UINT32_MAX || made[r] > made[best])) {
+                best = r;
+            }
+        }
+        if (best == UINT32_MAX) {
+            break;
+        }
+        char cause[160];
+        hunt_cause(cause, sizeof(cause), &g_hunt_rows[best]);
+        O2N_INFO("NVN hunt %u: %u of the %u pixels stopped being finite after %s", g_hunt.k,
+                 made[best], g_hunt.npix, cause);
+        made[best] = 0;
+    }
+}
+
+/* After the next frame is chosen. */
+static void hunt_post(uint64_t n)
+{
+    if (g_hunt.bmp_busy && __atomic_load_n(&g_hunt.bmp_written, __ATOMIC_ACQUIRE)) {
+        g_hunt.bmp_busy = false;
+        hunt_free1();
+    }
+    if (g_hunt.state == 2) {
+        if (!g_hunt.fenced) {
+            O2N_INFO("NVN hunt %u: frame %lu had no queue 1 pass into a float target of %u "
+                     "pixels or more",
+                     g_hunt.k, (unsigned long)g_hunt.frame1, HUNT_MIN_PIX);
+            hunt_free1();
+            g_hunt.state = 0;
+            return;
+        }
+        if (dkFenceWait(&g_hunt.fence, 0) == DkResult_Success) {
+            hunt_scan1(n);
+        }
+        return;
+    }
+    if (g_hunt.state == 3 && n + 1 == g_hunt.frame2) {
+        g_hunt.size2 = (HUNT_ROWS * HUNT_PIX * g_hunt.bpp + 4095u) & ~4095u;
+        g_hunt.mem2 = g_pass_on ? hunt_block(g_hunt.size2) : NULL;
+        if (!g_hunt.mem2) {
+            O2N_INFO("NVN hunt %u: no memory block for frame %lu: no second frame", g_hunt.k,
+                     (unsigned long)g_hunt.frame2);
+            g_hunt.state = 0;
+            return;
+        }
+        g_hunt.rows = g_hunt.passes2 = 0;
+        g_hunt.over = g_hunt.fenced2 = false;
+        g_hunt.state = 4;
+        return;
+    }
+    if (g_hunt.state == 5) {
+        if (!g_hunt.fenced2) {
+            O2N_INFO("NVN hunt %u: frame %lu had no queue 1 pass into tex %u", g_hunt.k,
+                     (unsigned long)g_hunt.frame2, g_hunt.tex);
+            hunt_free2();
+            g_hunt.state = 0;
+            return;
+        }
+        if (dkFenceWait(&g_hunt.fence2, 0) == DkResult_Success) {
+            hunt_scan2();
+            hunt_free2();
+            g_hunt.state = 0;
+        }
     }
 }
 

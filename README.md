@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT150, version `0.1.100-evt150`.
+commits are named after it. The latest is EVT151, version `0.1.101-evt151`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -588,6 +588,24 @@ commits are named after it. The latest is EVT150, version `0.1.100-evt150`.
   colour target, scaled into a 256x144 tile, for the frame's last 70
   passes. A log line names each tile's pass, so the mosaic shows which
   pass first has the trails.
+- EVT150 (charger, 922 MHz) did not stop. The ring used spill slices once,
+  for 508 ms while the scene loaded. Gameplay ran at about 49 ms a frame.
+  - The three mosaics show the trails already in the colour pass (queue 1
+    pass 63, 213 draws under conditional rendering). There they are rows
+    of dark dots on straight lines from Navi or a torch to the screen's
+    edge, crossing the floor, a step and a wall without bending.
+  - The bloom chain's first step turns each dot into a bright one: it
+    clamps with a min, and the GPU's min of a NaN and a number is the
+    number. The dots are likely NaN pixels from a sliver triangle
+    thinner than a pixel, with a vertex far away.
+
+  EVT151 adds a NaN hunt to the mosaic, in two frames:
+  - the mosaic's frame copies each queue 1 pass into a float target
+    whole, and counts the pixels that are not finite. The first pass
+    with some is written as hunt-<k>.bmp (NaN in magenta);
+  - ten presents later, 8 of those pixels are copied before each draw
+    into that target. The log names the draw, and its shaders, after
+    which each pixel stopped being finite.
 
 ### Stage prints
 
@@ -612,6 +630,7 @@ while the scene loaded.
 | EVT140 | <img src="docs/zelda-evt/evt140.jpg" width="320" alt="EVT140"> | The same as EVT139: a black rectangle at the temple's entrance (a late depth copy). |
 | EVT142 | <img src="docs/zelda-evt/evt142.jpg" width="320" alt="EVT142"> | Copy engine fences (EVT141): the rectangle is gone, about 50 ms a frame. Black edges on some frames, and Navi's white trails. |
 | EVT144 | <img src="docs/zelda-evt/evt144.jpg" width="320" alt="EVT144"> | Depth test less or equal instead of equal: black triangles and boxes over doorways and stairs. EVT145 goes back to equal. |
+| EVT150 | <img src="docs/zelda-evt/evt150.jpg" width="320" alt="EVT150"> | About 49 ms a frame. Rows of dark dots run from Navi to the screen's edge; the bloom turns them into the white trail on the left. |
 
 ### What it took
 

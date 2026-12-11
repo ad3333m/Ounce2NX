@@ -2456,7 +2456,9 @@ static bool nvnQueueInitialize(NvnQueue *q, const NvnQueueBuilder *b)
         O2N_ERR("NVN: more than %u queues", NVN_MAX_QUEUES);
         return false;
     }
-    NvnCall c = {.op = NC_QUEUE_INIT, .a = {slot, b->flags}};
+    /* a[2]: the command memory the game asked for (sizes deko3d's own,
+       GAME_CMDMEM_TIMES in nvn_dk.c). */
+    NvnCall c = {.op = NC_QUEUE_INIT, .a = {slot, b->flags, b->cmd_size}};
     if (rpc(&c) != 0) {
         g_nvn.queues[slot - 1].used = 0;
         return false;

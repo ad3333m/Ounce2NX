@@ -129,22 +129,44 @@ static void gmem_cmd_destroy(DkCmdBuf cb)
 #define SMALL_QUEUE_CMDMEM (256u << 10)
 _Static_assert(QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
 _Static_assert(SMALL_QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
-/* EVT132: a queue made after the game sized its heap gets 8 times that
-   (queues made before keep the sizes above: what the runtime holds when the
-   game sizes its heap decides whether the game starts). EVT131 stopped 26
-   presents after the first mesh draw, as EVT118, EVT122 and EVT129 did: the
-   graphics service thread waited in deko3d's Queue::flush ->
-   addCmdMemory -> waitFenceRing for the first queue's GPU to pass its own
-   command memory (deko3d writes about 870 bytes there for each compute
-   dispatch: a 256-byte QMD and the job's driver constant buffer). Meanwhile
-   no game thread's service call was answered for 20 s, and the GPU waited
-   for the game (EVT129's GPU went on once the game's call gave up), as
-   EVT111's did with the command list ring full. The first queue now holds
-   some 19000 dispatches in flight, the others some 2400. */
-#define GAME_QUEUE_CMDMEM (16u << 20)
-#define GAME_SMALL_QUEUE_CMDMEM (2u << 20)
-_Static_assert(GAME_QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
-_Static_assert(GAME_SMALL_QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
+/* EVT133: a queue made after the game sized its heap gets GAME_CMDMEM_TIMES
+   the command memory the game asked for (nvnQueueBuilderSetCommandMemorySize),
+   between the size above and GAME_CMDMEM_MAX. Queues made before keep the
+   sizes above: what the runtime holds when the game sizes its heap decides
+   whether the game starts.
+   Why: deko3d writes about 870 bytes of its own command memory for each
+   compute dispatch (a 256-byte QMD and the job's driver constant buffer).
+   When a submit's dispatches fill it, the graphics service thread waits in
+   deko3d (Queue::flush -> addCmdMemory -> waitFenceRing) for that queue's
+   GPU. If that GPU waits on work the service has not sent yet, nothing
+   moves: no game thread's service call is answered, and after 20 s the
+   game stops. EVT111 hit the same deadlock with the command list ring full.
+   - EVT131 stopped this way 26 presents after the first mesh draw, as
+     EVT118, EVT122 and EVT129 did.
+   - The EVT131 runtime's next run (charger on) stopped this way as Link
+     entered the Spirit Temple. There queue 2 (256 KiB, some 300
+     dispatches) was full, its GPU waited for an event queue 1 signals, and
+     queue 1's submit came after it, still unsent.
+   Zelda asks for 512 KiB on queues 1 and 2 and 64 KiB on the others. So
+   queues 1 and 2 get 4 MiB (some 4800 dispatches), queues 3 to 6 512 KiB,
+   and queue 7 the old 256 KiB: some 6.75 MiB more than before (EVT132 asked
+   24.5, with as little as 36 MiB free in that run). */
+#define GAME_CMDMEM_TIMES 8u
+#define GAME_CMDMEM_MAX (8u << 20)
+
+static uint32_t game_cmdmem(bool main_queue, uint32_t game_cmd)
+{
+    const uint32_t floor = main_queue ? QUEUE_CMDMEM : SMALL_QUEUE_CMDMEM;
+    uint64_t want = (uint64_t)game_cmd * GAME_CMDMEM_TIMES;
+    want = (want + DK_MEMBLOCK_ALIGNMENT - 1) & ~(uint64_t)(DK_MEMBLOCK_ALIGNMENT - 1);
+    if (want < floor) {
+        want = floor;
+    }
+    if (want > GAME_CMDMEM_MAX) {
+        want = GAME_CMDMEM_MAX;
+    }
+    return (uint32_t)want;
+}
 #define BIG_SCRATCH_MAX (0x100000u)
 /* The smaller big-scratch queue's limit: 3094 of the pack's 3154 compute
    modules need at most this (the rest up to 0xf0a00). */
@@ -6202,8 +6224,8 @@ static void ts_poll(void);
  *
  * deko3d waits for a queue's GPU itself (Fence::wait(-1) -> nvFenceWait)
  * when that queue's own command memory or fence ring is full, inside the
- * submit and flush calls ring_submit makes. EVT131's stall was such a wait
- * (GAME_QUEUE_CMDMEM). The link wraps nvFenceWait (app/Makefile); a wait
+ * submit and flush calls ring_submit makes. EVT131's stalls were such waits
+ * (GAME_CMDMEM_TIMES). The link wraps nvFenceWait (app/Makefile); a wait
  * while the service thread is in those calls (g_dkq_in) is timed. The game's
  * own waits go through the service, so a fence wait of another thread at the
  * same moment is rare; it would be counted too. */
@@ -6501,7 +6523,7 @@ static void ts_poll(void)
 
 static bool g_zcull_off; /* gpu_zcull, o2n_nvn_set_zcull below */
 
-static uint32_t queue_init(uint32_t slot, uint32_t flags)
+static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t game_cmd)
 {
     (void)flags;
     if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
@@ -6562,10 +6584,10 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
         qm.flags |= DkQueueFlags_DisableZcull;
     }
     qm.perWarpScratchMemorySize = scratch;
-    /* EVT132: more once the game has sized its heap (GAME_QUEUE_CMDMEM). */
+    /* EVT133: more once the game has sized its heap (GAME_CMDMEM_TIMES). */
     const bool heap_sized = __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE) != 0;
     if (heap_sized) {
-        qm.commandMemorySize = main_taken ? GAME_SMALL_QUEUE_CMDMEM : GAME_QUEUE_CMDMEM;
+        qm.commandMemorySize = game_cmdmem(!main_taken, game_cmd);
     } else {
         qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
     }
@@ -22698,7 +22720,7 @@ static uint32_t service_call(NvnCall *c)
         r = c->a[3] ? 0 : k_fail;
         break;
     case NC_QUEUE_INIT:
-        r = qok ? queue_init(q, (uint32_t)c->a[1]) : k_fail;
+        r = qok ? queue_init(q, (uint32_t)c->a[1], (uint32_t)c->a[2]) : k_fail;
         break;
     case NC_QUEUE_FINI:
         r = qok ? queue_fini(q) : k_fail;

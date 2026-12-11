@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT155, version `0.1.105-evt155`.
+commits are named after it. The latest is EVT156, version `0.1.106-evt156`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -336,7 +336,7 @@ commits are named after it. The latest is EVT155, version `0.1.105-evt155`.
     the mesh dispatch's and draw's arguments. That drops the meshfix run
     and its wait for idle after each task dispatch (about 100 a frame in
     EVT127). It needs task shaders wrapped by the new `o2n_mesh.py`; with
-    an older pack, task-fed draws draw nothing.
+    an older pack, task-fed draws draw nothing. On for Zelda since EVT156.
   - `gpu_mesh_indexed = on` draws mesh triangles with their index words
     as an index buffer, so the vertex cache runs the pass-through vertex
     shader about once a vertex instead of once an index. It needs a pack
@@ -684,6 +684,27 @@ commits are named after it. The latest is EVT155, version `0.1.105-evt155`.
   vertex. The D-pad's left and down now time the next frame: the pass
   and mesh time lines, at the place where the game is slow, up to 8
   times a run.
+- EVT155's result (build dcb02345, charger, 922 MHz):
+  - Every mesh draw is indexed (20 mesh shaders, none without an indexed
+    vertex shader), with no fault. The flicker is milder; the game is
+    still slow.
+  - 45.2 ms a frame (GPU busy 43.9 ms) in the temple's last window, 61 to
+    69 ms in the earlier ones.
+  - The post-load timed frame: the mesh draws' draw step took 11.9 ms
+    where EVT154's took 17.7 (235 mesh draws, 52.4 ms in all their steps).
+    A later frame: 79 mesh draws, 19.1 ms of queue 1's 29.7.
+  - The mesh readback: each mesh draw launched only 15 to 65 mesh
+    workgroups, but took about 240 us. Its steps run one after the other,
+    each after a wait for idle, so the GPU mostly waits.
+  - No frame was timed from the D-pad.
+
+  EVT156 turns on `gpu_mesh_task_args` (same fix pack): the task shaders
+  write the mesh arguments, so each task-fed draw loses the meshfix run
+  and one wait for idle. The timed frames also give each listed mesh
+  draw's step times. They count what the game records between two mesh
+  draws: binds and state only, other draws, or a blocker (a barrier, a
+  dispatch, a copy, a wait). That says whether the compute steps of
+  several mesh draws could run together, which is the larger gain.
 
 ### Stage prints
 
@@ -712,6 +733,7 @@ while the scene loaded. EVT152's test took no screenshot.
 | EVT151 | <img src="docs/zelda-evt/evt151.jpg" width="320" alt="EVT151"> | A black band where draws under conditional rendering did not land; the NaN dots inside it still make the trails. |
 | EVT153 | <img src="docs/zelda-evt/evt153.jpg" width="320" alt="EVT153"> | No white streaks: Navi and the torches are clean. Thin dark dotted lines remain at the top right, and the back wall shows black triangles. About 80 ms a frame. |
 | EVT154 | <img src="docs/zelda-evt/evt154.jpg" width="320" alt="EVT154"> | Still no white streaks; dark dotted lines leave Navi. About 51 ms a frame, back to EVT150's level. The flicker is back strong (not in a still). |
+| EVT155 | <img src="docs/zelda-evt/evt155.jpg" width="320" alt="EVT155"> | Mesh draws indexed: no new fault. Milder flicker, still slow (45 ms a frame). Dark dotted lines from Navi and a small black triangle by the stairs remain. |
 
 ### What it took
 

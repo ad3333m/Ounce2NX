@@ -12944,7 +12944,7 @@ static uint32_t g_rb_df_used;
 #define PT_MARKS 1024u
 #define PT_PASSES 480u
 #define PT_TOP 24u
-#define PT_TOP_DRAWS 8u
+#define PT_TOP_DRAWS 12u
 typedef struct {
     uint32_t pass, m0, m1, draws, mesh, dispatches, tex, w, h, q;
 } PtPass;
@@ -13025,6 +13025,162 @@ static uint64_t pt_us(uint64_t t0, uint64_t t1)
 }
 
 static bool tt_step_made(const TtDraw *t, uint32_t s);
+
+/* The GPU time of each step of the mesh draw in trail slot d (ds[k]: from
+   the step before it to step k, in us); false when a step it made was not
+   reached. *tot: from reached to drawn. */
+static bool tt_steps(uint32_t d, uint64_t ds[TT_STEPS], uint64_t *tot)
+{
+    const TtDraw *t = &g_tt_d[d];
+    uint64_t t0 = g_tt_cpu[d * TT_STEPS].ts, prev = t0;
+    memset(ds, 0, TT_STEPS * sizeof(ds[0]));
+    if (!t0) {
+        return false;
+    }
+    for (uint32_t k = 1; k < TT_STEPS; k++) {
+        if (!tt_step_made(t, k)) {
+            continue;
+        }
+        uint64_t v = g_tt_cpu[d * TT_STEPS + k].ts;
+        if (!v || v < prev) {
+            return false;
+        }
+        ds[k] = gpu_us(v - prev);
+        prev = v;
+    }
+    *tot = gpu_us(prev - t0);
+    return true;
+}
+
+/* EVT156: what the game records between two mesh draws on a queue, in the
+   timed frames (pass_frame). EVT155's timed frames had 79 and 235 mesh
+   draws, about 240 us each, though each launched only 15 to 65 mesh
+   workgroups (the mesh readback): the steps of one draw run one after the
+   other with the GPU idle between them. Running the compute steps of several
+   mesh draws together needs them free of records that write memory or wait
+   (a blocker); binds and state only change what the next draw binds, and
+   other draws only write render targets. A run: mesh draws with no blocker
+   between them. */
+_Static_assert(OP_COUNT <= 64, "record kinds in a 64-bit mask");
+#define MG_RUN_BINS 5u
+static uint64_t g_mg_mask[NVN_MAX_QUEUES]; /* kinds since the queue's last mesh draw */
+static bool g_mg_have[NVN_MAX_QUEUES];     /* a mesh draw came before, this frame */
+static uint32_t g_mg_run[NVN_MAX_QUEUES];  /* mesh draws in the queue's current run */
+static uint32_t g_mg_gaps, g_mg_adj, g_mg_bind, g_mg_draw, g_mg_block, g_mg_mesh;
+static uint32_t g_mg_kind[OP_COUNT];      /* gaps that hold each kind */
+static uint32_t g_mg_runs[MG_RUN_BINS];   /* runs of 1, 2, 3-4, 5-8, 9 or more mesh draws */
+static uint32_t g_mg_in_runs[MG_RUN_BINS];
+
+static uint64_t mg_bits(const uint32_t *ops, uint32_t n)
+{
+    uint64_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        m |= 1ull << ops[i];
+    }
+    return m;
+}
+
+static void mg_run_end(uint32_t qi)
+{
+    const uint32_t r = g_mg_run[qi];
+    if (r) {
+        const uint32_t b = r == 1 ? 0u : r == 2 ? 1u : r <= 4 ? 2u : r <= 8 ? 3u : 4u;
+        g_mg_runs[b]++;
+        g_mg_in_runs[b] += r;
+    }
+    g_mg_run[qi] = 0;
+}
+
+/* Every record of a timed frame (replay_rec_timed). */
+static void mg_op(NvnQueueHost *q, uint32_t op)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qi >= NVN_MAX_QUEUES || op >= OP_COUNT) {
+        return;
+    }
+    if (op != OP_MESH_DRAW) {
+        g_mg_mask[qi] |= 1ull << op;
+        return;
+    }
+    static uint64_t bind_m, draw_m;
+    if (!bind_m) {
+        static const uint32_t b[] = {
+            OP_PROGRAM,    OP_UBO,         OP_SSBO,       OP_PUSH_CS,     OP_TEXTURE,
+            OP_IMAGE,      OP_SEP_TEXTURE, OP_SEP_SAMPLER, OP_VBUF,       OP_VATTRIB,
+            OP_VSTREAM,    OP_BLEND,       OP_COLOR,      OP_CHMASK,      OP_DEPTH_STENCIL,
+            OP_POLYGON,    OP_RAST_DISCARD, OP_MULTISAMPLE, OP_VIEWPORTS, OP_SCISSORS,
+            OP_DEPTH_RANGES, OP_PRIM_RESTART, OP_DEPTH_BOUNDS, OP_PATCH_SIZE, OP_POLY_OFFSET,
+            OP_STENCIL,    OP_STATE};
+        static const uint32_t d[] = {OP_DRAW, OP_DRAW_IDX, OP_DRAW_INDIRECT, OP_DRAW_IDX_INDIRECT};
+        bind_m = mg_bits(b, sizeof(b) / sizeof(b[0]));
+        draw_m = mg_bits(d, sizeof(d) / sizeof(d[0]));
+    }
+    g_mg_mesh++;
+    if (g_mg_have[qi]) {
+        const uint64_t m = g_mg_mask[qi];
+        g_mg_gaps++;
+        for (uint32_t k = 0; k < OP_COUNT; k++) {
+            g_mg_kind[k] += (m >> k) & 1u;
+        }
+        if (!m) {
+            g_mg_adj++;
+        } else if (!(m & ~bind_m)) {
+            g_mg_bind++;
+        } else if (!(m & ~(bind_m | draw_m))) {
+            g_mg_draw++;
+        } else {
+            g_mg_block++;
+            mg_run_end(qi);
+        }
+    }
+    g_mg_have[qi] = true;
+    g_mg_mask[qi] = 0;
+    g_mg_run[qi]++;
+}
+
+/* At the start of a timed frame. */
+static void mg_reset(void)
+{
+    memset(g_mg_mask, 0, sizeof(g_mg_mask));
+    memset(g_mg_have, 0, sizeof(g_mg_have));
+    memset(g_mg_run, 0, sizeof(g_mg_run));
+    memset(g_mg_kind, 0, sizeof(g_mg_kind));
+    memset(g_mg_runs, 0, sizeof(g_mg_runs));
+    memset(g_mg_in_runs, 0, sizeof(g_mg_in_runs));
+    g_mg_gaps = g_mg_adj = g_mg_bind = g_mg_draw = g_mg_block = g_mg_mesh = 0;
+}
+
+/* With the timed frame's lines (pt_log). */
+static void mg_log(uint64_t frame)
+{
+    if (!g_mg_mesh) {
+        return;
+    }
+    for (uint32_t qi = 0; qi < NVN_MAX_QUEUES; qi++) {
+        mg_run_end(qi);
+    }
+    O2N_INFO("NVN mesh gaps: frame %lu: %u mesh draws, %u gaps between two on a queue: %u with "
+             "nothing between, %u binds and state only, %u with other draws too (no blocker), %u "
+             "with a blocker",
+             (unsigned long)frame, g_mg_mesh, g_mg_gaps, g_mg_adj, g_mg_bind, g_mg_draw, g_mg_block);
+    O2N_INFO("NVN mesh gaps: runs of mesh draws with no blocker between (runs, mesh draws in them): "
+             "1: %u, %u; 2: %u, %u; 3-4: %u, %u; 5-8: %u, %u; 9 or more: %u, %u",
+             g_mg_runs[0], g_mg_in_runs[0], g_mg_runs[1], g_mg_in_runs[1], g_mg_runs[2],
+             g_mg_in_runs[2], g_mg_runs[3], g_mg_in_runs[3], g_mg_runs[4], g_mg_in_runs[4]);
+    char line[600];
+    size_t at = 0;
+    line[0] = 0;
+    for (uint32_t k = 0; k < OP_COUNT && at < sizeof(line) - 48; k++) {
+        if (g_mg_kind[k]) {
+            int w = snprintf(line + at, sizeof(line) - at, "%s%s %u", at ? ", " : "",
+                             k_op_name[k] ? k_op_name[k] : "?", g_mg_kind[k]);
+            if (w > 0) {
+                at += (size_t)w;
+            }
+        }
+    }
+    O2N_INFO("NVN mesh gaps: gaps holding each record kind: %s", line);
+}
 
 /* Keeps the n largest of v (with their index i) in top/topv, largest first. */
 static void pt_top(uint32_t *top, uint64_t *topv, uint32_t *nt, uint32_t n, uint32_t i, uint64_t v)
@@ -13111,26 +13267,12 @@ static void pt_log(void)
             if (t->present != fp) {
                 continue;
             }
-            uint64_t t0 = g_tt_cpu[d * TT_STEPS].ts, prev = t0, ds[TT_STEPS] = {0};
-            bool ok = t0 != 0;
-            for (uint32_t k = 1; k < TT_STEPS && ok; k++) {
-                if (!tt_step_made(t, k)) {
-                    continue;
-                }
-                uint64_t v = g_tt_cpu[d * TT_STEPS + k].ts;
-                if (!v || v < prev) {
-                    ok = false;
-                    break;
-                }
-                ds[k] = gpu_us(v - prev);
-                prev = v;
-            }
-            if (!ok) {
+            uint64_t ds[TT_STEPS], tot = 0;
+            if (!tt_steps(d, ds, &tot)) {
                 nmiss++;
                 continue;
             }
             nd++;
-            uint64_t tot = gpu_us(prev - t0);
             all += tot;
             for (uint32_t k = 1; k < TT_STEPS; k++) {
                 step[k] += ds[k];
@@ -13147,13 +13289,19 @@ static void pt_log(void)
         }
         for (uint32_t k = 0; k < nt; k++) {
             const TtDraw *t = &g_tt_d[top[k]];
-            O2N_INFO("NVN mesh time:   #%lu: %lu us; task %016lx mesh %016lx pixel %016lx, room for "
-                     "%u workgroups, %u tasks%s",
-                     (unsigned long)t->seq, (unsigned long)topv[k], (unsigned long)t->task_key,
-                     (unsigned long)t->mesh_key, (unsigned long)t->ps_key, t->n, t->tn,
-                     t->ind ? ", indirect" : "");
+            uint64_t ds[TT_STEPS], tot = 0;
+            tt_steps(top[k], ds, &tot);
+            /* EVT156: each step's share, to tell the mesh shader's work from
+               the draw's pixels. */
+            O2N_INFO("NVN mesh time:   #%lu: %lu us (task %lu, meshfix %lu, mesh %lu, copy %lu, draw "
+                     "%lu); task %016lx mesh %016lx pixel %016lx, room for %u workgroups, %u tasks%s",
+                     (unsigned long)t->seq, (unsigned long)topv[k], (unsigned long)ds[1],
+                     (unsigned long)ds[2], (unsigned long)ds[3], (unsigned long)ds[4],
+                     (unsigned long)ds[5], (unsigned long)t->task_key, (unsigned long)t->mesh_key,
+                     (unsigned long)t->ps_key, t->n, t->tn, t->ind ? ", indirect" : "");
         }
     }
+    mg_log(g_rb_frame);
     /* The dispatches of queues 2 and up, from the compute trail. */
     if (g_ct_state == 1) {
         for (uint32_t qi = 1; qi < NVN_MAX_QUEUES; qi++) {
@@ -14067,6 +14215,9 @@ static void pass_present(uint64_t n)
     ptw_pre(n);
     mos_pre(n);
     g_pass_on = pass_frame(n);
+    if (g_pass_on) {
+        mg_reset();
+    }
     mos_post(n);
     hunt_post(n);
     g_pass_cond_lines = 0;
@@ -18418,6 +18569,9 @@ static uint64_t g_rk_ticks[OP_COUNT + 1], g_rk_n[OP_COUNT + 1];
 static void replay_rec_timed(void *ctx, uint32_t op, const void *pl, uint32_t size)
 {
     const uint64_t t0 = armGetSystemTick();
+    if (g_pass_on) {
+        mg_op(ctx, op); /* what lies between mesh draws (EVT156) */
+    }
     replay_rec(ctx, op, pl, size);
     const uint32_t k = op < OP_COUNT ? op : OP_COUNT;
     g_rk_ticks[k] += armGetSystemTick() - t0;

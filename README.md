@@ -379,6 +379,15 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
   The runtime's own full barriers (copy runs, mesh task steps) count as
   such waits. The pass listing now keeps every condition's address and
   shows what the CPU sees in its counters.
+- EVT138 stopped at the first gameplay frame:
+  - queue 2 was held at an event wait;
+  - queue 1 was inside a submit, with 61 ring slices the GPU had not
+    passed;
+  - the service thread waited for room in queue 1's ring.
+
+  Earlier EVTs stopped the same way at gameplay start (EVT118, 122, 129
+  and 131). EVT139 changes nothing else. Each event wait in the stall
+  report now shows the event's current value.
 
 ### What it took
 

@@ -15345,8 +15345,18 @@ static void wt_stall_where(void)
             if (e->kind == WT_SUBMIT) {
                 snprintf(what, sizeof(what), "a submit from frame %u", e->present);
             } else if (e->kind == WT_EVENT) {
-                snprintf(what, sizeof(what), "an event wait (0x%lx for 0x%x, signalled by %s)",
-                         (unsigned long)e->gpu, e->value, wt_who(e->src, who, sizeof(who)));
+                /* EVT139: the event's value now, as the CPU sees it (a hint:
+                   the GPU may hold a newer one in its cache). */
+                const volatile uint32_t *ev =
+                    (const volatile uint32_t *)o2n_nvn_gpu_to_cpu_any(e->gpu, 4);
+                char now[24] = "unreadable";
+                if (ev) {
+                    snprintf(now, sizeof(now), "0x%x", *ev);
+                }
+                snprintf(what, sizeof(what),
+                         "an event wait (0x%lx for 0x%x, now %s, signalled by %s)",
+                         (unsigned long)e->gpu, e->value, now,
+                         wt_who(e->src, who, sizeof(who)));
             } else {
                 snprintf(what, sizeof(what), "a sync wait (sync %u, fenced by %s)", e->value,
                          wt_who(e->src, who, sizeof(who)));

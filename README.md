@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT156, version `0.1.106-evt156`.
+commits are named after it. The latest is EVT157, version `0.1.107-evt157`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -705,6 +705,38 @@ commits are named after it. The latest is EVT156, version `0.1.106-evt156`.
   draws: binds and state only, other draws, or a blocker (a barrier, a
   dispatch, a copy, a wait). That says whether the compute steps of
   several mesh draws could run together, which is the larger gain.
+- EVT156's result (build a8559731, charger, 922 MHz):
+  - No fault. The task shaders wrote the mesh arguments (no meshfix run),
+    but the frame time did not move: 45 to 46 ms a frame where the game
+    settled.
+  - A timed frame: 236 mesh draws took 53.8 ms of queue 1's 55.7 (task
+    step 14.6, mesh step 29.6, draw step 8.6). One mesh shader, 3439aaa0,
+    took about 3 ms a draw, three draws a frame; most others took tens of
+    microseconds.
+  - 194 of the 235 gaps between two mesh draws held a blocker. The line
+    naming the record kinds was cut by the log, so which blocker is not
+    known yet.
+
+  The slow mesh shaders read memory through raw addresses. The shader
+  translator emits a helper for each such read: it looks the address up
+  in the host's table of pools (the last entry used, a hint for its 2 MiB
+  chunk, then a binary search of 13 unrolled steps). The GLSL compiler
+  inlines the helper at every call. 3439aaa0 calls it 118 times and
+  compiled to 542 KB, where a mesh shader without raw reads is 13 to
+  30 KB. Each read also waited for two table reads in a row before the
+  read itself.
+
+  EVT157 rewrites those helpers when `o2n_mesh.py` wraps the mesh and
+  task shaders, with the same results:
+  - The binary search becomes a loop (`compact_raw_search`).
+  - The entry used last is kept in variables of the invocation
+    (`cache_raw_entry`), so a read in the same pool as the last one reads
+    no table word.
+  - 237 helpers in 156 mesh and task shaders. 3439aaa0 goes from 542 to
+    241 KB; the largest, from 994 to 426 KB.
+  - The fix pack on the card is rebuilt with them; the meshsw pack is the
+    way back.
+  - The record kinds between mesh draws now go on several lines.
 
 ### Stage prints
 
@@ -734,6 +766,7 @@ while the scene loaded. EVT152's test took no screenshot.
 | EVT153 | <img src="docs/zelda-evt/evt153.jpg" width="320" alt="EVT153"> | No white streaks: Navi and the torches are clean. Thin dark dotted lines remain at the top right, and the back wall shows black triangles. About 80 ms a frame. |
 | EVT154 | <img src="docs/zelda-evt/evt154.jpg" width="320" alt="EVT154"> | Still no white streaks; dark dotted lines leave Navi. About 51 ms a frame, back to EVT150's level. The flicker is back strong (not in a still). |
 | EVT155 | <img src="docs/zelda-evt/evt155.jpg" width="320" alt="EVT155"> | Mesh draws indexed: no new fault. Milder flicker, still slow (45 ms a frame). Dark dotted lines from Navi and a small black triangle by the stairs remain. |
+| EVT156 | <img src="docs/zelda-evt/evt156.jpg" width="320" alt="EVT156"> | Task shaders write the mesh arguments: no fault, no gain (45 ms a frame). Dark dotted lines from Navi remain. |
 
 ### What it took
 

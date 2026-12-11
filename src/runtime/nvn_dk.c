@@ -13167,19 +13167,25 @@ static void mg_log(uint64_t frame)
              "1: %u, %u; 2: %u, %u; 3-4: %u, %u; 5-8: %u, %u; 9 or more: %u, %u",
              g_mg_runs[0], g_mg_in_runs[0], g_mg_runs[1], g_mg_in_runs[1], g_mg_runs[2],
              g_mg_in_runs[2], g_mg_runs[3], g_mg_in_runs[3], g_mg_runs[4], g_mg_in_runs[4]);
-    char line[600];
+    /* Several lines: the log cuts a line at 256 characters (EVT156 lost the blockers' kinds). */
+    char line[200];
     size_t at = 0;
+    uint32_t part = 0;
     line[0] = 0;
-    for (uint32_t k = 0; k < OP_COUNT && at < sizeof(line) - 48; k++) {
-        if (g_mg_kind[k]) {
+    for (uint32_t k = 0; k <= OP_COUNT; k++) {
+        if (k < OP_COUNT && g_mg_kind[k]) {
             int w = snprintf(line + at, sizeof(line) - at, "%s%s %u", at ? ", " : "",
                              k_op_name[k] ? k_op_name[k] : "?", g_mg_kind[k]);
             if (w > 0) {
-                at += (size_t)w;
+                at += (size_t)w < sizeof(line) - at ? (size_t)w : sizeof(line) - 1 - at;
             }
         }
+        if (at && (k == OP_COUNT || at > 140)) {
+            O2N_INFO("NVN mesh gaps: gaps holding each record kind (%u): %s", ++part, line);
+            at = 0;
+            line[0] = 0;
+        }
     }
-    O2N_INFO("NVN mesh gaps: gaps holding each record kind: %s", line);
 }
 
 /* Keeps the n largest of v (with their index i) in top/topv, largest first. */

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT153, version `0.1.103-evt153`.
+commits are named after it. The latest is EVT154, version `0.1.104-evt154`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -345,7 +345,8 @@ commits are named after it. The latest is EVT153, version `0.1.103-evt153`.
   - `gpu_mesh_cull = on` (EVT153) runs a small runtime shader after each
     mesh dispatch. It drops primitives with a vertex at an all-zero or not
     finite position before the draw, and the frame pacing lines count them
-    for each mesh shader. It needs no new pack.
+    for each mesh shader. Since EVT154 they also count the mesh draws it
+    leaves unchecked. It needs no new pack.
 - EVT136: the program and texture tables grow in the GPU arena. In EVT135
   the runtime heap (80 MiB) was full in gameplay, a new program block
   failed, and the game crashed. The frame pacing summary now shows what
@@ -645,12 +646,29 @@ commits are named after it. The latest is EVT153, version `0.1.103-evt153`.
   draw. The frame pacing lines count what it dropped for each mesh
   shader, so the next log shows which shaders make them and whether the
   vertices are unwritten or not finite. The hunt stays on the D-pad.
+- EVT153's result (build e9c31efe, charger, 922 MHz):
+  - No white streaks. In the screenshot Navi and the torches leave no
+    trail, and both NaN hunts found no pixel that is not finite in any
+    pass. EVT152's found 38 and 126.
+  - Only bc9d26e2 had primitives dropped: about 70 a frame of some 1,300,
+    all with an all-zero vertex, none with one that is not finite. So
+    these vertices were never written.
+  - Mesh shader 977f8bc8 was not checked: its header was not read.
+  - Thin dark dotted lines remain at the top right, without bloom. The
+    back wall of the Spirit Temple's stair hall shows black triangles.
+  - About 80 ms a frame in that hall, where EVT150 took 48. The check
+    added an atomic from every thread on one word the GPU does not cache:
+    an estimated 16,000 a frame, all on the same word.
+
+  EVT154 keeps the check and counts only what it drops, about 70 atomics
+  a frame. It also logs the mesh draws left unchecked, by shader, so the
+  next log shows how much the check misses.
 
 ### Stage prints
 
 One console screenshot per test run, scaled down to 640x360. EVT138,
 EVT141, EVT143, EVT145 and EVT146 left none: black screens, and a stop
-while the scene loaded.
+while the scene loaded. EVT152's test took no screenshot.
 
 | Run | Screenshot | What it shows |
 |---|---|---|
@@ -671,6 +689,7 @@ while the scene loaded.
 | EVT144 | <img src="docs/zelda-evt/evt144.jpg" width="320" alt="EVT144"> | Depth test less or equal instead of equal: black triangles and boxes over doorways and stairs. EVT145 goes back to equal. |
 | EVT150 | <img src="docs/zelda-evt/evt150.jpg" width="320" alt="EVT150"> | About 49 ms a frame. Rows of dark dots run from Navi to the screen's edge; the bloom turns them into the white trail on the left. |
 | EVT151 | <img src="docs/zelda-evt/evt151.jpg" width="320" alt="EVT151"> | A black band where draws under conditional rendering did not land; the NaN dots inside it still make the trails. |
+| EVT153 | <img src="docs/zelda-evt/evt153.jpg" width="320" alt="EVT153"> | No white streaks: Navi and the torches are clean. Thin dark dotted lines remain at the top right, and the back wall shows black triangles. About 80 ms a frame. |
 
 ### What it took
 

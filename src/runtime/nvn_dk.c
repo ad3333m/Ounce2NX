@@ -9670,20 +9670,29 @@ static void meshfix_run(DkCmdBuf cb, DkGpuAddr rec, DkGpuAddr par)
    shader (bc9d26e29a45e6b6, ground cover): triangles with a vertex the
    Switch 1 puts at the centre, a position of all zeros (a vertex the
    workgroup did not write: its stage memory starts zeroed) or not finite.
-   The shader drops them, and counts what it checked and dropped for each
-   mesh shader (MCULL_KEYS slots, the last one for all others), in memory
-   the CPU reads without caches; fp_window_log logs the counts. */
+   The shader drops them, and counts what it dropped for each mesh shader
+   (MCULL_KEYS slots, the last one for all others), in memory the CPU reads
+   without caches; fp_window_log logs the counts. EVT153 also counted every
+   primitive checked there, an atomic from each thread on one word the GPU
+   does not cache, and its frames took 80 ms in the room where EVT150's took
+   48: since EVT154 only a thread that dropped a primitive adds to the
+   counters. The mesh draws left unchecked (MCULL_SKIP_KEYS shaders whose
+   position words are not known) are counted on the CPU and logged too. */
 #include "meshcull_csh_dksh.h"
 
 #define MCULL_KEYS 64u
+#define MCULL_SKIP_KEYS 8u
 static DkShader g_mcull;
 static uint8_t g_mcull_state; /* 0 not made yet, 1 ready, 2 failed */
 static DkMemBlock g_mcull_mb;
 static volatile uint32_t *g_mcull_cnt;
 static uint64_t g_mcull_key[MCULL_KEYS];
 static uint32_t g_mcull_keys;
-static uint64_t g_mcull_batches, g_mcull_unknown;
-static uint32_t g_mcull_last[MCULL_KEYS][3];
+static uint64_t g_mcull_batches, g_mcull_unknown, g_mcull_skipped;
+static uint32_t g_mcull_last[MCULL_KEYS][2];
+static uint64_t g_mcull_skip_key[MCULL_SKIP_KEYS];
+static uint32_t g_mcull_skip_n[MCULL_SKIP_KEYS];
+static uint32_t g_mcull_skip_keys;
 static DkGpuAddr mesh_params(DkCmdBuf cb, const uint32_t *w, uint32_t n);
 
 static bool mcull_ready(void)
@@ -9744,6 +9753,22 @@ static uint32_t mcull_slot(uint64_t key)
     return MCULL_KEYS - 1u;
 }
 
+/* A mesh draw of shader key left unchecked, for mcull_log. */
+static void mcull_skip(uint64_t key)
+{
+    g_mcull_skipped++;
+    for (uint32_t i = 0; i < g_mcull_skip_keys; i++) {
+        if (g_mcull_skip_key[i] == key) {
+            g_mcull_skip_n[i]++;
+            return;
+        }
+    }
+    if (g_mcull_skip_keys < MCULL_SKIP_KEYS) {
+        g_mcull_skip_key[g_mcull_skip_keys] = key;
+        g_mcull_skip_n[g_mcull_skip_keys++] = 1;
+    }
+}
+
 /* After mesh shader ms's dispatch (its outputs at vtx and idx, the
    dispatch's workgroups at par + 16 when gpu_n, else n) and the barrier
    after it: the check, and a barrier for the draw. */
@@ -9762,6 +9787,7 @@ static void mesh_cull(DkCmdBuf cb, const NvnProgHost *p, const NvnShader *ms, Dk
                      !mi->sph_words ? "was not read" : "does not give all four position words",
                      mi->words);
         }
+        mcull_skip(ms->key);
         return;
     }
     if (!mcull_ready()) {
@@ -9788,34 +9814,45 @@ static void mesh_cull(DkCmdBuf cb, const NvnProgHost *p, const NvnShader *ms, Dk
 }
 
 /* The counts since the last call, for the mesh shaders that dropped
-   primitives (fp_window_log). */
+   primitives, and the mesh draws left unchecked (fp_window_log). */
 static void mcull_log(void)
 {
-    if (g_mcull_state != 1) {
+    if (g_mcull_state != 1 && !g_mcull_skipped) {
         return;
     }
-    uint64_t seen = 0, zero = 0, nf = 0;
+    uint64_t zero = 0, nf = 0;
     uint32_t lines = 0;
-    for (uint32_t i = 0; i < MCULL_KEYS; i++) {
-        uint32_t c[3] = {g_mcull_cnt[i * 4u], g_mcull_cnt[i * 4u + 1u], g_mcull_cnt[i * 4u + 2u]};
-        uint32_t d[3] = {c[0] - g_mcull_last[i][0], c[1] - g_mcull_last[i][1],
-                         c[2] - g_mcull_last[i][2]};
+    for (uint32_t i = 0; g_mcull_state == 1 && i < MCULL_KEYS; i++) {
+        uint32_t c[2] = {g_mcull_cnt[i * 4u + 1u], g_mcull_cnt[i * 4u + 2u]};
+        uint32_t d[2] = {c[0] - g_mcull_last[i][0], c[1] - g_mcull_last[i][1]};
         memcpy(g_mcull_last[i], c, sizeof(c));
-        seen += d[0];
-        zero += d[1];
-        nf += d[2];
-        if ((d[1] || d[2]) && lines++ < 6) {
-            O2N_INFO("frame pacing: gpu_mesh_cull: mesh shader %016lx%s: %u of %u primitives "
-                     "dropped (%u with an all-zero vertex, %u with one not finite)",
+        zero += d[0];
+        nf += d[1];
+        if ((d[0] || d[1]) && lines++ < 6) {
+            O2N_INFO("frame pacing: gpu_mesh_cull: mesh shader %016lx%s: %u primitives dropped "
+                     "(%u with an all-zero vertex, %u with one not finite)",
                      (unsigned long)(i < g_mcull_keys ? g_mcull_key[i] : 0),
-                     i < g_mcull_keys ? "" : " and others", d[1] + d[2], d[0], d[1], d[2]);
+                     i < g_mcull_keys ? "" : " and others", d[0] + d[1], d[0], d[1]);
         }
     }
-    O2N_INFO("frame pacing: gpu_mesh_cull: %lu of %lu primitives dropped (%lu all-zero, %lu not "
-             "finite) in %lu checked batches, %u mesh shaders seen",
-             (unsigned long)(zero + nf), (unsigned long)seen, (unsigned long)zero,
-             (unsigned long)nf, (unsigned long)g_mcull_batches, g_mcull_keys);
+    char sk[200] = "";
+    size_t at = 0;
+    for (uint32_t i = 0; i < g_mcull_skip_keys && at < sizeof(sk); i++) {
+        if (!g_mcull_skip_n[i]) {
+            continue;
+        }
+        int w = snprintf(sk + at, sizeof(sk) - at, "%s%016lx %u", at ? ", " : ": ",
+                         (unsigned long)g_mcull_skip_key[i], g_mcull_skip_n[i]);
+        at = w > 0 ? at + (size_t)w : sizeof(sk);
+    }
+    memset(g_mcull_skip_n, 0, sizeof(g_mcull_skip_n));
+    O2N_INFO("frame pacing: gpu_mesh_cull: %lu primitives dropped (%lu all-zero, %lu not finite) "
+             "in %lu checked mesh draws (%u mesh shaders); %lu mesh draws not checked (their "
+             "shader's position words not known)%s",
+             (unsigned long)(zero + nf), (unsigned long)zero, (unsigned long)nf,
+             (unsigned long)g_mcull_batches, g_mcull_keys, (unsigned long)g_mcull_skipped, sk);
     g_mcull_batches = 0;
+    g_mcull_skipped = 0;
 }
 
 /* size bytes of q's mesh ring (256-byte aligned). When the ring comes round,

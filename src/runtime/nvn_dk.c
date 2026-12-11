@@ -9394,6 +9394,41 @@ static bool mesh_take(NvnQueueHost *q, uint32_t size, DkGpuAddr *at)
    values at iova and iova + 16 are equal, 4 if they differ. */
 void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova);
 
+/* gpu_cond_wait (o2n/config.h, EVT137): conditions set and waits sent since
+   the last frame pacing summary. The counters' addresses of the last
+   conditions, for the pass listing's report lines. */
+static bool g_rcw_on;
+static uint64_t g_rcw_sets, g_rcw_waits;
+#define COND_ADDRS 8u
+static uint64_t g_cond_addrs[COND_ADDRS];
+static uint32_t g_cond_naddrs;
+
+void o2n_nvn_set_cond_wait(bool on)
+{
+    g_rcw_on = on;
+}
+
+static void cond_addr_note(uint64_t a)
+{
+    for (uint32_t i = 0; i < COND_ADDRS; i++) {
+        if (g_cond_addrs[i] == a) {
+            return;
+        }
+    }
+    g_cond_addrs[g_cond_naddrs++ % COND_ADDRS] = a;
+}
+
+/* a is one of a known condition's two counters. */
+static bool cond_addr_is(uint64_t a)
+{
+    for (uint32_t i = 0; i < COND_ADDRS; i++) {
+        if (g_cond_addrs[i] && (a == g_cond_addrs[i] || a == g_cond_addrs[i] + 16)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* NVN SetRenderEnableConditional (NVNconditionalRenderMode 0: render if the
    two counters are equal, 1: if they differ) is kept here (rc_set) and put
    on the GPU's render enable only around each of the game's own draws and
@@ -9411,6 +9446,9 @@ static void rc_set(NvnQueueHost *q, uint32_t nvn_mode, uint64_t a)
     q->rs.render_cond = 1;
     q->rs.rc_mode = nvn_mode ? 4u : 3u;
     q->rs.rc_addr = a;
+    q->rs.rc_wait = 1;
+    g_rcw_sets++;
+    cond_addr_note(a);
     if (g_rc_sets++ < 4) {
         O2N_INFO("NVN: conditional rendering on the GPU (queue %u, record %lu): the game's draws "
                  "and clears go on only if the counters at 0x%lx and 0x%lx are %s (the render "
@@ -9435,6 +9473,17 @@ static bool rc_begin(NvnQueueHost *q)
 {
     if (!q->rs.render_cond) {
         return false;
+    }
+    if (q->rs.rc_wait) {
+        /* gpu_cond_wait: the GPU's front end reads the counters when the
+           render enable gets there. The reports that wrote them are
+           written when the draws before them finish: wait for those
+           first, once a condition. */
+        q->rs.rc_wait = 0;
+        if (g_rcw_on) {
+            dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+            g_rcw_waits++;
+        }
     }
     o2n_dkCmdBufSetRenderEnable(q->cb, q->rs.rc_mode, q->rs.rc_addr);
     g_rc_draws++;
@@ -12920,6 +12969,58 @@ static void pass_copy_line(uint32_t qi, uint32_t op, const void *pl)
     }
 }
 
+/* The summarized frame's conditional rendering (EVT137): each condition
+   set, each one ended, and each report the game writes to a known
+   condition's counters, with the pass it falls in (PASS_COND_MAX lines a
+   frame, PASS_COND_TOTAL in all). The record is noted before it runs. */
+#define PASS_COND_MAX 48u
+#define PASS_COND_TOTAL 288u
+static uint32_t g_pass_cond_lines, g_pass_cond_total;
+
+static void pass_cond_line(const NvnQueueHost *q, uint32_t qi, uint32_t op, const void *pl)
+{
+    if (g_pass_cond_lines >= PASS_COND_MAX || g_pass_cond_total >= PASS_COND_TOTAL) {
+        return;
+    }
+    if (op == OP_STATE) {
+        const RecWords *r = pl;
+        if (!r->n) {
+            return;
+        }
+        uint32_t k = r->words[0], w1 = r->n > 1 ? r->words[1] : 0;
+        if (k == ST_RENDER_COND) {
+            uint64_t a = r->n > 3 ? (uint64_t)r->words[2] | (uint64_t)r->words[3] << 32 : 0;
+            O2N_INFO("NVN pass cond q%u pass %lu: condition set: draws and clears go on if "
+                     "the counters at 0x%lx and 0x%lx are %s%s",
+                     qi + 1, (unsigned long)g_pass_count, (unsigned long)a,
+                     (unsigned long)(a + 16), w1 ? "different" : "equal",
+                     q->rs.render_cond ? " (replaces the one in force)" : "");
+        } else if (k == ST_RENDER_ENABLE && (q->rs.render_cond || !w1)) {
+            O2N_INFO("NVN pass cond q%u pass %lu: SetRenderEnable %u%s", qi + 1,
+                     (unsigned long)g_pass_count, w1,
+                     q->rs.render_cond ? " (ends the condition)" : "");
+        } else {
+            return;
+        }
+    } else {
+        const RecBuffer *r = pl;
+        if ((op == OP_COUNTER && r->slot == 1) || !cond_addr_is(r->addr)) {
+            return;
+        }
+        if (op == OP_COUNTER) {
+            O2N_INFO("NVN pass cond q%u pass %lu: report of counter type %u to 0x%lx (a "
+                     "condition's counter)",
+                     qi + 1, (unsigned long)g_pass_count, r->stage, (unsigned long)r->addr);
+        } else {
+            O2N_INFO("NVN pass cond q%u pass %lu: report value 0x%x to 0x%lx (a "
+                     "condition's counter)",
+                     qi + 1, (unsigned long)g_pass_count, r->slot, (unsigned long)r->addr);
+        }
+    }
+    g_pass_cond_lines++;
+    g_pass_cond_total++;
+}
+
 static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
 {
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
@@ -13052,6 +13153,11 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         p->copies++;
         pass_copy_line(qi, op, pl);
         break;
+    case OP_STATE:
+    case OP_COUNTER:
+    case OP_REPORT_VALUE:
+        pass_cond_line(q, qi, op, pl);
+        break;
     default:
         break;
     }
@@ -13088,6 +13194,7 @@ static void pass_present(uint64_t n)
     rb_read(n);
     mrb_log(n);
     g_pass_on = pass_frame(n);
+    g_pass_cond_lines = 0;
     /* Without diagnostics the replay's record hooks are off: a pass frame
        armed by the first mesh draw turns on the pass summary's alone. */
     rx_set(RX_PASS, g_pass_on && !g_o2n_gfx.diagnostics);
@@ -19792,6 +19899,9 @@ static void fp_pass_log(uint64_t n)
                       : g_cw_mode == O2N_COMPUTE_WAIT_DRAWS ? "draws"
                                                             : "alternate");
     }
+    O2N_INFO("frame pacing: conditional rendering: conditions set %lu.%lu a frame, waits "
+             "before one %lu.%lu a frame (gpu_cond_wait %s)",
+             X10(g_rcw_sets * 10 / n), X10(g_rcw_waits * 10 / n), g_rcw_on ? "on" : "off");
     {
         /* The runtime heap (O2N_LAUNCHER_HEAP, 80 MiB): EVT133-135 reached it
            in gameplay. */
@@ -20677,6 +20787,7 @@ static void fp_window_log(void)
     memset(g_co_open, 0, sizeof(g_co_open));
     g_co_waited = g_co_cs = 0;
     memset(g_cw_added, 0, sizeof(g_cw_added));
+    g_rcw_sets = g_rcw_waits = 0;
     if (g_cw_mode == O2N_COMPUTE_WAIT_ALTERNATE && ALT_FLIP()) {
         g_cw_on = !g_cw_on;
     }

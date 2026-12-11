@@ -48,6 +48,7 @@ int main(int argc, char **argv)
     CHECK(!gi->trails_bad_line && !gi->backoff_bad_line && !gi->headroom_bad_line);
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_OFF && !gi->compute_wait_bad_line);
+    CHECK(!gi->cond_wait && !gi->cond_wait_bad_line);
     free(gi);
 
     gi = load(dir, "gpu_compute_wait = on\n");
@@ -63,6 +64,18 @@ int main(int argc, char **argv)
     gi = load(dir, "gpu_compute_wait = on\n"
                    "gpu_compute_wait = always\n"); /* line 2 */
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_ON && gi->compute_wait_bad_line == 2);
+    free(gi);
+
+    gi = load(dir, "gpu_cond_wait = on\n");
+    CHECK(gi->cond_wait == 1 && !gi->cond_wait_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_cond_wait = on\n"
+                   "gpu_cond_wait = off\n");
+    CHECK(gi->cond_wait == 0 && !gi->cond_wait_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_cond_wait = on\n"
+                   "gpu_cond_wait = wait\n"); /* line 2 */
+    CHECK(gi->cond_wait == 1 && gi->cond_wait_bad_line == 2);
     free(gi);
 
     gi = load(dir, "title_id = 0x01003b3f305ea000\n"

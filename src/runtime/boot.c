@@ -1524,6 +1524,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_compute_wait must be off, on, alternate or draws", O2N_GAME_INFO_NAME,
              gi->compute_wait_bad_line);
     }
+    if (gi->cond_wait_bad_line) {
+        FAIL("%s line %u: gpu_cond_wait must be on or off", O2N_GAME_INFO_NAME,
+             gi->cond_wait_bad_line);
+    }
     if (gi->backoff_bad_line) {
         FAIL("%s line %u: memory_backoff_ms must be 0 to 60000", O2N_GAME_INFO_NAME,
              gi->backoff_bad_line);
@@ -2218,6 +2222,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->compute_wait == O2N_COMPUTE_WAIT_ON      ? "on"
                  : gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS ? "draws"
                                                               : "alternate");
+    }
+    o2n_nvn_set_cond_wait(gi->cond_wait != 0);
+    if (gi->cond_wait) {
+        O2N_INFO("%s: the first draw or clear under each conditional rendering condition "
+                 "waits for the work before it (gpu_cond_wait on)",
+                 O2N_GAME_INFO_NAME);
     }
     o2n_reclaim_set_backoff(gi->backoff_ms);
     if (gi->backoff_ms) {

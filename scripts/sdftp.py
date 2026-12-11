@@ -1323,6 +1323,11 @@ def ini_text(profile):
         info += "# Whether draws and dispatches wait for compute work no barrier waited for (o2n/config.h).\n"
         info += "gpu_compute_wait = %s\n" % cw
         print("game.ini: gpu_compute_wait = %s" % cw)
+    cdw = read_on_off(profile, "gpu_cond_wait")
+    if cdw:
+        info += "# Whether conditional rendering waits for the counters it compares (o2n/config.h).\n"
+        info += "gpu_cond_wait = %s\n" % cdw
+        print("game.ini: gpu_cond_wait = %s" % cdw)
     for key, hi, note in (("memory_backoff_ms", 60000,
                            "How long reclaim packing or service passes that found nothing stay off"),
                           ("gpu_map_headroom_mib", 1024,

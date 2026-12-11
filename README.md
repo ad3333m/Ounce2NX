@@ -307,10 +307,6 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
     waits only before draws, signals and fences: in EVT135, `on` put about
     80 waits a frame between dispatches and took frames from about 50 to
     110 ms.
-- EVT136: the program and texture tables grow in the GPU arena. In EVT135
-  the runtime heap (80 MiB) was full in gameplay, a new program block
-  failed, and the game crashed. The frame pacing summary now shows what
-  the heap holds.
   - `memory_backoff_ms` stops packing, and the graphics service's own
     reclaim passes, for that long after they find under 1 MiB. Near the
     memory limit those passes held the service for 250 to 360 ms at a time.
@@ -345,6 +341,26 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
     shader about once a vertex instead of once an index. It needs a pack
     built with `o2n_meshbuild.py --indexed-vs`; all 492 of Zelda's mesh
     shaders get one. Without it, draws stay unindexed.
+- EVT136: the program and texture tables grow in the GPU arena. In EVT135
+  the runtime heap (80 MiB) was full in gameplay, a new program block
+  failed, and the game crashed. The frame pacing summary now shows what
+  the heap holds.
+- EVT136 ran without a crash; the runtime heap peaked at 70.6 MiB. The
+  picture still has black blocks where Navi's glow piles up over the
+  frames. Their edges follow geometry, and several start right at the
+  screen's centre lines. The game draws its colour pass, and several
+  passes before it, under conditional rendering: the GPU skips those
+  draws and clears when two occlusion counters compare as the game
+  asked. The GPU's front end reads the counters when the command gets
+  there, while the draws whose reports write them may still be in the
+  pipeline.
+
+  EVT137 adds `gpu_cond_wait = on | off` (off by default) and turns it
+  on for Zelda: the first draw or clear under each condition waits for
+  all the work before it (a full barrier). OpenGL drivers for this GPU
+  wait for the query the same way before a conditional render that must
+  wait. The pass listing now shows where each condition is set and
+  ended, and the reports written to its counters.
 
 ### What it took
 

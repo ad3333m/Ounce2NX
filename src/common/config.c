@@ -1165,6 +1165,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->compute_wait_bad_line) {
                 gi->compute_wait_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_cond_wait") == 0) {
+            static const char *const k_cdw[] = {"off", "on"};
+            int i2 = lookup(val, k_cdw, 2);
+            if (i2 >= 0) {
+                gi->cond_wait = (uint32_t)i2;
+            } else if (!gi->cond_wait_bad_line) {
+                gi->cond_wait_bad_line = lineno;
+            }
         } else if (strcmp(key, "memory_backoff_ms") == 0) {
             if (parse_u64(val, &u) && u <= 60000) {
                 gi->backoff_ms = (uint32_t)u;

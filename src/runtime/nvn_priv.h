@@ -703,6 +703,9 @@ typedef struct {
     uint8_t render_cond;
     uint32_t rc_mode;
     uint64_t rc_addr;
+    /* gpu_cond_wait: the condition was set and nothing under it has run
+       yet (rc_begin waits for the work before it once). */
+    uint8_t rc_wait;
     /* The submit being replayed belongs to a frame the present gate does not
        show (NVN_SUBMIT_UNSHOWN): the work the shown frames repeat is left
        out (nvn_dk.c unshown_drops). */

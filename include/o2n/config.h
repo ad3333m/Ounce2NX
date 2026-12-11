@@ -506,6 +506,18 @@ typedef struct {
        refuses. */
     uint32_t compute_wait;
     uint32_t compute_wait_bad_line;
+    /* gpu_cond_wait = on | off: whether the first draw or clear under a
+       condition the game set with SetRenderEnableConditional waits for
+       all the work before it (a full barrier; on, 1), so the two
+       counters the condition compares have landed, or not (off, the
+       default, 0). The GPU's front end reads the counters when the
+       render enable command gets there; the reports that write them are
+       written when the draws before them finish. OpenGL drivers for this
+       GPU wait for the query the same way before a conditional render
+       that must wait. An invalid line sets cond_wait_bad_line; the boot
+       refuses. */
+    uint32_t cond_wait;
+    uint32_t cond_wait_bad_line;
     /* memory_backoff_ms = <ms>, 0..60000: 0 (the default) keeps every
        memory reclaim pass and packing stage as before. Otherwise a packing
        stage that packs less than 1 MiB turns packing off for that long (but

@@ -522,6 +522,19 @@ typedef struct {
        sets reserve_bad_line; the boot refuses. */
     uint32_t reserve_mib;
     uint32_t reserve_bad_line;
+    /* gpu_mesh_task_args = on|off (off, the default: meshfix runs between
+       a task dispatch and its mesh dispatch). On: the task shader's last
+       workgroup writes the mesh dispatch's and draw's arguments; it needs a
+       pack whose task shaders were wrapped by tools/shaders/o2n_mesh.py
+       from this change on (an older pack's task-fed draws then draw
+       nothing). gpu_mesh_indexed = on|off (off): mesh shaders of 3 vertices
+       a primitive draw their index words as an index buffer, when the pack
+       has their indexed vertex shader (o2n_meshbuild.py --indexed-vs; others
+       stay unindexed). An invalid line sets mesh_bad_line; the boot
+       refuses. */
+    uint32_t mesh_task_args;
+    uint32_t mesh_indexed;
+    uint32_t mesh_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU
        (O2N_CACHED_POOLS_*). The Switch 2's nvnMemoryPoolFlushMappedRange

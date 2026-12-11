@@ -1536,6 +1536,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: memory_reserve_mib must be 0 to 256", O2N_GAME_INFO_NAME,
              gi->reserve_bad_line);
     }
+    if (gi->mesh_bad_line) {
+        FAIL("%s line %u: gpu_mesh_task_args and gpu_mesh_indexed must be on or off",
+             O2N_GAME_INFO_NAME, gi->mesh_bad_line);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -2226,6 +2230,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: %u MiB held from the first frame on for maps that find no memory, given "
                  "back 16 MiB at a time (memory_reserve_mib)",
                  O2N_GAME_INFO_NAME, gi->reserve_mib & ~7u);
+    }
+    o2n_nvn_set_mesh_task_args(gi->mesh_task_args != 0);
+    o2n_nvn_set_mesh_indexed(gi->mesh_indexed != 0);
+    if (gi->mesh_task_args || gi->mesh_indexed) {
+        O2N_INFO("%s: mesh draws: gpu_mesh_task_args %s (task shaders write the mesh "
+                 "arguments), gpu_mesh_indexed %s (indexed where the pack has the vertex shader)",
+                 O2N_GAME_INFO_NAME, gi->mesh_task_args ? "on" : "off",
+                 gi->mesh_indexed ? "on" : "off");
     }
     o2n_nvn_set_cached_pools(gi->cached_pools);
     O2N_INFO("%s: the game's CPU-cached memory pools are %s for the CPU in their GPU memory "

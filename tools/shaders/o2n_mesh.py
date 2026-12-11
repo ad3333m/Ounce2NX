@@ -43,6 +43,16 @@ t's payload into its input, k as its workgroup number. Task parameters: 0 first 
 13 zero, 14 most mesh workgroups, 15 payload words a task; words 12 and 13 are the mesh dispatch's
 {count, first} (src/runtime/shaders/meshfix_csh.glsl). Mesh parameters, besides those above:
 13 payload words a task, 14 tasks.
+
+gpu_mesh_task_args (src/runtime/nvn_dk.c): with task parameter 1 set, the task wrapper also counts
+its finished workgroups in task parameter 7 (from 0) against task parameter 4 (the workgroups
+dispatched), and the last one writes what meshfix_csh.glsl would into the mesh parameter block,
+bound at SB_TARGS: the runtime then runs no meshfix between the task and mesh dispatches.
+
+gpu_mesh_indexed: with mesh parameter 7 bit 0 set, a mesh shader of 3 vertices a primitive writes
+an unused primitive's indices as its workgroup's vertex 0 (a triangle of no area) instead of
+0xffffffff, so the index words can be drawn as an index buffer with vertex_shader(i, indexed=True)
+(o2n_meshbuild.py --indexed-vs; pack key vsi_key).
 """
 import re
 import struct
@@ -54,6 +64,7 @@ STAGE_BANK = {"ts": 26, "ms": 26}  # c[25 + 1]: NVN2's second graphics stage (hu
 # Storage buffer bindings of the wrapper's own buffers (the translator numbers the game's from 0).
 SB_PARAM, SB_VTX, SB_IDX = 13, 14, 15
 SB_TPAY, SB_TMAP = 11, 12  # a task-fed mesh shader's: the tasks' payloads, each workgroup's {task, number}
+SB_TARGS = 12  # a task shader's: the mesh parameter block, for gpu_mesh_task_args
 TASK_COUNT_AT = 4  # the payload header word that holds the mesh workgroups a task launches
 TASK_MAX_LAUNCH = 1024  # more from one task are taken as this many
 SPH = 0x80
@@ -166,6 +177,7 @@ def wrap_task(glsl, i):
 layout (binding = {SB_PARAM}, std430) buffer _o2n_tp {{ uint o2n_tp[]; }};
 layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};
 layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_tmap {{ uint o2n_tmap[]; }};
+layout (binding = {SB_TARGS}, std430) buffer _o2n_ta {{ uint o2n_ta[]; }};
 
 void main()
 {{
@@ -198,23 +210,44 @@ void main()
     }}
     memoryBarrierShared();
     barrier();
-    if (n == 0u)
+    if (n != 0u)
     {{
-        return;
-    }}
-    uint base = shared_memory[{base_at}];
-    uint stride = o2n_tp[15];
-    for (uint w = lid; w < {pw}u; w += {threads}u)
-    {{
-        o2n_tpay[t * stride + w] = shared_memory[{out}u + w];
-    }}
-    uint cap = o2n_tp[14];
-    for (uint k = lid; k < n; k += {threads}u)
-    {{
-        if (base + k < cap)
+        uint base = shared_memory[{base_at}];
+        uint stride = o2n_tp[15];
+        for (uint w = lid; w < {pw}u; w += {threads}u)
         {{
-            o2n_tmap[2u * (base + k)] = t;
-            o2n_tmap[2u * (base + k) + 1u] = k;
+            o2n_tpay[t * stride + w] = shared_memory[{out}u + w];
+        }}
+        uint cap = o2n_tp[14];
+        for (uint k = lid; k < n; k += {threads}u)
+        {{
+            if (base + k < cap)
+            {{
+                o2n_tmap[2u * (base + k)] = t;
+                o2n_tmap[2u * (base + k) + 1u] = k;
+            }}
+        }}
+    }}
+    // gpu_mesh_task_args: the last workgroup to finish writes the mesh dispatch's and draw's
+    // arguments (meshfix_csh.glsl's). Its reservation came before its count (the barrier).
+    if (o2n_tp[1] != 0u && lid == 0u)
+    {{
+        memoryBarrierBuffer();
+        if (atomicAdd(o2n_tp[7], 1u) + 1u == max(o2n_tp[4], 1u))
+        {{
+            uint count = atomicAdd(o2n_tp[12], 0u);
+            uint m = min(count, o2n_ta[2]);
+            o2n_ta[0] = o2n_tp[13];
+            o2n_ta[3] = count;
+            o2n_ta[4] = max(m, 1u);
+            o2n_ta[5] = 1u;
+            o2n_ta[6] = 1u;
+            o2n_ta[8] = m * o2n_ta[1];
+            o2n_ta[9] = 1u;
+            o2n_ta[10] = 0u;
+            o2n_ta[11] = 0u;
+            o2n_ta[12] = 0u;
+            memoryBarrierBuffer();
         }}
     }}
 }}
@@ -356,9 +389,11 @@ void main()
         uint b = {out}u + (v >> 5) * {nw * BLOCK}u + (v & 31u);
 {copies}    }}
     uint np = min(shared_memory[{prim >> 2}] >> 24, {max_p}u);
+    // gpu_mesh_indexed (module docstring): an unused triangle as one of no area.
+    uint unused = {"(o2n_mp[7] & 1u) != 0u ? g * %du : " % max_v if verts == 3 else ""}0xffffffffu;
     for (uint n = lid; n < {max_p * verts}u; n += {threads}u)
     {{
-        uint idx = 0xffffffffu;
+        uint idx = unused;
         if (n < np * {verts}u)
         {{
             uint at = {prim + 4}u + n;
@@ -370,8 +405,13 @@ void main()
 """
 
 
-def vertex_shader(i):
-    """The pass-through vertex shader: vertex gl_VertexID's index, then that vertex's words."""
+def vertex_shader(i, indexed=False):
+    """The pass-through vertex shader: vertex gl_VertexID's index, then that vertex's words. Indexed
+    (gpu_mesh_indexed, 3 vertices a primitive only): the draw's index buffer is the index words, so
+    vertex gl_VertexID's words directly; the GPU's vertex cache then runs it once a vertex, not once
+    an index."""
+    if indexed and i["verts"] != 3:
+        raise ValueError("an indexed pass-through vertex shader takes 3 vertices a primitive")
     nw = words_of(i)
     comps = i["vertex"]
     pos = ["uintBitsToFloat(o2n_mv[b + %du])" % comps.index((None, c)) if (None, c) in comps else ("1.0" if c == 3 else "0.0")
@@ -384,6 +424,17 @@ def vertex_shader(i):
              for c in range(4)]
         sets += "    o2n_a%d = vec4(%s);\n" % (n, ", ".join(v))
     psiz = ("    gl_PointSize = uintBitsToFloat(o2n_mv[b + %du]);\n" % comps.index(("psiz", 0))) if ("psiz", 0) in comps else ""
+    if indexed:
+        return f"""#version 450 core
+// Ounce2NX mesh pass-through vertex shader, indexed (tools/shaders/o2n_mesh.py): {nw} words a vertex.
+layout (binding = {SB_VTX}, std430) readonly buffer _o2n_mv {{ uint o2n_mv[]; }};
+{decl}
+void main()
+{{
+    uint b = uint(gl_VertexID) * {nw}u;
+    gl_Position = vec4({", ".join(pos)});
+{psiz}{sets}}}
+"""
     return f"""#version 450 core
 // Ounce2NX mesh pass-through vertex shader (tools/shaders/o2n_mesh.py): {nw} words a vertex.
 layout (binding = {SB_VTX}, std430) readonly buffer _o2n_mv {{ uint o2n_mv[]; }};
@@ -410,3 +461,12 @@ def vs_key(key):
 
 
 MESH_VS_XOR = 0x6f326e6d65736876  # "o2nmeshv"
+
+
+def vsi_key(key):
+    """The pack key of a mesh shader's indexed pass-through vertex shader (include/o2n/nvn_pack.h
+    O2N_PACK_MESH_VSI_XOR)."""
+    return "%016x" % (int(key, 16) ^ MESH_VSI_XOR)
+
+
+MESH_VSI_XOR = 0x6f326e6d65736869  # "o2nmeshi"

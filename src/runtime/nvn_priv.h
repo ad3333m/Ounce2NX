@@ -587,6 +587,12 @@ typedef struct {
     /* A task shader's compute form (O2N_PACK_TASK): run by mesh_draw before
        the mesh shader, never bound as the game's compute shader. */
     uint8_t task;
+    /* gpu_mesh_indexed (nvn_dk.c mesh_vsi): a mesh shader's indexed
+       pass-through vertex shader (O2N_PACK_MESH_VSI_XOR), looked up at its
+       first draw with the setting on: 0 not yet, 1 found (vsi), 2 not in the
+       pack. */
+    uint8_t vsi_state;
+    void *vsi;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
 

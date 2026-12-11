@@ -125,6 +125,11 @@ typedef struct {
    O2N_PACK_MESH_VS_XOR. */
 #define O2N_PACK_MESH 0x02u
 #define O2N_PACK_MESH_VS_XOR 0x6f326e6d65736876ull /* "o2nmeshv" */
+/* A mesh shader of 3 vertices a primitive may also have an indexed
+   pass-through vertex shader (o2n_meshbuild.py --indexed-vs), the entry of
+   key ^ O2N_PACK_MESH_VSI_XOR: vertex gl_VertexID's words, for a draw of the
+   index words as an index buffer (gpu_mesh_indexed). */
+#define O2N_PACK_MESH_VSI_XOR 0x6f326e6d65736869ull /* "o2nmeshi" */
 /* O2nPackEntry.flags: an NVN2 task shader's compute form (tools/shaders/o2n_mesh.py
    wrap_task): run before its program's mesh shader, never bound as the game's
    compute shader. */

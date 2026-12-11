@@ -322,6 +322,16 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
     packed chunk coming back, or a GPU map), 16 MiB of it goes back at
     once, before any reclaim pass. EVT121 and EVT124 ended out of memory
     this way.
+  - `gpu_mesh_task_args = on` has the task shader's last workgroup write
+    the mesh dispatch's and draw's arguments. That drops the meshfix run
+    and its wait for idle after each task dispatch (about 100 a frame in
+    EVT127). It needs task shaders wrapped by the new `o2n_mesh.py`; with
+    an older pack, task-fed draws draw nothing.
+  - `gpu_mesh_indexed = on` draws mesh triangles with their index words
+    as an index buffer, so the vertex cache runs the pass-through vertex
+    shader about once a vertex instead of once an index. It needs a pack
+    built with `o2n_meshbuild.py --indexed-vs`; all 492 of Zelda's mesh
+    shaders get one. Without it, draws stay unindexed.
 
 ### What it took
 

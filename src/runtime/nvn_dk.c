@@ -8434,7 +8434,29 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
 #define MESH_SB_VTX 14u
 #define MESH_SB_IDX 15u
 #define MESH_SB_TPAY 11u       /* o2n_mesh.py SB_TPAY, SB_TMAP (12): a task-fed mesh shader's */
+#define MESH_SB_TARGS 12u      /* o2n_mesh.py SB_TARGS: a task shader's, the mesh parameters */
 #define MESH_TASK_MAX 256u     /* the most tasks of one batch */
+
+/* gpu_mesh_task_args (o2n/config.h): the task wrapper's last workgroup
+   writes the mesh dispatch's and draw's arguments (o2n_mesh.py), so no
+   meshfix run and its wait for idle come between the task and mesh
+   dispatches. EVT127: about 100 task-fed batches a frame, 4 to 6 ms in the
+   task steps. gpu_mesh_indexed: a mesh shader of 3 vertices a primitive
+   with an indexed pass-through vertex shader in the pack (o2n_meshbuild.py
+   --indexed-vs) draws its index words as an index buffer: the vertex cache
+   runs the vertex shader about once a vertex, not once an index. */
+static bool g_mesh_task_args, g_mesh_indexed;
+static uint64_t g_mesh_vsi_found, g_mesh_vsi_missing, g_mesh_targs_draws, g_mesh_idx_draws;
+
+void o2n_nvn_set_mesh_task_args(bool on)
+{
+    g_mesh_task_args = on;
+}
+
+void o2n_nvn_set_mesh_indexed(bool on)
+{
+    g_mesh_indexed = on;
+}
 
 static DkShader g_meshfix;
 static uint8_t g_meshfix_state; /* 0 not made yet, 1 ready, 2 failed */
@@ -9600,6 +9622,35 @@ static void ct_end(NvnQueueHost *q, DkCmdBuf cb, uint32_t d)
                           g_ct_gpu + (((DkGpuAddr)qi * CT_SLOTS + d) * 2 + 1) * sizeof(TtMark));
 }
 
+/* gpu_mesh_indexed: mesh shader ms's indexed pass-through vertex shader,
+   looked up in the pack at its first draw; NULL when the pack has none (it
+   was built without o2n_meshbuild.py --indexed-vs). Service thread. */
+static NvnShader *mesh_vsi(NvnShader *ms)
+{
+    if (!ms->vsi_state) {
+        uint64_t k = ms->key ^ O2N_PACK_MESH_VSI_XOR;
+        PackPart *part = NULL;
+        pack_open();
+        NvnShader *s = pack_find(k, &part) ? load_shader(k) : NULL;
+        if (s && s->dk_stage != DkStage_Vertex) {
+            s = NULL;
+        }
+        ms->vsi = s;
+        ms->vsi_state = s ? 1 : 2;
+        if (s && !g_mesh_vsi_found++) {
+            O2N_INFO("NVN: mesh shader %016lx draws indexed, with vertex shader %016lx "
+                     "(gpu_mesh_indexed)",
+                     (unsigned long)ms->key, (unsigned long)k);
+        } else if (!s && !g_mesh_vsi_missing++) {
+            O2N_INFO("NVN: mesh shader %016lx has no indexed pass-through vertex shader %016lx in "
+                     "the pack (o2n_meshbuild.py --indexed-vs): its draws stay unindexed "
+                     "(gpu_mesh_indexed; later ones are counted)",
+                     (unsigned long)ms->key, (unsigned long)k);
+        }
+    }
+    return ms->vsi_state == 1 ? (NvnShader *)ms->vsi : NULL;
+}
+
 static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
 {
     NvnReplayState *rs = &q->rs;
@@ -9633,6 +9684,14 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     NvnShader *ps = rs->gover[DkStage_Fragment]
                         ? NULL
                         : mesh_stage_shader(rs->gprog[DkStage_Fragment], DkStage_Fragment);
+    NvnShader *vsi = g_mesh_indexed && p->mi.verts == 3 ? mesh_vsi(ms) : NULL;
+    if (vsi && vsi->scratch <= q->scratch) {
+        vs = vsi;
+    } else {
+        vsi = NULL;
+    }
+    /* gpu_mesh_task_args: the task shader writes the mesh arguments. */
+    const bool targs = ts && g_mesh_task_args;
     if (ms->scratch > q->scratch || vs->scratch > q->scratch || (ps && ps->scratch > q->scratch) ||
         (ts && ts->scratch > q->scratch)) {
         mesh_skip(q, p, "it needs more shader scratch than the queue has");
@@ -9701,6 +9760,17 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         uint32_t w[15] = {gpu_n ? 0u : r->first + done, pv, cap, n};
         w[13] = tpw;
         w[14] = nt;
+        /* gpu_mesh_indexed: unused triangles as ones of no area (o2n_mesh.py). */
+        w[7] = vsi ? 1u : 0u;
+        if (targs) {
+            /* What the task shader writes over (o2n_mesh.py wrap_task). A
+               pack built before it leaves them: one mesh workgroup that takes
+               no task's workgroup, and a draw of none. */
+            w[3] = 0u;
+            w[4] = w[5] = w[6] = 1u;
+            w[8] = 0u;
+            w[9] = 1u;
+        }
         DkGpuAddr par = mesh_params(cb, w, 15);
         uint32_t vsz = (n * vper + 0xFFu) & ~0xFFu;
         /* The outputs and the task shader's payloads and map are one piece
@@ -9738,6 +9808,13 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             uint32_t tw[16] = {r->ind ? 0u : r->first + done, 0, nt, tn};
             tw[14] = cap;
             tw[15] = tpw;
+            if (targs) {
+                /* The wrapper's switch, and the workgroups dispatched it
+                   counts its finished ones against (meshfix writes word 4 of
+                   an indirect draw's). */
+                tw[1] = 1u;
+                tw[4] = r->ind ? 0u : tn;
+            }
             DkGpuAddr tpar = mesh_params(cb, tw, 16);
             if (!tpar) {
                 mesh_skip(q, p, "no room for its task's parameters");
@@ -9792,24 +9869,44 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &btp, 1);
             dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_VTX, &bpay, 1);
             dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_IDX, &bmap, 1);
+            if (targs) {
+                DkBufExtents bta = {par, MESH_PAR};
+                dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_TARGS, &bta, 1);
+            }
             if (r->ind) {
                 dkCmdBufDispatchComputeIndirect(cb, tpar + 16);
             } else {
                 dkCmdBufDispatchCompute(cb, tn, 1, 1);
             }
-            /* meshfix reads what the tasks reserved from a shader, not
-               through the command front end: the tasks only have to be done
-               (deko3d's primitives barrier, a wait for idle that also waits
-               for compute work) and the shader caches invalidated. Up to
-               EVT127 a full barrier with an L2 invalidation, about 100 a
-               frame (EVT127: 5.5 ms a frame in the task steps). */
-            dkCmdBufBarrier(cb, DkBarrier_Primitives, DkInvalidateFlags_Shader);
-            tt_mark(cb, td, 1);
-            /* The mesh workgroups the tasks reserved {count, 0} to the mesh
-               dispatch and the draw. */
-            meshfix_run(cb, tpar + 48, par);
-            tt_mark(cb, td, 2);
-            g_mesh_tasks += r->ind ? 0u : tn;
+            if (targs) {
+                /* The tasks wrote the mesh dispatch's and draw's arguments:
+                   the full barrier meshfix_run ends with, as the command
+                   front end reads them. */
+                dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+                tt_mark(cb, td, 1);
+                tt_mark(cb, td, 2);
+                g_mesh_tasks += r->ind ? 0u : tn;
+                if (!g_mesh_targs_draws++) {
+                    O2N_INFO("NVN: task-fed mesh draws take their mesh arguments from the task "
+                             "shader, without meshfix (gpu_mesh_task_args), from present %lu on",
+                             (unsigned long)g_presents_seen);
+                }
+            } else {
+                /* meshfix reads what the tasks reserved from a shader, not
+                   through the command front end: the tasks only have to be
+                   done (deko3d's primitives barrier, a wait for idle that
+                   also waits for compute work) and the shader caches
+                   invalidated. Up to EVT127 a full barrier with an L2
+                   invalidation, about 100 a frame (EVT127: 5.5 ms a frame in
+                   the task steps). */
+                dkCmdBufBarrier(cb, DkBarrier_Primitives, DkInvalidateFlags_Shader);
+                tt_mark(cb, td, 1);
+                /* The mesh workgroups the tasks reserved {count, 0} to the
+                   mesh dispatch and the draw. */
+                meshfix_run(cb, tpar + 48, par);
+                tt_mark(cb, td, 2);
+                g_mesh_tasks += r->ind ? 0u : tn;
+            }
         } else if (r->ind) {
             /* The game's record {workgroups, first} to the arguments. */
             meshfix_run(cb, r->ind, par);
@@ -9870,7 +9967,19 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         /* Only the draw follows the game's condition: the steps before it
            are the runtime's (their compute runs whatever it says). */
         bool rc = rc_begin(q);
-        if (gpu_n) {
+        if (vsi) {
+            /* gpu_mesh_indexed: the index words as the index buffer (each
+               the workgroup's base plus its vertex); an indirect draw's
+               arguments {count, 1, 0, 0} and word 12, 0: the vertex offset
+               and first instance. The game's indexed draws bind theirs. */
+            dkCmdBufBindIdxBuffer(cb, DkIdxFormat_Uint32, bidx.addr);
+            if (gpu_n) {
+                dkCmdBufDrawIndexedIndirect(cb, prim, par + 32);
+            } else {
+                dkCmdBufDrawIndexed(cb, prim, n * pv, 1, 0, 0, 0);
+            }
+            g_mesh_idx_draws++;
+        } else if (gpu_n) {
             dkCmdBufDrawIndirect(cb, prim, par + 32);
         } else {
             dkCmdBufDraw(cb, prim, n * pv, 1, 0, 0);
@@ -9925,6 +10034,12 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                  r->ind ? "indirect, record at" : "workgroups",
                  (unsigned long)(r->ind ? r->ind : r->count), mv, nw, (unsigned)p->mi.max_p,
                  (unsigned)p->mi.verts, cap);
+        if (g_mesh_indexed || g_mesh_task_args) {
+            O2N_INFO("NVN: mesh draws so far: %lu batches indexed (%lu mesh shaders with an "
+                     "indexed vertex shader, %lu without), %lu task batches without meshfix",
+                     (unsigned long)g_mesh_idx_draws, (unsigned long)g_mesh_vsi_found,
+                     (unsigned long)g_mesh_vsi_missing, (unsigned long)g_mesh_targs_draws);
+        }
     }
 }
 

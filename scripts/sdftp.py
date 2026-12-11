@@ -531,6 +531,18 @@ def read_trails(path):
     return v
 
 
+def read_on_off(path, key):
+    """The profile's '<key> = on|off' value, or None."""
+    lines = read_key_lines(path, key)
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: %s must be on or off" % (at, key))
+    return v
+
+
 def read_number(path, key, hi):
     """The profile's '<key> = <n>' value (0..hi), or None."""
     lines = read_key_lines(path, key)
@@ -1306,6 +1318,13 @@ def ini_text(profile):
                            "MiB held for maps that find no memory, 0 for none")):
         v = read_number(profile, key, hi)
         if v is not None:
+            info += "# %s (o2n/config.h).\n" % note
+            info += "%s = %s\n" % (key, v)
+            print("game.ini: %s = %s" % (key, v))
+    for key, note in (("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
+                      ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows")):
+        v = read_on_off(profile, key)
+        if v:
             info += "# %s (o2n/config.h).\n" % note
             info += "%s = %s\n" % (key, v)
             print("game.ini: %s = %s" % (key, v))

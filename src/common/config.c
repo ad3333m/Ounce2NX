@@ -1183,6 +1183,19 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->pool_share_bad_line) {
                 gi->pool_share_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_mesh_task_args") == 0 ||
+                   strcmp(key, "gpu_mesh_indexed") == 0) {
+            static const char *const k_mo[] = {"off", "on"};
+            int i2 = lookup(val, k_mo, 2);
+            if (i2 < 0) {
+                if (!gi->mesh_bad_line) {
+                    gi->mesh_bad_line = lineno;
+                }
+            } else if (strcmp(key, "gpu_mesh_indexed") == 0) {
+                gi->mesh_indexed = (uint32_t)i2;
+            } else {
+                gi->mesh_task_args = (uint32_t)i2;
+            }
         } else if (strcmp(key, "memory_reserve_mib") == 0) {
             if (parse_u64(val, &u) && u <= 256) {
                 gi->reserve_mib = (uint32_t)u;

@@ -251,6 +251,9 @@ void o2n_nvn_set_pool_share(uint32_t kib);
    bytes taken), gives it back in parts when a map found no memory
    (o2n_nvn_reserve_give: returns the bytes given back); held: bytes held now. */
 void o2n_nvn_set_reserve(uint32_t mib);
+/* gpu_mesh_task_args, gpu_mesh_indexed (o2n/config.h). Boot, before the game. */
+void o2n_nvn_set_mesh_task_args(bool on);
+void o2n_nvn_set_mesh_indexed(bool on);
 uint64_t o2n_nvn_reserve_take(uint64_t free_now, uint64_t floor);
 uint64_t o2n_nvn_reserve_give(uint64_t bytes);
 uint64_t o2n_nvn_reserve_held(void);

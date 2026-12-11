@@ -8926,6 +8926,14 @@ void o2n_nvn_set_mesh_indexed(bool on)
     g_mesh_indexed = on;
 }
 
+/* gpu_mesh_cull (o2n/config.h, EVT153): mesh_cull after each mesh dispatch. */
+static bool g_mesh_cull;
+
+void o2n_nvn_set_mesh_cull(bool on)
+{
+    g_mesh_cull = on;
+}
+
 static DkShader g_meshfix;
 static uint8_t g_meshfix_state; /* 0 not made yet, 1 ready, 2 failed */
 static uint64_t g_pass_first; /* the pass summaries' start (below, pass_frame) */
@@ -9653,6 +9661,161 @@ static void meshfix_run(DkCmdBuf cb, DkGpuAddr rec, DkGpuAddr par)
     dkCmdBufBindStorageBuffers(cb, DkStage_Compute, 0, b, 2);
     dkCmdBufDispatchCompute(cb, 1, 1, 1);
     dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+}
+
+/* gpu_mesh_cull (EVT153): shaders/meshcull_csh.glsl after a mesh shader's
+   workgroups, before its draw. EVT152's NaN hunt found the dotted lines
+   that Zelda's bloom turns into white streaks in the colour pass, all
+   pointing at the screen's centre, written by the draw of a task-fed mesh
+   shader (bc9d26e29a45e6b6, ground cover): triangles with a vertex the
+   Switch 1 puts at the centre, a position of all zeros (a vertex the
+   workgroup did not write: its stage memory starts zeroed) or not finite.
+   The shader drops them, and counts what it checked and dropped for each
+   mesh shader (MCULL_KEYS slots, the last one for all others), in memory
+   the CPU reads without caches; fp_window_log logs the counts. */
+#include "meshcull_csh_dksh.h"
+
+#define MCULL_KEYS 64u
+static DkShader g_mcull;
+static uint8_t g_mcull_state; /* 0 not made yet, 1 ready, 2 failed */
+static DkMemBlock g_mcull_mb;
+static volatile uint32_t *g_mcull_cnt;
+static uint64_t g_mcull_key[MCULL_KEYS];
+static uint32_t g_mcull_keys;
+static uint64_t g_mcull_batches, g_mcull_unknown;
+static uint32_t g_mcull_last[MCULL_KEYS][3];
+static DkGpuAddr mesh_params(DkCmdBuf cb, const uint32_t *w, uint32_t n);
+
+static bool mcull_ready(void)
+{
+    if (g_mcull_state) {
+        return g_mcull_state == 1;
+    }
+    g_mcull_state = 2;
+    uint32_t h[4] = {0};
+    if (meshcull_csh_dksh_size >= sizeof(h)) {
+        memcpy(h, meshcull_csh_dksh, sizeof(h));
+    }
+    DkMemBlock mb;
+    uint32_t off;
+    if (h[0] != 0x48534B44u || (uint64_t)h[2] + h[3] > meshcull_csh_dksh_size || !h[3] ||
+        !code_alloc(h[3], &mb, &off)) {
+        O2N_ERR("NVN: the mesh primitive check shader could not be made: no gpu_mesh_cull");
+        return false;
+    }
+    memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, meshcull_csh_dksh + h[2], h[3]);
+    DkShaderMaker sm;
+    dkShaderMakerDefaults(&sm, mb, off);
+    sm.control = meshcull_csh_dksh;
+    dkShaderInitialize(&g_mcull, &sm);
+    if (!dkShaderIsValid(&g_mcull)) {
+        O2N_ERR("NVN: the mesh primitive check shader is not valid: no gpu_mesh_cull");
+        return false;
+    }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, 0x1000);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+    g_mcull_mb = memblock_create(&mm);
+    if (!g_mcull_mb) {
+        O2N_ERR("NVN: no memory block for the mesh primitive check's counters: no "
+                "gpu_mesh_cull");
+        return false;
+    }
+    g_mcull_cnt = (volatile uint32_t *)dkMemBlockGetCpuAddr(g_mcull_mb);
+    memset((void *)g_mcull_cnt, 0, MCULL_KEYS * 16u);
+    g_mcull_state = 1;
+    O2N_INFO("NVN: gpu_mesh_cull: each mesh draw's primitives with a vertex at an all-zero or "
+             "not finite position are dropped before the draw (counts in the frame pacing lines)");
+    return true;
+}
+
+/* The counters' slot of mesh shader key. */
+static uint32_t mcull_slot(uint64_t key)
+{
+    for (uint32_t i = 0; i < g_mcull_keys; i++) {
+        if (g_mcull_key[i] == key) {
+            return i;
+        }
+    }
+    if (g_mcull_keys < MCULL_KEYS - 1u) {
+        g_mcull_key[g_mcull_keys] = key;
+        return g_mcull_keys++;
+    }
+    return MCULL_KEYS - 1u;
+}
+
+/* After mesh shader ms's dispatch (its outputs at vtx and idx, the
+   dispatch's workgroups at par + 16 when gpu_n, else n) and the barrier
+   after it: the check, and a barrier for the draw. */
+static void mesh_cull(DkCmdBuf cb, const NvnProgHost *p, const NvnShader *ms, DkGpuAddr par,
+                      bool gpu_n, uint32_t n, DkBufExtents vtx, DkBufExtents idx, bool indexed)
+{
+    const NvnMeshInfo *mi = &p->mi;
+    if (!mi->sph_words || mi->sph_words != mi->words || !mi->pos_all ||
+        mi->pos_word + 4u > mi->words) {
+        /* Its position's words are not known (the code was given back
+           before its program was set) or not all four there. */
+        if (!g_mcull_unknown++) {
+            O2N_INFO("NVN: gpu_mesh_cull: mesh shader %016lx is not checked: its header %s "
+                     "(%u words a vertex in the pack)",
+                     (unsigned long)ms->key,
+                     !mi->sph_words ? "was not read" : "does not give all four position words",
+                     mi->words);
+        }
+        return;
+    }
+    if (!mcull_ready()) {
+        return;
+    }
+    const uint32_t w[7] = {mi->max_v, mi->words, mi->pos_word, mi->max_p, mi->verts,
+                           indexed ? 0u : 0xFFFFFFFFu, mcull_slot(ms->key)};
+    DkGpuAddr cp = mesh_params(cb, w, 7);
+    if (!cp) {
+        return;
+    }
+    const DkShader *s = &g_mcull;
+    dkCmdBufBindShaders(cb, DkStageFlag_Compute, &s, 1);
+    DkBufExtents b[4] = {{cp, MESH_PAR}, vtx, idx,
+                         {dkMemBlockGetGpuAddr(g_mcull_mb), MCULL_KEYS * 16u}};
+    dkCmdBufBindStorageBuffers(cb, DkStage_Compute, 0, b, 4);
+    if (gpu_n) {
+        dkCmdBufDispatchComputeIndirect(cb, par + 16);
+    } else {
+        dkCmdBufDispatchCompute(cb, n, 1, 1);
+    }
+    dkCmdBufBarrier(cb, DkBarrier_Primitives, DkInvalidateFlags_Shader);
+    g_mcull_batches++;
+}
+
+/* The counts since the last call, for the mesh shaders that dropped
+   primitives (fp_window_log). */
+static void mcull_log(void)
+{
+    if (g_mcull_state != 1) {
+        return;
+    }
+    uint64_t seen = 0, zero = 0, nf = 0;
+    uint32_t lines = 0;
+    for (uint32_t i = 0; i < MCULL_KEYS; i++) {
+        uint32_t c[3] = {g_mcull_cnt[i * 4u], g_mcull_cnt[i * 4u + 1u], g_mcull_cnt[i * 4u + 2u]};
+        uint32_t d[3] = {c[0] - g_mcull_last[i][0], c[1] - g_mcull_last[i][1],
+                         c[2] - g_mcull_last[i][2]};
+        memcpy(g_mcull_last[i], c, sizeof(c));
+        seen += d[0];
+        zero += d[1];
+        nf += d[2];
+        if ((d[1] || d[2]) && lines++ < 6) {
+            O2N_INFO("frame pacing: gpu_mesh_cull: mesh shader %016lx%s: %u of %u primitives "
+                     "dropped (%u with an all-zero vertex, %u with one not finite)",
+                     (unsigned long)(i < g_mcull_keys ? g_mcull_key[i] : 0),
+                     i < g_mcull_keys ? "" : " and others", d[1] + d[2], d[0], d[1], d[2]);
+        }
+    }
+    O2N_INFO("frame pacing: gpu_mesh_cull: %lu of %lu primitives dropped (%lu all-zero, %lu not "
+             "finite) in %lu checked batches, %u mesh shaders seen",
+             (unsigned long)(zero + nf), (unsigned long)seen, (unsigned long)zero,
+             (unsigned long)nf, (unsigned long)g_mcull_batches, g_mcull_keys);
+    g_mcull_batches = 0;
 }
 
 /* size bytes of q's mesh ring (256-byte aligned). When the ring comes round,
@@ -10720,6 +10883,9 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             if (td < TT_SLOTS) {
                 g_tt_d[td].copy = 1;
             }
+        }
+        if (g_mesh_cull) {
+            mesh_cull(cb, p, ms, par, gpu_n, n, bvtx, bidx, vsi != NULL);
         }
         tt_mark(cb, td, 4);
         /* Its primitives: the pass-through vertex shader and the pixel
@@ -22063,6 +22229,7 @@ static void fp_window_log(void)
              (unsigned long)(avg / 10), (unsigned long)(avg % 10), (unsigned long)h[0],
              (unsigned long)h[1], (unsigned long)h[2], (unsigned long)h[3], (unsigned long)h[4],
              (unsigned long)h[5], (unsigned long)h[6]);
+    mcull_log();
     if (g_vpw.frames) {
         O2N_INFO("frame pacing: scene size (each frame's viewport with the most draws on render "
                  "targets with colour and depth, at least 320 wide) in %u frames: smallest %ux%u, largest %ux%u, last %ux%u",

@@ -45,6 +45,7 @@ int main(int argc, char **argv)
     O2nGameInfo *gi = load(dir, "title_id = 0x01003b3f305ea000\n");
     CHECK(!gi->trails_off && !gi->backoff_ms && !gi->headroom_set && !gi->small_headroom_set);
     CHECK(!gi->pool_share_kib && !gi->reserve_mib && !gi->mesh_task_args && !gi->mesh_indexed);
+    CHECK(!gi->mesh_cull);
     CHECK(!gi->trails_bad_line && !gi->backoff_bad_line && !gi->headroom_bad_line);
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_OFF && !gi->compute_wait_bad_line);
@@ -106,7 +107,9 @@ int main(int argc, char **argv)
                    "gpu_pool_share_kib = 512\n"
                    "memory_reserve_mib = 64\n"
                    "gpu_mesh_task_args = on\n"
-                   "gpu_mesh_indexed = on\n");
+                   "gpu_mesh_indexed = on\n"
+                   "gpu_mesh_cull = on\n");
+    CHECK(gi->mesh_cull == 1);
     CHECK(gi->trails_off == 1);
     CHECK(gi->backoff_ms == 2000);
     CHECK(gi->headroom_set && gi->headroom_mib == 96);
@@ -132,6 +135,11 @@ int main(int argc, char **argv)
 
     gi = load(dir, "gpu_trails = mesh\n");
     CHECK(gi->trails_off == 2 && !gi->trails_bad_line);
+    free(gi);
+
+    gi = load(dir, "gpu_mesh_cull = on\n"
+                   "gpu_mesh_cull = drop\n"); /* line 2 */
+    CHECK(gi->mesh_cull == 1 && gi->mesh_bad_line == 2);
     free(gi);
 
     /* Bad lines: the first one of each key is kept, the value left alone. */

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT152, version `0.1.102-evt152`.
+commits are named after it. The latest is EVT153, version `0.1.103-evt153`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -342,6 +342,10 @@ commits are named after it. The latest is EVT152, version `0.1.102-evt152`.
     shader about once a vertex instead of once an index. It needs a pack
     built with `o2n_meshbuild.py --indexed-vs`; all 492 of Zelda's mesh
     shaders get one. Without it, draws stay unindexed.
+  - `gpu_mesh_cull = on` (EVT153) runs a small runtime shader after each
+    mesh dispatch. It drops primitives with a vertex at an all-zero or not
+    finite position before the draw, and the frame pacing lines count them
+    for each mesh shader. It needs no new pack.
 - EVT136: the program and texture tables grow in the GPU arena. In EVT135
   the runtime heap (80 MiB) was full in gameplay, a new program block
   failed, and the game crashed. The frame pacing summary now shows what
@@ -623,6 +627,24 @@ commits are named after it. The latest is EVT152, version `0.1.102-evt152`.
   now follows every queue 1 pass into a texture of the first target's
   size and format, and keeps the texture of the colour pass of the same
   number.
+- EVT152 found the draw. In the second hunt all 8 followed pixels turned
+  NaN at the same draw of the colour pass: a mesh draw with a task shader
+  (task 47f9b384, mesh bc9d26e2, pixel shader c56d9581). The mesh shader
+  is procedural ground cover, with four threads an item.
+  - All the dotted lines point at the screen's centre: the hunt's pixels
+    lie on lines through 284,160 of the 569x320 target.
+  - A vertex the Switch 1 puts at the centre has an all-zero position (a
+    vertex the workgroup did not write: its stage memory starts zeroed)
+    or one that is not finite. A triangle with one such vertex draws as a
+    sliver from the centre to the other two, too thin to fill most
+    pixels: a dotted line. Its colour comes from zero or NaN inputs.
+  - About 54 to 62 ms a frame, no stall.
+
+  EVT153 adds `gpu_mesh_cull` (on for Zelda). After each mesh dispatch a
+  small runtime shader drops the primitives with such a vertex before the
+  draw. The frame pacing lines count what it dropped for each mesh
+  shader, so the next log shows which shaders make them and whether the
+  vertices are unwritten or not finite. The hunt stays on the D-pad.
 
 ### Stage prints
 

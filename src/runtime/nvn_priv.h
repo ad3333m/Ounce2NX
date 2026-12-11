@@ -610,11 +610,16 @@ typedef struct {
    same): mesh_i the mesh stage's index + 1 (0: none), task_i the task
    stage's; its most vertices and primitives a workgroup, vertices a
    primitive, and words a vertex (the header's enabled outputs); the task
-   shader's payload bytes and threads (control +0x5a, +0x58). */
+   shader's payload bytes and threads (control +0x5a, +0x58). From the mesh
+   shader's hardware header when its code was there (gpu_mesh_cull): the
+   components it outputs a vertex (sph_words, 0 unknown), the position's
+   first word (1 after a point size) and whether all four of the position's
+   components are among them (pos_all). */
 typedef struct {
     uint8_t mesh_i, task_i, verts, words;
     uint16_t max_v, max_p;
     uint16_t t_payload, t_threads;
+    uint8_t sph_words, pos_word, pos_all, pad;
 } NvnMeshInfo;
 
 typedef struct {

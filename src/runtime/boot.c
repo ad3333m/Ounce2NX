@@ -1554,7 +1554,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->reserve_bad_line);
     }
     if (gi->mesh_bad_line) {
-        FAIL("%s line %u: gpu_mesh_task_args and gpu_mesh_indexed must be on or off",
+        FAIL("%s line %u: gpu_mesh_task_args, gpu_mesh_indexed and gpu_mesh_cull must be on or "
+             "off",
              O2N_GAME_INFO_NAME, gi->mesh_bad_line);
     }
     if (gi->cached_pools_bad_line) {
@@ -2294,6 +2295,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     o2n_nvn_set_mesh_task_args(gi->mesh_task_args != 0);
     o2n_nvn_set_mesh_indexed(gi->mesh_indexed != 0);
+    o2n_nvn_set_mesh_cull(gi->mesh_cull != 0);
+    if (gi->mesh_cull) {
+        O2N_INFO("%s: mesh draws drop their primitives with a vertex at an all-zero or not "
+                 "finite position (gpu_mesh_cull on)",
+                 O2N_GAME_INFO_NAME);
+    }
     if (gi->mesh_task_args || gi->mesh_indexed) {
         O2N_INFO("%s: mesh draws: gpu_mesh_task_args %s (task shaders write the mesh "
                  "arguments), gpu_mesh_indexed %s (indexed where the pack has the vertex shader)",

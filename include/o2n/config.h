@@ -611,10 +611,16 @@ typedef struct {
        nothing). gpu_mesh_indexed = on|off (off): mesh shaders of 3 vertices
        a primitive draw their index words as an index buffer, when the pack
        has their indexed vertex shader (o2n_meshbuild.py --indexed-vs; others
-       stay unindexed). An invalid line sets mesh_bad_line; the boot
-       refuses. */
+       stay unindexed). gpu_mesh_cull = on|off (off, EVT153): after each
+       mesh dispatch a runtime shader drops the primitives with a vertex at
+       an all-zero or not finite position (a vertex the workgroup did not
+       write), which the Switch 1 draws as slivers from the screen's centre
+       (Zelda: the dotted lines its bloom turns into white streaks), and
+       counts them for each mesh shader. An invalid line sets
+       mesh_bad_line; the boot refuses. */
     uint32_t mesh_task_args;
     uint32_t mesh_indexed;
+    uint32_t mesh_cull;
     uint32_t mesh_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU

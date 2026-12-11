@@ -1378,7 +1378,9 @@ def ini_text(profile):
             info += "%s = %s\n" % (key, v)
             print("game.ini: %s = %s" % (key, v))
     for key, note in (("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
-                      ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows")):
+                      ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows"),
+                      ("gpu_mesh_cull", "Whether mesh primitives with a vertex at a zero or "
+                                        "not finite position are dropped")):
         v = read_on_off(profile, key)
         if v:
             info += "# %s (o2n/config.h).\n" % note

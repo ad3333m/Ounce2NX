@@ -46,6 +46,7 @@ int main(int argc, char **argv)
     CHECK(!gi->trails_off && !gi->backoff_ms && !gi->headroom_set && !gi->small_headroom_set);
     CHECK(!gi->pool_share_kib && !gi->reserve_mib && !gi->mesh_task_args && !gi->mesh_indexed);
     CHECK(!gi->mesh_cull);
+    CHECK(!gi->buffer_headroom_mib && !gi->buffer_headroom_bad_line);
     CHECK(!gi->trails_bad_line && !gi->backoff_bad_line && !gi->headroom_bad_line);
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_OFF && !gi->compute_wait_bad_line);
@@ -140,6 +141,20 @@ int main(int argc, char **argv)
     gi = load(dir, "gpu_mesh_cull = on\n"
                    "gpu_mesh_cull = drop\n"); /* line 2 */
     CHECK(gi->mesh_cull == 1 && gi->mesh_bad_line == 2);
+    free(gi);
+
+    gi = load(dir, "gpu_map_buffer_headroom_mib = 32\n");
+    CHECK(gi->buffer_headroom_mib == 32 && !gi->buffer_headroom_bad_line);
+    CHECK(!gi->headroom_set && !gi->small_headroom_set);
+    free(gi);
+    gi = load(dir, "gpu_map_buffer_headroom_mib = 1024\n"
+                   "gpu_map_buffer_headroom_mib = 0\n");
+    CHECK(gi->buffer_headroom_mib == 0 && !gi->buffer_headroom_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_map_buffer_headroom_mib = 16\n"
+                   "gpu_map_buffer_headroom_mib = 1025\n"  /* line 2 */
+                   "gpu_map_buffer_headroom_mib = lots\n"); /* line 3 */
+    CHECK(gi->buffer_headroom_mib == 16 && gi->buffer_headroom_bad_line == 2);
     free(gi);
 
     /* Bad lines: the first one of each key is kept, the value left alone. */

@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT158, version `0.1.108-evt158`.
+commits are named after it. The latest is EVT159, version `0.1.109-evt159`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -314,6 +314,10 @@ commits are named after it. The latest is EVT158, version `0.1.108-evt158`.
   - `gpu_map_headroom_mib` and `gpu_map_small_headroom_mib` set the memory
     left free when lazy memory is mapped for the GPU (128 MiB until now).
     In EVT127, 4 KiB maps were refused with 70 to 147 MiB free.
+  - `gpu_map_buffer_headroom_mib` (EVT159) gives a buffer whose 2 MiB
+    window finds no room a block over its own 256 KiB grains while that
+    many MiB stay free (256 blocks at most). Such a buffer read the
+    stand-in block before, and each query of it ran a reclaim pass.
   - The index of GPU memory blocks now grows past 4096 entries, instead of
     giving up for the rest of the run.
   - The shader translator can write byte stores to shared memory as two
@@ -758,6 +762,25 @@ commits are named after it. The latest is EVT158, version `0.1.108-evt158`.
   `memory_backoff_ms = 2000`. GPU maps then keep 64 MiB for the game
   (32 for maps of 1 MiB or less). A service reclaim pass that finds under
   1 MiB is not run again for 2 s, so the map is refused at once.
+- EVT158's result: the game ran out of memory entering the next scene
+  (crash at frame 2102, no print):
+  - GPU maps took the room between 64 and 128 MiB free. That is the room
+    the game's packing needs for its store. In EVT157, packing went from
+    262 to 562 MiB while at least 80 MiB stayed free.
+  - In EVT158 it stopped at 145 MiB packed: 13 stages found no room for
+    the store, and the backoff turned packing off 25 times. Free memory
+    reached 0, the game's own maps failed, and five threads faulted on
+    lazy memory that could not be mapped.
+
+  EVT159 goes back to 128 MiB and no backoff. It adds a narrower fix as
+  a new switch, `gpu_map_buffer_headroom_mib = 64`:
+  - A buffer whose 2 MiB window finds no room gets a GPU block over its
+    own 256 KiB grains, while 64 MiB stay free. That is at most 256 such
+    blocks, shared by the small buffers around them.
+  - Its window then runs no reclaim pass. The block goes into the window
+    index, so later queries of that buffer need no service call.
+  - Pool 73's four buffers took 0.3 MiB in all. Their 2 MiB window would
+    have needed 2 MiB with 128 kept.
 
 ### Stage prints
 

@@ -255,6 +255,10 @@ void o2n_nvn_set_depth_equal(bool lequal);
    free when lazy memory is mapped for the GPU, for any map and for maps of
    1 MiB or less. Boot, before the game. */
 void o2n_nvn_set_map_headroom(uint32_t mib, uint32_t small_mib);
+/* gpu_map_buffer_headroom_mib (o2n/config.h): MiB left free when a buffer
+   whose window finds no room gets a block of its own, 0 for none. Boot,
+   before the game. */
+void o2n_nvn_set_buffer_headroom(uint32_t mib);
 /* gpu_pool_share_kib (o2n/config.h): the window of shared GPU blocks for
    small pools in KiB, 0 for none. Boot, before the game. */
 void o2n_nvn_set_pool_share(uint32_t kib);

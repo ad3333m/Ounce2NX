@@ -1208,6 +1208,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->headroom_bad_line) {
                 gi->headroom_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_map_buffer_headroom_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                gi->buffer_headroom_mib = (uint32_t)u;
+            } else if (!gi->buffer_headroom_bad_line) {
+                gi->buffer_headroom_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_pool_share_kib") == 0) {
             if (parse_u64(val, &u) &&
                 (u == 0 || (u >= 128 && u <= 4096 && (u & (u - 1)) == 0))) {

@@ -1545,6 +1545,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_map_headroom_mib and gpu_map_small_headroom_mib must be 0 to 1024",
              O2N_GAME_INFO_NAME, gi->headroom_bad_line);
     }
+    if (gi->buffer_headroom_bad_line) {
+        FAIL("%s line %u: gpu_map_buffer_headroom_mib must be 0 to 1024", O2N_GAME_INFO_NAME,
+             gi->buffer_headroom_bad_line);
+    }
     if (gi->pool_share_bad_line) {
         FAIL("%s line %u: gpu_pool_share_kib must be 0 or a power of two from 128 to 4096",
              O2N_GAME_INFO_NAME, gi->pool_share_bad_line);
@@ -2280,6 +2284,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      "maps of 1 MiB or less (gpu_map_headroom_mib, gpu_map_small_headroom_mib)",
                      O2N_GAME_INFO_NAME, big, small);
         }
+    }
+    o2n_nvn_set_buffer_headroom(gi->buffer_headroom_mib);
+    if (gi->buffer_headroom_mib) {
+        O2N_INFO("%s: a buffer whose 2 MiB window finds no room gets a GPU block over its "
+                 "256 KiB grains while %u MiB stay free, without a reclaim pass "
+                 "(gpu_map_buffer_headroom_mib)",
+                 O2N_GAME_INFO_NAME, gi->buffer_headroom_mib);
     }
     o2n_nvn_set_pool_share(gi->pool_share_kib);
     if (gi->pool_share_kib) {

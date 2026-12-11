@@ -2878,6 +2878,17 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
    game's heap grows slowly once loaded and the reclaim keeps giving zero
    pages back, so this is kept small. */
 #define GPU_MAP_HEADROOM (128ull << 20)
+/* gpu_map_buffer_headroom_mib (o2n/config.h): 0 for off. */
+static uint64_t g_map_buffer_headroom;
+/* Service thread, while range_gpu tries a buffer's window with buffer blocks
+   on: gpu_commit_room runs no reclaim pass before it refuses. */
+static bool g_commit_quick;
+
+void o2n_nvn_set_buffer_headroom(uint32_t mib)
+{
+    g_map_buffer_headroom = (uint64_t)mib << 20;
+}
+
 /* gpu_map_headroom_mib and gpu_map_small_headroom_mib (o2n/config.h): the
    headroom for any map and for maps of GPU_MAP_SMALL or less. EVT127, a run
    that did not run out: from frame 1524 at least 512 buffers read the
@@ -3492,8 +3503,18 @@ static void gb_status(void)
 
 /* Maps the lazy memory and the given-back memory in [addr, addr + size) for
    a GPU memory block, if the process has room for it (and the headroom) and
-   logs why not. */
+   logs why not. A buffer's own block (range_gpu) passes its headroom in
+   buf_room: no reclaim pass, and nothing logged here. */
+static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
+                                uint64_t buf_room);
+
 static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size)
+{
+    return gpu_commit_room(h, slot, addr, size, 0);
+}
+
+static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
+                                uint64_t buf_room)
 {
     bool lazy = o2n_commit_inside(&g_o2n_commit, addr);
     uint64_t gb = lazy ? 0 : gb_need(addr, size);
@@ -3516,12 +3537,13 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
     u64 used = 0, total = 0;
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-    uint64_t room = need <= GPU_MAP_SMALL ? g_map_small_headroom : g_map_headroom;
+    uint64_t room = buf_room ? buf_room
+                    : need <= GPU_MAP_SMALL ? g_map_small_headroom : g_map_headroom;
     /* The memory reserve (memory_reserve_mib) is kept for the game too: part
        of the headroom, given back first when the rest is short. */
     uint64_t held = o2n_nvn_reserve_held();
     room = room > held ? room - held : 0;
-    if (used + need + room > total) {
+    if (used + need + room > total && !buf_room && !g_commit_quick) {
         /* Zero pages of the game's heap first (o2n/reclaim.h); the map is
            refused if the pass finds too little, so it counts as failed. */
         if (o2n_reclaim_now(used + need + room - total + (32ull << 20), true)) {
@@ -3529,6 +3551,9 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
         }
     }
     if (used + need + room > total) {
+        if (buf_room) {
+            return k_fail;
+        }
         if (!h->warned) {
             h->warned = true;
             O2N_ERR("NVN: memory pool %u: no room to map 0x%lx bytes at pool offset 0x%lx for "
@@ -3825,8 +3850,20 @@ static void share_status(void)
 #define NVN_FINE 0x10000ull
 static uint64_t g_fine_bytes;
 static uint32_t g_fine_blocks;
+/* Buffer blocks (gpu_map_buffer_headroom_mib): made, their bytes, refused.
+   A block covers the 256 KiB grains of its buffer, so the small buffers
+   around it (pool 73 holds 5622) share it; at most BUF_BLOCKS_MAX are made,
+   each one a deko3d block and two entries of the raw address table. */
+#define NVN_BUF_GRAIN 0x40000ull
+#define BUF_BLOCKS_MAX 256u
+static uint64_t g_buf_bytes;
+static uint32_t g_buf_blocks, g_buf_refused;
 
-static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fine)
+/* buf_room: a buffer's own block (range_gpu) over the NVN_BUF_GRAIN grains
+   of [off, off + size) with that headroom, made when its window found no
+   room; 0 for a window (or with fine, a texture's own block). */
+static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fine,
+                            uint64_t buf_room)
 {
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
     if (!size) {
@@ -3858,7 +3895,7 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
         return NULL;
     }
-    if (!fine && g_share_win) {
+    if (!fine && !buf_room && g_share_win) {
         NvnRange *se = share_range(slot, h);
         if (se) {
             return se;
@@ -3873,6 +3910,11 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
            windows. */
         lo = off & ~(NVN_FINE - 1);
         hi = (off + size + NVN_FINE - 1) & ~(NVN_FINE - 1);
+    } else if (buf_room) {
+        /* A buffer block: in the window index where its windows have none
+           (or a smaller one), and in the raw address table, as a window. */
+        lo = off & ~(NVN_BUF_GRAIN - 1);
+        hi = (off + size + NVN_BUF_GRAIN - 1) & ~(NVN_BUF_GRAIN - 1);
     }
     if (hi > h->size) {
         hi = h->size;
@@ -3883,7 +3925,10 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     }
     uint64_t addr = (uint64_t)(uintptr_t)h->cpu + lo;
     uint64_t t0 = armGetSystemTick();
-    if (gpu_commit(h, slot, addr, hi - lo) != 0) {
+    if (gpu_commit_room(h, slot, addr, hi - lo, buf_room) != 0) {
+        if (buf_room) {
+            g_buf_refused++;
+        }
         return NULL;
     }
     DkMemBlockMaker mm;
@@ -3958,6 +4003,19 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     g_blk_ticks += armGetSystemTick() - t0;
     h->range_bytes += hi - lo;
     g_nvn.pool_bytes += hi - lo;
+    if (buf_room) {
+        g_buf_blocks++;
+        g_buf_bytes += hi - lo;
+        if (g_buf_blocks <= 8 || !(g_buf_blocks & (g_buf_blocks - 1))) {
+            O2N_INFO("NVN: memory pool %u: buffer block %u over pool offsets 0x%lx..0x%lx (its "
+                     "window had no room); %lu KiB in buffer blocks, %lu MiB of lazy memory "
+                     "mapped (gpu_map_buffer_headroom_mib)",
+                     slot, g_buf_blocks, (unsigned long)lo, (unsigned long)hi,
+                     (unsigned long)(g_buf_bytes >> 10),
+                     (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
+        }
+        return e;
+    }
     if (h->nranges <= 4 || !(h->nranges & (h->nranges - 1))) {
         O2N_INFO("NVN: memory pool %u: GPU block %u over pool offsets 0x%lx..0x%lx%s; %lu of "
                  "%lu MiB of this pool mapped, %lu MiB of lazy memory mapped",
@@ -3971,7 +4029,7 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
 
 static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
 {
-    return range_make(slot, off, size, false);
+    return range_make(slot, off, size, false, 0);
 }
 
 /* A texture's block: its own over its chunks in a pool of lazy or the game's
@@ -3988,7 +4046,7 @@ static NvnRange *range_get_tex(uint32_t slot, uint64_t off, uint64_t size)
                 !(h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_COMPRESSIBLE | NVN_POOL_VIRTUAL |
                               NVN_POOL_PHYSICAL | NVN_POOL_CPU_NO_ACCESS)) &&
                 o2n_commit_inside(&g_o2n_commit, (uint64_t)(uintptr_t)h->cpu);
-    return range_make(slot, off, size, fine);
+    return range_make(slot, off, size, fine, 0);
 }
 
 /* GPU ranges that went, the newest last: blocks that went with their
@@ -4740,12 +4798,25 @@ static bool tex_kept_in_pool(uint32_t slot, void *arg)
 /* GPU address of [off, off + size) in pool `slot`: the whole-pool block if
    there is one, else a partial block. 0 on failure. data: for a shader code
    pool, a partial block instead of the address that names its shaders
-   (nvn_priv.h NVN_SHADER_POOL_GPU). */
-static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
+   (nvn_priv.h NVN_SHADER_POOL_GPU). buf: a buffer's range, which gets a
+   block of its own when its window finds no room and buffer blocks are on
+   (gpu_map_buffer_headroom_mib).
+   EVT157: 4 buffers of pool 73 (offsets 0x57b4200..0x57ec600, 0x4e000 bytes
+   in all) read the stand-in block for the rest of the run because their
+   2 MiB window was refused at 108 MiB free (128 kept), the black
+   rectangles of EVT140/146/150/157; and every query of a range without
+   memory ran a reclaim pass first, 57 ms a frame of the service's time
+   ("pool range"). EVT158 kept 64 MiB instead: the GPU then took the room
+   the game's packing needed for its store, packing stopped ("the store
+   refused room"), and the game ran out at the next scene. With buffer
+   blocks a buffer's window runs no reclaim pass (the supervisor's go on);
+   its own block is refused while the headroom is short. */
+static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data, bool buf)
 {
     if (!slot || slot > NVN_MAX_POOLS) {
         return 0;
     }
+    buf = buf && g_map_buffer_headroom;
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
     if ((h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL)) && h->state == 0) {
         pool_block(slot, false); /* a virtual pool's range */
@@ -4756,7 +4827,18 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
         }
         return off < h->size ? h->gpu + off : 0;
     }
+    g_commit_quick = buf;
     NvnRange *e = range_get(slot, off, size);
+    g_commit_quick = false;
+    if (!e && buf) {
+        if (g_buf_blocks < BUF_BLOCKS_MAX) {
+            e = range_make(slot, off, size, false, g_map_buffer_headroom);
+        } else {
+            ONCE("NVN: %u buffer blocks made, no more (gpu_map_buffer_headroom_mib); later "
+                 "buffers without room read the stand-in block",
+                 BUF_BLOCKS_MAX);
+        }
+    }
     return e ? e->gpu + (off - e->lo) : 0;
 }
 
@@ -25198,7 +25280,8 @@ static uint32_t service_call(NvnCall *c)
     }
     case NC_RANGE:
         c->a[3] = range_gpu((uint32_t)c->a[0], c->a[1], c->a[2],
-                            (c->a[4] & NVN_RANGE_DATA) != 0);
+                            (c->a[4] & NVN_RANGE_DATA) != 0,
+                            (c->a[4] & NVN_RANGE_STANDIN) != 0);
         if (!c->a[3] && (c->a[4] & NVN_RANGE_STANDIN)) {
             c->a[3] = standin_gpu((uint32_t)c->a[0], c->a[1], c->a[2]);
         }
@@ -25941,6 +26024,12 @@ void o2n_nvn_mem_status(bool final)
         return;
     }
     share_status();
+    if (g_map_buffer_headroom && (g_buf_blocks || g_buf_refused)) {
+        O2N_INFO("NVN: buffer blocks (gpu_map_buffer_headroom_mib %lu): %u made, %lu KiB; %u "
+                 "refused for the headroom (those read the stand-in block)",
+                 (unsigned long)(g_map_buffer_headroom >> 20), g_buf_blocks,
+                 (unsigned long)(g_buf_bytes >> 10), g_buf_refused);
+    }
     enum { MAXR = 8 };
     struct {
         uint64_t lo, hi, pages, zero;

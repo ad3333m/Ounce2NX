@@ -585,6 +585,15 @@ typedef struct {
     bool headroom_set;
     bool small_headroom_set;
     uint32_t headroom_bad_line;
+    /* gpu_map_buffer_headroom_mib = <MiB>, 0..1024: 0 (the default) leaves
+       a buffer whose 2 MiB window finds no room reading the stand-in block.
+       Otherwise it gets a GPU block over its 256 KiB grains while that many
+       MiB stay free (256 such blocks at most), and its window runs no
+       reclaim pass first (one ran at every query of such a buffer: EVT157,
+       57 ms a frame). An invalid line sets buffer_headroom_bad_line; the
+       boot refuses. */
+    uint32_t buffer_headroom_mib;
+    uint32_t buffer_headroom_bad_line;
     /* gpu_pool_share_kib = <KiB>: 0 (the default) gives every memory pool
        GPU memory blocks of its own. A power of two from 128 to 4096: a pool
        of 64 KiB or less in lazy memory gets its range in one block over the

@@ -1368,6 +1368,9 @@ def ini_text(profile):
                            "MiB left free for the game when lazy memory is mapped for the GPU"),
                           ("gpu_map_small_headroom_mib", 1024,
                            "The same for GPU maps of 1 MiB or less"),
+                          ("gpu_map_buffer_headroom_mib", 1024,
+                           "MiB left free when a buffer whose window finds no room gets a "
+                           "block of its own, 0 for none"),
                           ("gpu_pool_share_kib", 4096,
                            "Window of the GPU blocks small pools share, 0 for none"),
                           ("memory_reserve_mib", 256,

@@ -607,9 +607,22 @@ commits are named after it. The latest is EVT152, version `0.1.102-evt152`.
     into that target. The log names the draw, and its shaders, after
     which each pixel stopped being finite.
 
+- EVT151 ran two hunts. The pixels that are not finite are NaN (all bits
+  set), and they first show at the end of the colour pass: 54 in one
+  view, 26 in the other. The passes before it into the same texture have
+  none. hunt-1.bmp shows them as the dotted lines from Navi.
+  - Both hunt frames also had a large black area in the colour pass, where
+    draws under conditional rendering did not land (the blocks that still
+    flash), and the NaN dots lie inside it.
+  - The second frames found no pass into the first frame's texture: the
+    game takes turns between scene textures from frame to frame.
+
   EVT152 moves the trigger of the mosaic and the hunt to the D-pad's right
   and down, held together. In Zelda both sticks pressed in move Link and
-  the camera, and the hunt's second frame needs the same view.
+  the camera, and the hunt's second frame needs the same view. That frame
+  now follows every queue 1 pass into a texture of the first target's
+  size and format, and keeps the texture of the colour pass of the same
+  number.
 
 ### Stage prints
 
@@ -635,6 +648,7 @@ while the scene loaded.
 | EVT142 | <img src="docs/zelda-evt/evt142.jpg" width="320" alt="EVT142"> | Copy engine fences (EVT141): the rectangle is gone, about 50 ms a frame. Black edges on some frames, and Navi's white trails. |
 | EVT144 | <img src="docs/zelda-evt/evt144.jpg" width="320" alt="EVT144"> | Depth test less or equal instead of equal: black triangles and boxes over doorways and stairs. EVT145 goes back to equal. |
 | EVT150 | <img src="docs/zelda-evt/evt150.jpg" width="320" alt="EVT150"> | About 49 ms a frame. Rows of dark dots run from Navi to the screen's edge; the bloom turns them into the white trail on the left. |
+| EVT151 | <img src="docs/zelda-evt/evt151.jpg" width="320" alt="EVT151"> | A black band where draws under conditional rendering did not land; the NaN dots inside it still make the trails. |
 
 ### What it took
 

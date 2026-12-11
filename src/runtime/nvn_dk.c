@@ -19073,6 +19073,7 @@ typedef struct {
 typedef struct {
     uint16_t pass, draw;
     uint8_t op, cond, nkeys, pad;
+    uint32_t tex; /* the pass's target */
     uint64_t key[3];
 } HuntRow;
 static struct {
@@ -19084,6 +19085,7 @@ static struct {
     uint32_t k, ncap, used, skipped, sel, mode; /* mode: 1 not finite, 2 very bright */
     HuntCap cap[HUNT1_MAX];
     uint32_t tex, dkfmt, bpp, npix, rows, passes2, size2;
+    uint32_t tw, th, tfmt, cpass; /* tex's size and NVN format; frame 1's pass */
     uint16_t px[HUNT_PIX], py[HUNT_PIX];
     volatile uint32_t bmp_written; /* set by the file's done call (launcher main thread) */
 } g_hunt;
@@ -19260,6 +19262,18 @@ static void hunt_arm(uint64_t frame)
              g_hunt.k, (unsigned long)frame, HUNT_MIN_PIX);
 }
 
+/* Frame 2: a pass into a texture of the size and format of frame 1's
+   target. The game takes turns between scene textures: EVT151's second
+   frames had no pass into frame 1's own. */
+static bool hunt_match(const PassSum *p)
+{
+    if (!p->ncolor || !p->color[0].tex) {
+        return false;
+    }
+    const NvnTexHost *t = nvn_tex_host(p->color[0].tex);
+    return t && t->width == g_hunt.tw && t->height == g_hunt.th && t->format == g_hunt.tfmt;
+}
+
 /* Frame 2: one row, HUNT_PIX pixels of the target as they are before the
    pass's draw number draw (the draw is the next record), or at its end. */
 static void hunt_row(const PassSum *p, uint32_t pass, uint32_t draw, uint32_t op)
@@ -19277,6 +19291,7 @@ static void hunt_row(const PassSum *p, uint32_t pass, uint32_t draw, uint32_t op
     memset(r, 0, sizeof(*r));
     r->pass = (uint16_t)pass;
     r->draw = (uint16_t)draw;
+    r->tex = p->color[0].tex;
     r->op = op == OP_DRAW            ? 1
             : op == OP_DRAW_IDX      ? 2
             : op == OP_DRAW_INDIRECT ? 3
@@ -19312,7 +19327,7 @@ static void hunt_row(const PassSum *p, uint32_t pass, uint32_t draw, uint32_t op
 
 static void hunt_draw(uint32_t qi, const PassSum *p, uint32_t op)
 {
-    if (g_hunt.state == 4 && qi == 0 && p->ncolor && p->color[0].tex == g_hunt.tex) {
+    if (g_hunt.state == 4 && qi == 0 && hunt_match(p)) {
         hunt_row(p, g_pass_count, p->draws, op);
     }
 }
@@ -19324,7 +19339,7 @@ static void hunt_pass(uint32_t qi, const PassSum *p, uint32_t pass)
         return;
     }
     if (g_hunt.state == 4) {
-        if (p->ncolor && p->color[0].tex == g_hunt.tex) {
+        if (hunt_match(p)) {
             hunt_row(p, pass, HUNT_END, 0);
         }
         return;
@@ -19516,12 +19531,17 @@ static void hunt_scan1(uint64_t n)
     }
     g_hunt.npix = got;
     g_hunt.tex = c->tex;
+    const NvnTexHost *tt = nvn_tex_host(c->tex);
+    g_hunt.tw = tt ? tt->width : 0;
+    g_hunt.th = tt ? tt->height : 0;
+    g_hunt.tfmt = tt ? tt->format : 0;
+    g_hunt.cpass = c->pass;
     g_hunt.dkfmt = c->dkfmt;
     g_hunt.bpp = c->bpp;
     g_hunt.frame2 = n + HUNT_GAP;
     g_hunt.state = 3;
     O2N_INFO("NVN hunt %u: frame %lu follows the %s pixels of pass %u (tex %u) before each draw "
-             "into tex %u:%s",
+             "into textures of tex %u's size and format:%s",
              g_hunt.k, (unsigned long)g_hunt.frame2,
              g_hunt.mode == 1 ? "not finite" : "very bright", c->pass, c->tex, c->tex, list);
     /* The picture of the pass. */
@@ -19586,14 +19606,32 @@ static void hunt_scan2(void)
 {
     dkMemBlockFlushCpuCache(g_hunt.mem2, 0, g_hunt.size2);
     const uint8_t *b = (const uint8_t *)dkMemBlockGetCpuAddr(g_hunt.mem2);
-    O2N_INFO("NVN hunt %u: frame %lu: %u rows in %u passes into tex %u%s", g_hunt.k,
-             (unsigned long)g_hunt.frame2, g_hunt.rows, g_hunt.passes2, g_hunt.tex,
+    /* The texture this frame's pass of frame 1's number drew into, else the
+       first row's; only its rows count. */
+    uint32_t tex = g_hunt.rows ? g_hunt_rows[0].tex : 0, nt = 0;
+    for (uint32_t r = 0; r < g_hunt.rows; r++) {
+        if (g_hunt_rows[r].pass == g_hunt.cpass) {
+            tex = g_hunt_rows[r].tex;
+            break;
+        }
+    }
+    static uint16_t idx[HUNT_ROWS];
+    for (uint32_t r = 0; r < g_hunt.rows; r++) {
+        if (g_hunt_rows[r].tex == tex) {
+            idx[nt++] = (uint16_t)r;
+        }
+    }
+    O2N_INFO("NVN hunt %u: frame %lu: %u rows in %u passes into textures of tex %u's size and "
+             "format; %u of them into tex %u (pass %u's target in this frame)%s",
+             g_hunt.k, (unsigned long)g_hunt.frame2, g_hunt.rows, g_hunt.passes2, g_hunt.tex, nt,
+             tex, g_hunt.cpass,
              g_hunt.over ? " (more draws than rows: the last ones left out)" : "");
     static uint16_t made[HUNT_ROWS];
     memset(made, 0, sizeof(made));
     for (uint32_t i = 0; i < g_hunt.npix; i++) {
         uint32_t prev = 4, lines = 0;
-        for (uint32_t r = 0; r < g_hunt.rows; r++) {
+        for (uint32_t j = 0; j < nt; j++) {
+            const uint32_t r = idx[j];
             float rgb[3];
             const uint8_t *t = b + ((size_t)r * HUNT_PIX + i) * g_hunt.bpp;
             uint32_t cls = hunt_texel(g_hunt.dkfmt, t, rgb);
@@ -19603,20 +19641,19 @@ static void hunt_scan2(void)
                 continue;
             }
             char cause[160];
-            if (r == 0) {
+            if (j == 0) {
                 snprintf(cause, sizeof(cause), "before pass %u draw %u",
-                         (unsigned)g_hunt_rows[0].pass, g_hunt_rows[0].draw + 1u);
+                         (unsigned)g_hunt_rows[r].pass, g_hunt_rows[r].draw + 1u);
             } else {
-                hunt_cause(cause, sizeof(cause), &g_hunt_rows[r - 1]);
+                hunt_cause(cause, sizeof(cause), &g_hunt_rows[idx[j - 1]]);
                 if (cls == 1 || cls == 2) {
-                    made[r - 1]++;
+                    made[idx[j - 1]]++;
                 }
             }
             if (lines++ < 10) {
                 O2N_INFO("NVN hunt %u: pixel %u,%u: %s (0x%08x) %s %s", g_hunt.k,
                          (unsigned)g_hunt.px[i], (unsigned)g_hunt.py[i], hunt_cls(cls), bits,
-                         r ? "after" : "already",
-                         cause);
+                         j ? "after" : "already", cause);
             }
             prev = cls;
         }
@@ -19680,7 +19717,7 @@ static void hunt_post(uint64_t n)
     }
     if (g_hunt.state == 5) {
         if (!g_hunt.fenced2) {
-            O2N_INFO("NVN hunt %u: frame %lu had no queue 1 pass into tex %u", g_hunt.k,
+            O2N_INFO("NVN hunt %u: frame %lu had no queue 1 pass into a texture of tex %u's size and format", g_hunt.k,
                      (unsigned long)g_hunt.frame2, g_hunt.tex);
             hunt_free2();
             g_hunt.state = 0;

@@ -543,6 +543,18 @@ def read_compute_wait(path):
     return v
 
 
+def read_cond_wait(path):
+    """The profile's 'gpu_cond_wait = off|on|needed' value, or None."""
+    lines = read_key_lines(path, "gpu_cond_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "needed"):
+        die("%s: gpu_cond_wait must be off, on or needed" % at)
+    return v
+
+
 def read_on_off(path, key):
     """The profile's '<key> = on|off' value, or None."""
     lines = read_key_lines(path, key)
@@ -1323,7 +1335,7 @@ def ini_text(profile):
         info += "# Whether draws and dispatches wait for compute work no barrier waited for (o2n/config.h).\n"
         info += "gpu_compute_wait = %s\n" % cw
         print("game.ini: gpu_compute_wait = %s" % cw)
-    cdw = read_on_off(profile, "gpu_cond_wait")
+    cdw = read_cond_wait(profile)
     if cdw:
         info += "# Whether conditional rendering waits for the counters it compares (o2n/config.h).\n"
         info += "gpu_cond_wait = %s\n" % cdw

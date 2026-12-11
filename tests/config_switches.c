@@ -73,6 +73,9 @@ int main(int argc, char **argv)
                    "gpu_cond_wait = off\n");
     CHECK(gi->cond_wait == 0 && !gi->cond_wait_bad_line);
     free(gi);
+    gi = load(dir, "gpu_cond_wait = needed\n");
+    CHECK(gi->cond_wait == O2N_COND_WAIT_NEEDED && !gi->cond_wait_bad_line);
+    free(gi);
     gi = load(dir, "gpu_cond_wait = on\n"
                    "gpu_cond_wait = wait\n"); /* line 2 */
     CHECK(gi->cond_wait == 1 && gi->cond_wait_bad_line == 2);

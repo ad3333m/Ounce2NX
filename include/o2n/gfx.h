@@ -241,10 +241,10 @@ void o2n_nvn_set_trails(bool on);
 /* gpu_compute_wait (o2n/config.h, O2N_COMPUTE_WAIT_*). Boot, before the
    game. */
 void o2n_nvn_set_compute_wait(uint32_t mode);
-/* gpu_cond_wait (o2n/config.h): true makes the first draw or clear under
-   each conditional rendering condition wait for the work before it. Boot,
-   before the game. */
-void o2n_nvn_set_cond_wait(bool on);
+/* gpu_cond_wait (o2n/config.h, O2N_COND_WAIT_*): whether the first draw or
+   clear under each conditional rendering condition waits for the work
+   before it, always or when needed. Boot, before the game. */
+void o2n_nvn_set_cond_wait(uint32_t mode);
 /* gpu_map_headroom_mib, gpu_map_small_headroom_mib (o2n/config.h): MiB left
    free when lazy memory is mapped for the GPU, for any map and for maps of
    1 MiB or less. Boot, before the game. */

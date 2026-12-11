@@ -361,6 +361,24 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
   wait for the query the same way before a conditional render that must
   wait. The pass listing now shows where each condition is set and
   ended, and the reports written to its counters.
+- EVT137: most of the temple now draws whole, with no black blocks. One
+  print out of eight is still broken, and Navi's glow leaves long white
+  trails. The game sets about 250 conditions a frame there, one for each
+  object or pass. Each block reports counter type 16 (a top-of-pipe
+  timestamp in NVN's list) to its first counter after its draws. The waits (about 225 a frame) took
+  frames from about 50 to 71 ms at 922 MHz.
+
+  EVT138 adds `gpu_cond_wait = needed`, which Zelda uses. A condition waits
+  only when its counters may have been written since the queue's last full
+  wait:
+  - a report to one of them;
+  - the game's compute work;
+  - a wait on a sync or an event;
+  - more reports than the runtime tracks.
+
+  The runtime's own full barriers (copy runs, mesh task steps) count as
+  such waits. The pass listing now keeps every condition's address and
+  shows what the CPU sees in its counters.
 
 ### What it took
 

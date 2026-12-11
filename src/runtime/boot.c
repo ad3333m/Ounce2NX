@@ -1525,7 +1525,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->compute_wait_bad_line);
     }
     if (gi->cond_wait_bad_line) {
-        FAIL("%s line %u: gpu_cond_wait must be on or off", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: gpu_cond_wait must be off, on or needed", O2N_GAME_INFO_NAME,
              gi->cond_wait_bad_line);
     }
     if (gi->backoff_bad_line) {
@@ -2223,11 +2223,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  : gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS ? "draws"
                                                               : "alternate");
     }
-    o2n_nvn_set_cond_wait(gi->cond_wait != 0);
-    if (gi->cond_wait) {
+    o2n_nvn_set_cond_wait(gi->cond_wait);
+    if (gi->cond_wait != O2N_COND_WAIT_OFF) {
         O2N_INFO("%s: the first draw or clear under each conditional rendering condition "
-                 "waits for the work before it (gpu_cond_wait on)",
-                 O2N_GAME_INFO_NAME);
+                 "waits for the work before it%s (gpu_cond_wait %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->cond_wait == O2N_COND_WAIT_NEEDED
+                     ? " when its counters may have been written since the last full wait"
+                     : "",
+                 gi->cond_wait == O2N_COND_WAIT_NEEDED ? "needed" : "on");
     }
     o2n_reclaim_set_backoff(gi->backoff_ms);
     if (gi->backoff_ms) {

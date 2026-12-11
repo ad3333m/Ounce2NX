@@ -6952,8 +6952,11 @@ static uint64_t fp_stage_key(const NvnQueueHost *q, uint32_t st);
 
 /* A dispatch of compute shader key on q: opens a stretch of compute work
    if none is open, and notes the key in it. */
+static void rcw_compute(uint32_t qi);
+
 static void compute_open(NvnQueueHost *q, uint64_t key)
 {
+    rcw_compute((uint32_t)(q - g_nvn.queues));
     if (!q->cs_open) {
         q->cs_open = true;
         q->cs_bits = 0;
@@ -9394,39 +9397,162 @@ static bool mesh_take(NvnQueueHost *q, uint32_t size, DkGpuAddr *at)
    values at iova and iova + 16 are equal, 4 if they differ. */
 void o2n_dkCmdBufSetRenderEnable(DkCmdBuf obj, uint32_t mode, DkGpuAddr iova);
 
-/* gpu_cond_wait (o2n/config.h, EVT137): conditions set and waits sent since
-   the last frame pacing summary. The counters' addresses of the last
-   conditions, for the pass listing's report lines. */
+/* gpu_cond_wait (o2n/config.h, EVT137-138): the mode, conditions set and
+   waits sent since the last frame pacing summary (the waits by what made
+   them needed: RCW_WHY_*), and the conditions whose wait was left out. */
+static uint32_t g_rcw_mode;
 static bool g_rcw_on;
-static uint64_t g_rcw_sets, g_rcw_waits;
-#define COND_ADDRS 8u
-static uint64_t g_cond_addrs[COND_ADDRS];
-static uint32_t g_cond_naddrs;
+static uint64_t g_rcw_sets, g_rcw_waits, g_rcw_left;
+enum { RCW_WHY_REPORT, RCW_WHY_COMPUTE, RCW_WHY_SYNC, RCW_WHY_MANY, RCW_WHY_ALWAYS, RCW_WHY_N };
+static uint64_t g_rcw_why[RCW_WHY_N];
 
-void o2n_nvn_set_cond_wait(bool on)
+void o2n_nvn_set_cond_wait(uint32_t mode)
 {
-    g_rcw_on = on;
+    g_rcw_mode = mode;
+    g_rcw_on = mode != O2N_COND_WAIT_OFF;
 }
 
-static void cond_addr_note(uint64_t a)
+/* gpu_cond_wait needed: per queue, since its last full wait, the 16-byte
+   slots reports were written to (a table cleared by bumping its
+   generation) and whether the game's compute work ran, the queue waited
+   on a sync or an event (another queue's writes), or a report found no
+   room in the table. A condition waits when one of its two counters is
+   in the table or any of the others is set. Service thread. */
+#define RP_SLOTS 512u
+#define RP_PROBE 8u
+enum { RCW_COMPUTE = 1, RCW_SYNC = 2, RCW_MANY = 4 };
+typedef struct {
+    uint64_t addr;
+    uint32_t gen;
+} RpSlot;
+static RpSlot g_rcw_rp[NVN_MAX_QUEUES][RP_SLOTS];
+static uint32_t g_rp_gen[NVN_MAX_QUEUES];
+static uint32_t g_rcw_dirty[NVN_MAX_QUEUES];
+
+static uint32_t rp_hash(uint64_t a)
 {
-    for (uint32_t i = 0; i < COND_ADDRS; i++) {
-        if (g_cond_addrs[i] == a) {
+    return (uint32_t)(((a >> 4) * 0x9E3779B97F4A7C15ull) >> 55) & (RP_SLOTS - 1u);
+}
+
+/* A full barrier on queue qi: everything before it has landed. */
+static void rcw_clear(uint32_t qi)
+{
+    if (qi >= NVN_MAX_QUEUES) {
+        return;
+    }
+    g_rcw_dirty[qi] = 0;
+    if (++g_rp_gen[qi] == 0) {
+        memset(g_rcw_rp[qi], 0, sizeof(g_rcw_rp[qi]));
+        g_rp_gen[qi] = 1;
+    }
+}
+
+static void rcw_mark(uint32_t qi, uint32_t bits)
+{
+    if (g_rcw_mode == O2N_COND_WAIT_NEEDED && qi < NVN_MAX_QUEUES) {
+        g_rcw_dirty[qi] |= bits;
+    }
+}
+
+static void rcw_compute(uint32_t qi)
+{
+    rcw_mark(qi, RCW_COMPUTE);
+}
+
+/* A report (counter or value) to a on queue qi. */
+static void rp_note(uint32_t qi, uint64_t a)
+{
+    if (g_rcw_mode != O2N_COND_WAIT_NEEDED || qi >= NVN_MAX_QUEUES) {
+        return;
+    }
+    a &= ~15ull;
+    if (!g_rp_gen[qi]) {
+        g_rp_gen[qi] = 1;
+    }
+    const uint32_t gen = g_rp_gen[qi];
+    for (uint32_t i = 0, h = rp_hash(a); i < RP_PROBE; i++, h = (h + 1u) & (RP_SLOTS - 1u)) {
+        RpSlot *s = &g_rcw_rp[qi][h];
+        if (s->gen != gen) {
+            s->addr = a;
+            s->gen = gen;
+            return;
+        }
+        if (s->addr == a) {
             return;
         }
     }
-    g_cond_addrs[g_cond_naddrs++ % COND_ADDRS] = a;
+    g_rcw_dirty[qi] |= RCW_MANY;
+}
+
+static bool rp_has(uint32_t qi, uint64_t a)
+{
+    const uint32_t gen = g_rp_gen[qi];
+    if (!gen) {
+        return false;
+    }
+    for (uint32_t i = 0, h = rp_hash(a); i < RP_PROBE; i++, h = (h + 1u) & (RP_SLOTS - 1u)) {
+        const RpSlot *s = &g_rcw_rp[qi][h];
+        if (s->gen != gen) {
+            return false;
+        }
+        if (s->addr == a) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Why the condition on counters a needs a wait on queue qi (RCW_WHY_*),
+   or RCW_WHY_N for none. */
+static uint32_t rcw_need(uint32_t qi, uint64_t a)
+{
+    if (g_rcw_mode != O2N_COND_WAIT_NEEDED || qi >= NVN_MAX_QUEUES) {
+        return RCW_WHY_ALWAYS;
+    }
+    if (rp_has(qi, a & ~15ull) || rp_has(qi, (a + 16) & ~15ull)) {
+        return RCW_WHY_REPORT;
+    }
+    const uint32_t d = g_rcw_dirty[qi];
+    return d & RCW_MANY ? RCW_WHY_MANY
+           : d & RCW_COMPUTE ? RCW_WHY_COMPUTE
+           : d & RCW_SYNC    ? RCW_WHY_SYNC
+                             : RCW_WHY_N;
+}
+
+/* Every condition's counters' address (the pass listing's report lines). */
+#define COND_SET 1024u
+static uint64_t g_cond_set[COND_SET];
+
+static void cond_addr_note(uint64_t a)
+{
+    for (uint32_t i = 0, h = rp_hash(a) * 2u; i < 16; i++, h = (h + 1u) & (COND_SET - 1u)) {
+        if (g_cond_set[h] == a) {
+            return;
+        }
+        if (!g_cond_set[h]) {
+            g_cond_set[h] = a;
+            return;
+        }
+    }
+}
+
+static bool cond_set_has(uint64_t a)
+{
+    for (uint32_t i = 0, h = rp_hash(a) * 2u; i < 16; i++, h = (h + 1u) & (COND_SET - 1u)) {
+        if (g_cond_set[h] == a) {
+            return true;
+        }
+        if (!g_cond_set[h]) {
+            return false;
+        }
+    }
+    return false;
 }
 
 /* a is one of a known condition's two counters. */
 static bool cond_addr_is(uint64_t a)
 {
-    for (uint32_t i = 0; i < COND_ADDRS; i++) {
-        if (g_cond_addrs[i] && (a == g_cond_addrs[i] || a == g_cond_addrs[i] + 16)) {
-            return true;
-        }
-    }
-    return false;
+    return (a && cond_set_has(a)) || (a >= 16 && cond_set_has(a - 16));
 }
 
 /* NVN SetRenderEnableConditional (NVNconditionalRenderMode 0: render if the
@@ -9481,8 +9607,16 @@ static bool rc_begin(NvnQueueHost *q)
            first, once a condition. */
         q->rs.rc_wait = 0;
         if (g_rcw_on) {
-            dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
-            g_rcw_waits++;
+            const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+            const uint32_t why = rcw_need(qi, q->rs.rc_addr);
+            if (why < RCW_WHY_N) {
+                dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+                rcw_clear(qi);
+                g_rcw_waits++;
+                g_rcw_why[why]++;
+            } else {
+                g_rcw_left++;
+            }
         }
     }
     o2n_dkCmdBufSetRenderEnable(q->cb, q->rs.rc_mode, q->rs.rc_addr);
@@ -10125,6 +10259,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             const uint32_t zsz = tpw < 1024u ? tpw * 4u : 4096u;
             dkCmdBufPushData(cb, tb, k_zero_payload, zsz);
             dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+            rcw_clear(qi);
             if (!zero_logged) {
                 zero_logged = true;
                 O2N_INFO("NVN: task-fed mesh draws: task 0's payload (%u bytes) is zeroed before "
@@ -12973,8 +13108,8 @@ static void pass_copy_line(uint32_t qi, uint32_t op, const void *pl)
    set, each one ended, and each report the game writes to a known
    condition's counters, with the pass it falls in (PASS_COND_MAX lines a
    frame, PASS_COND_TOTAL in all). The record is noted before it runs. */
-#define PASS_COND_MAX 48u
-#define PASS_COND_TOTAL 288u
+#define PASS_COND_MAX 160u
+#define PASS_COND_TOTAL 480u
 static uint32_t g_pass_cond_lines, g_pass_cond_total;
 
 static void pass_cond_line(const NvnQueueHost *q, uint32_t qi, uint32_t op, const void *pl)
@@ -12990,11 +13125,21 @@ static void pass_cond_line(const NvnQueueHost *q, uint32_t qi, uint32_t op, cons
         uint32_t k = r->words[0], w1 = r->n > 1 ? r->words[1] : 0;
         if (k == ST_RENDER_COND) {
             uint64_t a = r->n > 3 ? (uint64_t)r->words[2] | (uint64_t)r->words[3] << 32 : 0;
+            /* What the CPU sees there now, before this frame's GPU work: the
+               kind of values compared (16 bytes a report: value, time). */
+            uint64_t v[4] = {0, 0, 0, 0};
+            const uint8_t *m = a ? o2n_nvn_gpu_to_cpu_any(a, 32) : NULL;
+            if (m) {
+                memcpy(v, m, sizeof(v));
+            }
             O2N_INFO("NVN pass cond q%u pass %lu: condition set: draws and clears go on if "
-                     "the counters at 0x%lx and 0x%lx are %s%s",
+                     "the counters at 0x%lx and 0x%lx are %s%s; %s 0x%lx (time 0x%lx) and "
+                     "0x%lx (time 0x%lx)",
                      qi + 1, (unsigned long)g_pass_count, (unsigned long)a,
                      (unsigned long)(a + 16), w1 ? "different" : "equal",
-                     q->rs.render_cond ? " (replaces the one in force)" : "");
+                     q->rs.render_cond ? " (replaces the one in force)" : "",
+                     m ? "the CPU sees" : "unreadable:", (unsigned long)v[0],
+                     (unsigned long)v[1], (unsigned long)v[2], (unsigned long)v[3]);
         } else if (k == ST_RENDER_ENABLE && (q->rs.render_cond || !w1)) {
             O2N_INFO("NVN pass cond q%u pass %lu: SetRenderEnable %u%s", qi + 1,
                      (unsigned long)g_pass_count, w1,
@@ -15301,6 +15446,7 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
         const uint32_t wt = wt_begin(q, q->cb, WT_EVENT, r->gpu, r->value, wt_event_src(r->gpu));
         dkCmdBufWaitVariable(q->cb, &v, DkVarCompareOp_Sequential, r->value);
         wt_end(q, q->cb, wt);
+        rcw_mark((uint32_t)(q - g_nvn.queues), RCW_SYNC);
     } else {
         /* NVNeventSignalMode: 0 write, 1 add; NVNeventSignalLocation: top,
            vertex pipe, bottom. */
@@ -16523,6 +16669,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             if (ce) {
                 tc_flush(cb, rs);
                 dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+                rcw_clear(qi);
                 if (g_ce_runs++ == 0) {
                     O2N_INFO("NVN: first run of copies (queue %u, record %lu): copies wait for "
                              "the queue's earlier work, and its later work for them (full "
@@ -16532,6 +16679,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             } else {
                 dkCmdBufBarrier(cb, DkBarrier_Full,
                                 DkInvalidateFlags_Image | DkInvalidateFlags_Zcull);
+                rcw_clear(qi);
             }
         }
     }
@@ -17063,6 +17211,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 wt_begin(q, cb, WT_SYNC, 0, s, g_sync_from[s - 1] ? g_sync_from[s - 1] : WT_SRC_CPU);
             dkCmdBufWaitFence(cb, &g_nvn.syncs[s - 1].fence);
             wt_end(q, cb, wt);
+            rcw_mark((uint32_t)(q - g_nvn.queues), RCW_SYNC);
             list_ents(q, LIST_ENTS_DISPATCH);
         } else {
             g_wait_unfenced++;
@@ -17307,6 +17456,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
         } else if (r->stage < 17) {
             wlog_buf(q, W_REPORT, r->addr, 16);
+            rp_note((uint32_t)(q - g_nvn.queues), r->addr);
             dkCmdBufReportCounter(cb, (DkCounter)map[r->stage], r->addr);
             if (r->stage == 0 || r->stage == 16) {
                 ts_note(q, r->addr);
@@ -17315,6 +17465,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             ONCE("NVN: ReportCounter type %u is unknown; a timestamp is written instead",
                  r->stage);
             wlog_buf(q, W_REPORT, r->addr, 16);
+            rp_note((uint32_t)(q - g_nvn.queues), r->addr);
             dkCmdBufReportCounter(cb, DkCounter_Timestamp, r->addr);
             ts_note(q, r->addr);
         }
@@ -17429,6 +17580,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecBuffer *r = pl;
         if (r->addr && !(r->addr & 3)) {
             wlog_buf(q, W_REPORT, r->addr, 4);
+            rp_note((uint32_t)(q - g_nvn.queues), r->addr);
             dkCmdBufReportValue(cb, r->slot, r->addr);
         }
         break;
@@ -19899,9 +20051,15 @@ static void fp_pass_log(uint64_t n)
                       : g_cw_mode == O2N_COMPUTE_WAIT_DRAWS ? "draws"
                                                             : "alternate");
     }
-    O2N_INFO("frame pacing: conditional rendering: conditions set %lu.%lu a frame, waits "
-             "before one %lu.%lu a frame (gpu_cond_wait %s)",
-             X10(g_rcw_sets * 10 / n), X10(g_rcw_waits * 10 / n), g_rcw_on ? "on" : "off");
+    O2N_INFO_LONG("frame pacing: conditional rendering: conditions set %lu.%lu a frame, waits "
+                  "before one %lu.%lu a frame (for a report to its counters %lu.%lu, compute "
+                  "work %lu.%lu, a sync or event wait %lu.%lu, too many reports %lu.%lu, always "
+                  "%lu.%lu), left out %lu.%lu a frame (gpu_cond_wait %s)",
+                  X10(g_rcw_sets * 10 / n), X10(g_rcw_waits * 10 / n),
+                  X10(g_rcw_why[RCW_WHY_REPORT] * 10 / n), X10(g_rcw_why[RCW_WHY_COMPUTE] * 10 / n),
+                  X10(g_rcw_why[RCW_WHY_SYNC] * 10 / n), X10(g_rcw_why[RCW_WHY_MANY] * 10 / n),
+                  X10(g_rcw_why[RCW_WHY_ALWAYS] * 10 / n), X10(g_rcw_left * 10 / n),
+                  g_rcw_mode == O2N_COND_WAIT_NEEDED ? "needed" : g_rcw_on ? "on" : "off");
     {
         /* The runtime heap (O2N_LAUNCHER_HEAP, 80 MiB): EVT133-135 reached it
            in gameplay. */
@@ -20787,7 +20945,8 @@ static void fp_window_log(void)
     memset(g_co_open, 0, sizeof(g_co_open));
     g_co_waited = g_co_cs = 0;
     memset(g_cw_added, 0, sizeof(g_cw_added));
-    g_rcw_sets = g_rcw_waits = 0;
+    g_rcw_sets = g_rcw_waits = g_rcw_left = 0;
+    memset(g_rcw_why, 0, sizeof(g_rcw_why));
     if (g_cw_mode == O2N_COMPUTE_WAIT_ALTERNATE && ALT_FLIP()) {
         g_cw_on = !g_cw_on;
     }

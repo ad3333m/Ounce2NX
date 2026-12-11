@@ -427,6 +427,31 @@ commits are named after it. The latest is EVT130, version `0.1.80-evt130`.
   These are the nvc0 fences: a 3D QUERY_GET with fence, a copy engine
   one-word semaphore, and a host acquire. They come from a new call in
   o2n-deko3d.patch.
+- EVT141 (charger) closed before the temple's scene loaded.
+  - At frame 1459 no frame came for 20 s, and the game was stopped.
+  - The graphics service waited for room in queue 1's command ring.
+    Queue 1's GPU had not passed 51 sent lists, and in the oldest one
+    every game event wait was already met. Queue 2 waited on an event
+    that queue 1 signals.
+  - EVT138, with no copy engine fences, stopped the same way: queue 1's
+    GPU in a list with no event wait at all.
+
+  So the stop may be the old intermittent one, or a copy engine fence
+  that is never released. EVT142 tells them apart at the next stall:
+  - each copy engine fence first writes its payload to a fifth word as
+    the channel gets there (a host release with no wait for idle), then
+    waits. The stall report reads the words: a fence the channel
+    reached whose semaphore was not released is where it waits;
+  - the runtime's own fence waits in game queues 1-4 (a big-scratch
+    dispatch, the scene upscaler, the DLSS stand-in, the present
+    upscaler) are kept with their record and fence. The stall report
+    lists those in the list the GPU stopped in, signalled or not;
+  - the stall report names the ring slice the graphics service waits
+    for, and the queue that last fenced each sync the GPU has not
+    passed.
+
+  The fences' memory is now uncached on the GPU side too, so the CPU
+  reads what the GPU wrote.
 
 ### What it took
 

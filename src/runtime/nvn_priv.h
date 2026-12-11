@@ -765,7 +765,7 @@ typedef struct {
        at its first mesh draw, and the next free byte in it. */
     DkMemBlock mesh_mem;
     uint32_t mesh_off;
-    /* gpu_copy_sync (nvn_dk.c ce_sync): the queue's 16 bytes of semaphores
+    /* gpu_copy_sync (nvn_dk.c ce_sync): the queue's 32 bytes of semaphores
        for the copy engine fences, made at its first run of copies, and the
        last payload. Service thread. */
     DkMemBlock ce_sync_mem;

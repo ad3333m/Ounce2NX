@@ -6196,6 +6196,11 @@ static int list_passed(const QueueRing *r, uint32_t seq)
     return r->prog_cpu[seq % PROG_N].ts != 0;
 }
 
+/* ring_take's open wait for a slice, for stall reports (EVT142): since when
+   (ticks; 0: none), the queue (from 1) and the slice. */
+static volatile uint64_t g_rt_since;
+static volatile uint32_t g_rt_q, g_rt_slice;
+
 static void ring_take(NvnQueueHost *q, QueueRing *r)
 {
     uint32_t s = r->slice;
@@ -6204,6 +6209,9 @@ static void ring_take(NvnQueueHost *q, QueueRing *r)
             g_prog_skipped++;
         } else {
             uint64_t t0 = armGetSystemTick();
+            g_rt_q = (uint32_t)(q - g_nvn.queues) + 1;
+            g_rt_slice = s;
+            __atomic_store_n(&g_rt_since, t0, __ATOMIC_RELEASE);
             if (r->slice_fenced[s]) {
                 dkFenceWait(&r->fence[s], -1);
             } else {
@@ -6213,6 +6221,7 @@ static void ring_take(NvnQueueHost *q, QueueRing *r)
                    GPU passed that list. */
                 dkQueueWaitIdle(q->q);
             }
+            __atomic_store_n(&g_rt_since, 0, __ATOMIC_RELEASE);
             g_ringwait_ticks += armGetSystemTick() - t0;
             g_prog_waited++;
         }
@@ -6363,9 +6372,19 @@ static void dkq_window_log(uint64_t frames)
 
 void o2n_nvn_dk_wait_note(void)
 {
+    const uint64_t rt = __atomic_load_n(&g_rt_since, __ATOMIC_ACQUIRE);
+    if (rt) {
+        O2N_INFO("stall: the graphics service has waited %lu ms for queue %u's GPU to pass slice "
+                 "%u of its command ring (room for the commands it replays)",
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - rt) / 1000000ull), g_rt_q,
+                 g_rt_slice);
+    }
     const uint64_t t0 = __atomic_load_n(&g_dkq_since, __ATOMIC_ACQUIRE);
     if (!t0) {
-        O2N_INFO("stall: the graphics service is not waiting inside deko3d for a queue's GPU");
+        if (!rt) {
+            O2N_INFO("stall: the graphics service is not waiting inside deko3d for a queue's "
+                     "GPU");
+        }
         return;
     }
     O2N_INFO("stall: the graphics service has waited %lu ms inside deko3d for queue %u's GPU "
@@ -8288,6 +8307,41 @@ static bool big_ready(BigQueue *b, const NvnShader *cs)
     return true;
 }
 
+/* EVT142: the runtime's own waits in the lists of game queues 1-4, for the
+   stall report (rw_stall_log). EVT138 and EVT141 stopped with queue 1's
+   GPU in a list whose game event waits were all met. Kept: the deko3d
+   fence waits on work the runtime sent to another queue (a big-scratch
+   dispatch, the upscalers), with the record they came after and a copy of
+   the fence; and for each copy engine fence (ce_sync), by payload, the
+   record it came after and its side. */
+enum { RW_BIG = 1, RW_SCENE_UP, RW_DLSS, RW_PRESENT_UP, RW_KINDS };
+#define RW_QUEUES 4u
+#define RW_RING 64u
+#define CE_REC 512u
+typedef struct {
+    uint64_t rec;
+    DkFence fence;
+    uint32_t present;
+    uint8_t kind;
+} RwEntry;
+static RwEntry g_rw[RW_QUEUES][RW_RING];
+static uint64_t g_rw_n[RW_QUEUES];
+static uint32_t g_ce_rec[RW_QUEUES][CE_REC];
+static uint8_t g_ce_side[RW_QUEUES][CE_REC]; /* 1: before the copies */
+
+static void rw_note(const NvnQueueHost *q, uint8_t kind, const DkFence *f)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qi >= RW_QUEUES) {
+        return;
+    }
+    RwEntry *e = &g_rw[qi][g_rw_n[qi]++ % RW_RING];
+    e->rec = q->records;
+    e->fence = *f;
+    e->present = (uint32_t)g_presents_seen;
+    e->kind = kind;
+}
+
 /* A dispatch of cs, which needs more scratch than q has, on the big-scratch
    queue with q's compute bindings. */
 static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const uint32_t groups[3])
@@ -8360,6 +8414,7 @@ static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const uint32_t gr
        wrote through invalidated caches. */
     ring_begin(q);
     dkCmdBufWaitFence(q->cb, &b->done[qi]);
+    rw_note(q, RW_BIG, &b->done[qi]);
     dkCmdBufBarrier(q->cb, DkBarrier_None,
                     DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
     b->last_present = g_presents_seen;
@@ -8755,8 +8810,9 @@ void o2n_nvn_set_copy_sync(bool on)
 
 /* At the start (to_copy) or the end of a run of copies on queue q: the
    channel waits for the 3D engine's earlier work before the copies, or
-   for the copies before the work after them. The 16 bytes are made at
-   the first run and zeroed; each fence takes the next payload. */
+   for the copies before the work after them. The 32 bytes are made at
+   the first run and zeroed (word 4: the last fence the channel reached,
+   EVT142); each fence takes the next payload. */
 static void ce_sync(NvnQueueHost *q, bool to_copy)
 {
     if (!g_copy_sync) {
@@ -8765,13 +8821,15 @@ static void ce_sync(NvnQueueHost *q, bool to_copy)
     if (!q->ce_sync_mem) {
         DkMemBlockMaker mm;
         dkMemBlockMakerDefaults(&mm, g_nvn.dev, 0x1000);
+        /* Uncached on both sides: a stall report reads the words. */
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
         q->ce_sync_mem = memblock_create(&mm);
         if (!q->ce_sync_mem) {
             ONCE("NVN: the copy engine fences' memory failed: runs of copies keep the "
                  "barriers only");
             return;
         }
-        memset(dkMemBlockGetCpuAddr(q->ce_sync_mem), 0, 16);
+        memset(dkMemBlockGetCpuAddr(q->ce_sync_mem), 0, 32);
         q->ce_sync_seq = 0;
     }
     if (++q->ce_sync_seq == 0) {
@@ -8783,6 +8841,11 @@ static void ce_sync(NvnQueueHost *q, bool to_copy)
     }
     o2n_dkCmdBufEngineSync(q->cb, dkMemBlockGetGpuAddr(q->ce_sync_mem), q->ce_sync_seq,
                            to_copy);
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qi < RW_QUEUES) {
+        g_ce_rec[qi][q->ce_sync_seq % CE_REC] = (uint32_t)q->records;
+        g_ce_side[qi][q->ce_sync_seq % CE_REC] = to_copy;
+    }
     if (g_ce_syncs++ == 0) {
         O2N_INFO("NVN: first copy engine fence (queue %u, %s the copies): the channel waits "
                  "for a semaphore at 0x%lx (gpu_copy_sync on)",
@@ -16505,6 +16568,7 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
     ring_begin(q);
     if (ok) {
         dkCmdBufWaitFence(q->cb, &done);
+        rw_note(q, RW_SCENE_UP, &done);
         /* What this queue's texture cache holds of the target is old now. */
         dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image);
         g_ss_done++;
@@ -16621,6 +16685,7 @@ static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
     ring_begin(q);
     if (ran) {
         dkCmdBufWaitFence(q->cb, &done);
+        rw_note(q, RW_DLSS, &done);
         /* What this queue's texture cache holds of the output is old now. */
         dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image);
     } else {
@@ -18714,6 +18779,7 @@ static bool present_upscale(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
     ring_begin(q);
     if (ok) {
         dkCmdBufWaitFence(q->cb, &done);
+        rw_note(q, RW_PRESENT_UP, &done);
     }
     return ok;
 }
@@ -21549,8 +21615,9 @@ uint32_t o2n_nvn_health(void *ctx)
         fenced++;
         if (!fence_passed(&h->fence)) {
             open++;
-            if (len < sizeof(line) - 12) {
-                len += (size_t)snprintf(line + len, sizeof(line) - len, " %u", s + 1);
+            if (len < sizeof(line) - 28) {
+                len += (size_t)snprintf(line + len, sizeof(line) - len,
+                                        " %u (last fenced on q%u)", s + 1, g_sync_from[s]);
             }
         }
     }
@@ -22279,6 +22346,77 @@ static void ev_trail_log(void)
     }
 }
 
+/* EVT142: at a stall, the runtime's own waits in queue qi's list the GPU
+   stopped in (records lo-hi): fence waits on another queue's work,
+   signalled or not; and the copy engine fences (gpu_copy_sync): the last
+   one the channel reached, and whether its semaphore was released. */
+/* Whether a kept fence has been signalled, as text (state, n bytes). */
+static void rw_fence_state(const DkFence *fence, char *state, size_t n)
+{
+    static DkFence f; /* static: read after a guard longjmp */
+    f = *fence;
+    const uint32_t *w = (const uint32_t *)fence;
+    if (!(w[0] || w[1] || w[2] || w[3])) {
+        snprintf(state, n, "empty: it was never filled in");
+        return;
+    }
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        snprintf(state, n, "deko3d could not check it (0x%x)", g_guard_rc);
+        return;
+    }
+    const DkResult res = dkFenceWait(&f, 0);
+    GUARD_END(&g);
+    snprintf(state, n, "%s now (%d)", res == DkResult_Success ? "signalled" : "NOT signalled",
+             (int)res);
+}
+
+static void rw_stall_log(uint32_t qi, uint64_t lo, uint64_t hi)
+{
+    static const char *const k_rw[RW_KINDS] = {"?", "a big-scratch dispatch",
+                                               "the scene upscaler", "the DLSS stand-in",
+                                               "the present upscaler"};
+    if (qi < RW_QUEUES) {
+        const uint64_t n = g_rw_n[qi], elo = n > RW_RING ? n - RW_RING : 0;
+        uint32_t shown = 0;
+        for (uint64_t i = elo; i < n; i++) {
+            const RwEntry *e = &g_rw[qi][i % RW_RING];
+            if (e->rec < lo || e->rec > hi) {
+                continue;
+            }
+            char state[48];
+            rw_fence_state(&e->fence, state, sizeof(state));
+            O2N_ERR("NVN: runtime waits q%u:   record %lu (present %u): a wait for %s: %s",
+                    qi + 1, (unsigned long)e->rec, e->present,
+                    k_rw[e->kind < RW_KINDS ? e->kind : 0], state);
+            shown++;
+        }
+        O2N_ERR("NVN: runtime waits q%u: %u wait(s) on the runtime's other queues in that "
+                "list%s",
+                qi + 1, shown,
+                n > RW_RING && g_rw[qi][elo % RW_RING].rec > lo ? " that the trail still holds"
+                                                                 : "");
+    }
+    const NvnQueueHost *q = &g_nvn.queues[qi];
+    if (!q->ce_sync_mem) {
+        return;
+    }
+    const volatile uint32_t *w = dkMemBlockGetCpuAddr(q->ce_sync_mem);
+    const uint32_t w0 = w[0], w1 = w[1], reached = w[4], sent = q->ce_sync_seq;
+    const bool known = qi < RW_QUEUES && reached && sent - reached < CE_REC;
+    O2N_ERR("NVN: copy engine fences q%u: %u sent; the channel reached fence %u (%s, after "
+            "record %lu): %s; 3D side 0x%x, copy side 0x%x",
+            qi + 1, sent, reached,
+            !known                         ? "?"
+            : g_ce_side[qi][reached % CE_REC] ? "before the copies"
+                                            : "after the copies",
+            known ? (unsigned long)g_ce_rec[qi][reached % CE_REC] : 0ul,
+            !reached                           ? "none reached yet"
+            : (w0 == reached || w1 == reached) ? "released, the GPU went past it"
+                                               : "NOT released: the channel waits there",
+            w0, w1);
+}
+
 /* At a stall report (EVT119): for each queue with sent lists the GPU has
    not passed, the event operations and sync waits of the oldest of them,
    the list the GPU stopped in. A queue waiting on another queue's signal,
@@ -22326,6 +22464,7 @@ static void ev_stall_log(void)
             O2N_ERR("NVN: event trail q%u:   none%s", qi + 1,
                     n && g_ev[qi][elo % EV_RING].rec > lo ? " that the trail still holds" : "");
         }
+        rw_stall_log(qi, lo, hi);
     }
 }
 

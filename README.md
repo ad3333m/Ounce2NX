@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT157, version `0.1.107-evt157`.
+commits are named after it. The latest is EVT158, version `0.1.108-evt158`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -737,6 +737,27 @@ commits are named after it. The latest is EVT157, version `0.1.107-evt157`.
   - The fix pack on the card is rebuilt with them; the meshsw pack is the
     way back.
   - The record kinds between mesh draws now go on several lines.
+- EVT157's result (build 975ea2f8, charger, 922 MHz):
+  - No fault from the rewritten shaders. 3439aaa0's mesh step went from
+    about 3.0 to 2.2-2.7 ms a draw. In the temple's hall the GPU was busy
+    51 ms a frame, where EVT156 took 59 at the same point.
+  - Large black rectangles covered the hall's upper half in every print.
+    At the entrance a 2 MiB window of pool 73 was refused with 108 MiB
+    free, because 128 MiB are kept for the game. Four of its buffers then
+    read the stand-in block. The same four buffers were lost in EVT140,
+    EVT146 and EVT150, which showed the same black rectangle; the runs
+    that kept them did not.
+  - Every later address query of that range ran a reclaim pass again.
+    The service thread took 80 ms a frame, 57 of them there, and frames
+    took 110 ms on average.
+  - The blockers between mesh draws are the occlusion counters: 188 of
+    the 188 gaps with a blocker hold one.
+
+  EVT158 changes no code. Zelda's profile and the card's `game.ini` set
+  `gpu_map_headroom_mib = 64`, `gpu_map_small_headroom_mib = 32` and
+  `memory_backoff_ms = 2000`. GPU maps then keep 64 MiB for the game
+  (32 for maps of 1 MiB or less). A service reclaim pass that finds under
+  1 MiB is not run again for 2 s, so the map is refused at once.
 
 ### Stage prints
 
@@ -767,6 +788,7 @@ while the scene loaded. EVT152's test took no screenshot.
 | EVT154 | <img src="docs/zelda-evt/evt154.jpg" width="320" alt="EVT154"> | Still no white streaks; dark dotted lines leave Navi. About 51 ms a frame, back to EVT150's level. The flicker is back strong (not in a still). |
 | EVT155 | <img src="docs/zelda-evt/evt155.jpg" width="320" alt="EVT155"> | Mesh draws indexed: no new fault. Milder flicker, still slow (45 ms a frame). Dark dotted lines from Navi and a small black triangle by the stairs remain. |
 | EVT156 | <img src="docs/zelda-evt/evt156.jpg" width="320" alt="EVT156"> | Task shaders write the mesh arguments: no fault, no gain (45 ms a frame). Dark dotted lines from Navi remain. |
+| EVT157 | <img src="docs/zelda-evt/evt157.jpg" width="320" alt="EVT157"> | Compact raw helpers: faster mesh shaders, no fault. Black rectangles over the hall: pool 73 buffers without GPU memory (the map was refused at 108 MiB free). |
 
 ### What it took
 

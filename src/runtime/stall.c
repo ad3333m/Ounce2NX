@@ -571,6 +571,7 @@ static void report(void)
         O2N_INFO("stall: the graphics service mailbox is busy (last operation %u); no NVN "
                  "report",
                  op);
+        o2n_nvn_dk_wait_note();
     } else {
         uint32_t rc = o2n_gfx_run(o2n_nvn_health, NULL, 20000);
         if (rc) {

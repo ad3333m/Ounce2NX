@@ -33,8 +33,11 @@ APP_TITLE   := Ounce2NX game runtime
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
 # for the GPU fault report (nvn_dk.c). The GPU channel's command list ring
 # allocation is wrapped so the game's queues get a bigger ring (nvn_dk.c).
+# libnx's fence wait is wrapped to time deko3d's own waits for a queue's GPU
+# inside the service thread's submits (nvn_dk.c, EVT132).
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
-                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2
+                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2 \
+                 -Wl,--wrap=nvFenceWait
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.

@@ -129,6 +129,22 @@ static void gmem_cmd_destroy(DkCmdBuf cb)
 #define SMALL_QUEUE_CMDMEM (256u << 10)
 _Static_assert(QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
 _Static_assert(SMALL_QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
+/* EVT132: a queue made after the game sized its heap gets 8 times that
+   (queues made before keep the sizes above: what the runtime holds when the
+   game sizes its heap decides whether the game starts). EVT131 stopped 26
+   presents after the first mesh draw, as EVT118, EVT122 and EVT129 did: the
+   graphics service thread waited in deko3d's Queue::flush ->
+   addCmdMemory -> waitFenceRing for the first queue's GPU to pass its own
+   command memory (deko3d writes about 870 bytes there for each compute
+   dispatch: a 256-byte QMD and the job's driver constant buffer). Meanwhile
+   no game thread's service call was answered for 20 s, and the GPU waited
+   for the game (EVT129's GPU went on once the game's call gave up), as
+   EVT111's did with the command list ring full. The first queue now holds
+   some 19000 dispatches in flight, the others some 2400. */
+#define GAME_QUEUE_CMDMEM (16u << 20)
+#define GAME_SMALL_QUEUE_CMDMEM (2u << 20)
+_Static_assert(GAME_QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
+_Static_assert(GAME_SMALL_QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
 #define BIG_SCRATCH_MAX (0x100000u)
 /* The smaller big-scratch queue's limit: 3094 of the pack's 3154 compute
    modules need at most this (the rest up to 0xf0a00). */
@@ -6182,6 +6198,89 @@ static void ring_begin(NvnQueueHost *q)
 static void ts_submitted(const NvnQueueHost *q, DkFence *f, uint32_t seq, bool prog);
 static void ts_poll(void);
 
+/* --- deko3d's own waits for a queue's GPU (EVT132) ---------------------------
+ *
+ * deko3d waits for a queue's GPU itself (Fence::wait(-1) -> nvFenceWait)
+ * when that queue's own command memory or fence ring is full, inside the
+ * submit and flush calls ring_submit makes. EVT131's stall was such a wait
+ * (GAME_QUEUE_CMDMEM). The link wraps nvFenceWait (app/Makefile); a wait
+ * while the service thread is in those calls (g_dkq_in) is timed. The game's
+ * own waits go through the service, so a fence wait of another thread at the
+ * same moment is rare; it would be counted too. */
+static uint64_t g_presents_seen;      /* defined again below (pass_present) */
+static volatile uint32_t g_dkq_in;    /* 1 + the queue ring_submit is in deko3d for; 0: none */
+static volatile uint64_t g_dkq_since; /* the open wait's start (ticks); 0: none */
+static volatile uint32_t g_dkq_q;     /* the open wait's queue (1-based) */
+static struct {
+    uint64_t n, ticks, max, max_present;
+    uint32_t max_q;
+} g_dkq_w; /* the frame pacing window's; service thread */
+static uint32_t g_dkq_logged;
+
+Result __real_nvFenceWait(NvFence *f, s32 timeout_us);
+Result __wrap_nvFenceWait(NvFence *f, s32 timeout_us)
+{
+    const uint32_t qn = g_dkq_in;
+    if (!qn || timeout_us == 0) {
+        return __real_nvFenceWait(f, timeout_us);
+    }
+    const uint64_t t0 = armGetSystemTick();
+    g_dkq_q = qn;
+    __atomic_store_n(&g_dkq_since, t0, __ATOMIC_RELEASE);
+    const Result rc = __real_nvFenceWait(f, timeout_us);
+    const uint64_t d = armGetSystemTick() - t0;
+    __atomic_store_n(&g_dkq_since, 0, __ATOMIC_RELEASE);
+    g_dkq_w.n++;
+    g_dkq_w.ticks += d;
+    if (d > g_dkq_w.max) {
+        g_dkq_w.max = d;
+        g_dkq_w.max_q = qn;
+        g_dkq_w.max_present = g_presents_seen;
+    }
+    if (d >= armNsToTicks(50000000ull) && g_dkq_logged < 16) {
+        g_dkq_logged++;
+        O2N_INFO("NVN: deko3d held the graphics service %lu ms waiting for queue %u's GPU to pass "
+                 "its own command memory or fence ring (present %lu; %u of 16 such lines)",
+                 (unsigned long)(armTicksToNs(d) / 1000000ull), qn,
+                 (unsigned long)g_presents_seen, g_dkq_logged);
+    }
+    return rc;
+}
+
+/* With each frame pacing summary (frames: the window's). */
+static void dkq_window_log(uint64_t frames)
+{
+    if (!frames) {
+        return;
+    }
+    if (!g_dkq_w.n) {
+        O2N_INFO("NVN: deko3d's own waits for a queue's GPU (its command memory or fence ring "
+                 "full): none in these frames");
+        return;
+    }
+    const uint64_t per = g_dkq_w.n * 10u / frames;
+    O2N_INFO("NVN: deko3d's own waits for a queue's GPU (its command memory or fence ring "
+             "full): %lu in these frames (%lu.%lu a frame), %lu ms in all; the longest %lu ms, "
+             "queue %u, present %lu",
+             (unsigned long)g_dkq_w.n, (unsigned long)(per / 10u), (unsigned long)(per % 10u),
+             (unsigned long)(armTicksToNs(g_dkq_w.ticks) / 1000000ull),
+             (unsigned long)(armTicksToNs(g_dkq_w.max) / 1000000ull), g_dkq_w.max_q,
+             (unsigned long)g_dkq_w.max_present);
+    memset(&g_dkq_w, 0, sizeof(g_dkq_w));
+}
+
+void o2n_nvn_dk_wait_note(void)
+{
+    const uint64_t t0 = __atomic_load_n(&g_dkq_since, __ATOMIC_ACQUIRE);
+    if (!t0) {
+        O2N_INFO("stall: the graphics service is not waiting inside deko3d for a queue's GPU");
+        return;
+    }
+    O2N_INFO("stall: the graphics service has waited %lu ms inside deko3d for queue %u's GPU "
+             "to pass its own command memory or fence ring",
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull), g_dkq_q);
+}
+
 static void ring_submit(NvnQueueHost *q)
 {
     QueueRing *r = &g_rings[q - g_nvn.queues];
@@ -6225,8 +6324,10 @@ static void ring_submit(NvnQueueHost *q)
     DkCmdList list = dkCmdBufFinishList(q->cb);
     gpu_error_poll(q, g_ring_rec_lo[q - g_nvn.queues]);
     g_ring_rec_lo[q - g_nvn.queues] = q->records;
+    g_dkq_in = (uint32_t)(q - g_nvn.queues) + 1u;
     dkQueueSubmitCommands(q->q, list);
     dkQueueFlush(q->q);
+    g_dkq_in = 0;
     q->submits++;
     static bool error_logged;
     if (!q->in_error && dkQueueIsInErrorState(q->q)) {
@@ -6461,7 +6562,13 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
         qm.flags |= DkQueueFlags_DisableZcull;
     }
     qm.perWarpScratchMemorySize = scratch;
-    qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
+    /* EVT132: more once the game has sized its heap (GAME_QUEUE_CMDMEM). */
+    const bool heap_sized = __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE) != 0;
+    if (heap_sized) {
+        qm.commandMemorySize = main_taken ? GAME_SMALL_QUEUE_CMDMEM : GAME_QUEUE_CMDMEM;
+    } else {
+        qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
+    }
     qm.flushThreshold = qm.commandMemorySize;
     uint32_t nv0[4] = {0}, nv1[4] = {0}, nv_err = 0;
     const bool nv_ok = o2n_nv_status(nv0, &nv_err) == 0;
@@ -6473,9 +6580,12 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     q->main = q->q && !main_taken;
     if (q->q) {
         uint32_t sms = g_gpu_sms ? g_gpu_sms : 2, warps = g_gpu_warps ? g_gpu_warps : 128;
-        O2N_INFO("NVN: deko3d queue %u: scratch 0x%x per warp (%lu KiB), command ring %u KiB%s%s",
+        O2N_INFO("NVN: deko3d queue %u: scratch 0x%x per warp (%lu KiB), command ring %u KiB, "
+                 "deko3d's own command memory %u KiB (%s)%s%s",
                  slot, scratch, (unsigned long)(((uint64_t)scratch * sms * warps) >> 10),
-                 r->nslices * RING_SLICE >> 10,
+                 r->nslices * RING_SLICE >> 10, (unsigned)(qm.commandMemorySize >> 10),
+                 heap_sized ? "made after the game sized its heap" : "made before the game "
+                                                                     "sized its heap",
                  main_taken ? "; the first queue has scratch for every shader" : "",
                  g_zcull_off ? "; no Zcull (gpu_zcull off: per-pixel depth tests only)" : "");
         if (nv_ok && o2n_nv_status(nv1, &nv_err) == 0) {
@@ -20333,6 +20443,7 @@ static void fp_window_log(void)
                  mhz[0], mhz[1], mhz[2], extra);
     }
     wt_window_log(n);
+    dkq_window_log(n);
     uint64_t ld = armTicksToNs(g_fp.w.ld) / n / 100000ull;
     uint64_t ldr = armTicksToNs(g_fp.w.ld_read) / n / 100000ull;
     uint64_t bk = armTicksToNs(g_fp.w.blk) / n / 100000ull;
@@ -20871,6 +20982,7 @@ uint32_t o2n_nvn_health(void *ctx)
     if (g_ovl.last_present &&
         armTicksToNs(armGetSystemTick() - g_ovl.last_present) >= 4000000000ull) {
         wt_stall_where();
+        o2n_nvn_dk_wait_note();
     }
     /* Only in a stall (no game present for 10 s), not at the timed samples
        of a game that runs. */

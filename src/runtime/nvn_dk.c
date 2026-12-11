@@ -2883,6 +2883,10 @@ static uint64_t g_map_buffer_headroom;
 /* Service thread, while range_gpu tries a buffer's window with buffer blocks
    on: gpu_commit_room runs no reclaim pass before it refuses. */
 static bool g_commit_quick;
+/* Service thread, while o2n_nvn_commit maps a virtual pool's run: the most
+   headroom gpu_commit_room keeps (0: no cap); runs mapped only thanks to it. */
+static uint64_t g_commit_room_cap;
+static uint32_t g_vpool_tight;
 
 void o2n_nvn_set_buffer_headroom(uint32_t mib)
 {
@@ -3539,6 +3543,10 @@ static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, ui
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     uint64_t room = buf_room ? buf_room
                     : need <= GPU_MAP_SMALL ? g_map_small_headroom : g_map_headroom;
+    const uint64_t full_room = room;
+    if (g_commit_room_cap && room > g_commit_room_cap) {
+        room = g_commit_room_cap; /* a virtual pool's run (o2n_nvn_commit) */
+    }
     /* The memory reserve (memory_reserve_mib) is kept for the game too: part
        of the headroom, given back first when the rest is short. */
     uint64_t held = o2n_nvn_reserve_held();
@@ -3565,6 +3573,16 @@ static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, ui
         }
         return k_fail;
     }
+    if (g_commit_room_cap && used + need + full_room > total) {
+        const uint32_t n = ++g_vpool_tight;
+        if (n <= 4 || !(n & (n - 1))) {
+            O2N_INFO("NVN: memory pool %u: 0x%lx bytes of a virtual pool's pages mapped for the "
+                     "GPU with %lu MiB free (%lu MiB kept for the game instead of %lu; %u such "
+                     "runs)",
+                     slot, (unsigned long)size, (unsigned long)((total - used) >> 20),
+                     (unsigned long)(room >> 20), (unsigned long)(full_room >> 20), n);
+        }
+    }
     uint32_t rc = o2n_commit_range(&g_o2n_commit, addr, size);
     if (rc) {
         O2N_ERR("NVN: memory pool %u: mapping 0x%lx bytes of lazy memory failed: 0x%x", slot,
@@ -3573,9 +3591,22 @@ static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, ui
     return rc;
 }
 
+/* A run of a virtual pool's pages (nvn_vpool.c run_map): the game's render
+   targets and their depth. A refused run leaves the texture on the pool's
+   unmapped pages, and the GPU faults there: EVT159, at the first gameplay
+   frame, pool 13's 2 MiB for virtual pool 14 was refused with 56 MiB free
+   (128 kept); queue 1 read a 960x540 target there, the channel failed and
+   the game stopped. A buffer without room only draws wrong (the stand-in
+   block), so these runs keep VPOOL_HEADROOM instead, after the same
+   reclaim pass. */
+#define VPOOL_HEADROOM (16ull << 20)
+
 uint32_t o2n_nvn_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size)
 {
-    return gpu_commit(h, slot, addr, size);
+    g_commit_room_cap = VPOOL_HEADROOM;
+    uint32_t rc = gpu_commit(h, slot, addr, size);
+    g_commit_room_cap = 0;
+    return rc;
 }
 
 /* Gives back the all-zero chunks of lazy memory wholly inside [addr, addr +

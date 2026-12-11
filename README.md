@@ -20,7 +20,7 @@ Other games are untested.
 This fork works toward Zelda: Ocarina of Time (title `01003b3f305ea000`,
 version 131072). The profile is [games/oot-test](games/oot-test/profile.ini).
 Each test build on the console is an "EVT" with its own version, and the
-commits are named after it. The latest is EVT159, version `0.1.109-evt159`.
+commits are named after it. The latest is EVT160, version `0.1.110-evt160`.
 [Stage prints](#stage-prints) has a console screenshot of each test run.
 
 ### Where it stands (2026-12-11)
@@ -781,6 +781,20 @@ commits are named after it. The latest is EVT159, version `0.1.109-evt159`.
     index, so later queries of that buffer need no service call.
   - Pool 73's four buffers took 0.3 MiB in all. Their 2 MiB window would
     have needed 2 MiB with 128 kept.
+- EVT159's result: a GPU page fault at the first gameplay frame (no
+  print):
+  - The buffer blocks worked: 85 made (22 MiB), none refused.
+  - Memory went down to 18 MiB free while the scene loaded. Pool 13's
+    2 MiB for virtual pool 14 was then refused with 56 MiB free, because
+    128 MiB are kept for the game.
+  - Pool 14 holds the game's render targets. A 960x540 target stayed on
+    the pool's unmapped pages, queue 1 read there, the GPU channel failed
+    and the game stopped. EVT81 and EVT90 faulted in pool 14 the same way.
+
+  EVT160 lets a virtual pool's pages keep 16 MiB for the game instead of
+  128, after the same reclaim pass. A buffer without room only draws
+  wrong, but a render target without pages stops the GPU. A log line
+  counts the runs that were mapped only thanks to the smaller headroom.
 
 ### Stage prints
 

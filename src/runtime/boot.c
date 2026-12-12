@@ -1514,6 +1514,54 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_tiled_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->tiled_cache_bad_line);
     }
+    if (gi->zcull_bad_line) {
+        FAIL("%s line %u: gpu_zcull must be on or off", O2N_GAME_INFO_NAME, gi->zcull_bad_line);
+    }
+    if (gi->trails_bad_line) {
+        FAIL("%s line %u: gpu_trails must be on, off or mesh", O2N_GAME_INFO_NAME,
+             gi->trails_bad_line);
+    }
+    if (gi->compute_wait_bad_line) {
+        FAIL("%s line %u: gpu_compute_wait must be off, on, alternate or draws", O2N_GAME_INFO_NAME,
+             gi->compute_wait_bad_line);
+    }
+    if (gi->cond_wait_bad_line) {
+        FAIL("%s line %u: gpu_cond_wait must be off, on, needed or stores", O2N_GAME_INFO_NAME,
+             gi->cond_wait_bad_line);
+    }
+    if (gi->copy_sync_bad_line) {
+        FAIL("%s line %u: gpu_copy_sync must be on or off", O2N_GAME_INFO_NAME,
+             gi->copy_sync_bad_line);
+    }
+    if (gi->depth_equal_bad_line) {
+        FAIL("%s line %u: gpu_depth_equal must be equal or lequal", O2N_GAME_INFO_NAME,
+             gi->depth_equal_bad_line);
+    }
+    if (gi->backoff_bad_line) {
+        FAIL("%s line %u: memory_backoff_ms must be 0 to 60000", O2N_GAME_INFO_NAME,
+             gi->backoff_bad_line);
+    }
+    if (gi->headroom_bad_line) {
+        FAIL("%s line %u: gpu_map_headroom_mib and gpu_map_small_headroom_mib must be 0 to 1024",
+             O2N_GAME_INFO_NAME, gi->headroom_bad_line);
+    }
+    if (gi->buffer_headroom_bad_line) {
+        FAIL("%s line %u: gpu_map_buffer_headroom_mib must be 0 to 1024", O2N_GAME_INFO_NAME,
+             gi->buffer_headroom_bad_line);
+    }
+    if (gi->pool_share_bad_line) {
+        FAIL("%s line %u: gpu_pool_share_kib must be 0 or a power of two from 128 to 4096",
+             O2N_GAME_INFO_NAME, gi->pool_share_bad_line);
+    }
+    if (gi->reserve_bad_line) {
+        FAIL("%s line %u: memory_reserve_mib must be 0 to 256", O2N_GAME_INFO_NAME,
+             gi->reserve_bad_line);
+    }
+    if (gi->mesh_bad_line) {
+        FAIL("%s line %u: gpu_mesh_task_args, gpu_mesh_indexed and gpu_mesh_cull must be on or "
+             "off",
+             O2N_GAME_INFO_NAME, gi->mesh_bad_line);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -2165,6 +2213,109 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME,
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "" : ", in turns (alternate)",
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "on" : "alternate");
+    }
+    o2n_nvn_set_zcull(!gi->zcull_off);
+    if (gi->zcull_off) {
+        O2N_INFO("%s: the game's queues are made without Zcull (gpu_zcull off)",
+                 O2N_GAME_INFO_NAME);
+    }
+    o2n_nvn_set_trails(gi->trails_off == 0, gi->trails_off != 1);
+    if (gi->trails_off == 2) {
+        O2N_INFO("%s: the mesh trail alone on the GPU (gpu_trails mesh): a timestamp after "
+                 "each step of a mesh draw, no wait; no compute trail",
+                 O2N_GAME_INFO_NAME);
+    } else if (gi->trails_off) {
+        O2N_INFO("%s: no compute or mesh trail on the GPU (gpu_trails off): the game's "
+                 "dispatches overlap where its barriers allow; stall reports show no trails",
+                 O2N_GAME_INFO_NAME);
+    }
+    o2n_nvn_set_compute_wait(gi->compute_wait);
+    if (gi->compute_wait != O2N_COMPUTE_WAIT_OFF) {
+        O2N_INFO("%s: %s after compute work no game barrier waited for wait for it%s "
+                 "(gpu_compute_wait %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS ? "draws, signals and fences"
+                                                           : "draws and dispatches",
+                 gi->compute_wait == O2N_COMPUTE_WAIT_ALTERNATE ? ", in turns (alternate)" : "",
+                 gi->compute_wait == O2N_COMPUTE_WAIT_ON      ? "on"
+                 : gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS ? "draws"
+                                                              : "alternate");
+    }
+    o2n_nvn_set_cond_wait(gi->cond_wait);
+    if (gi->cond_wait != O2N_COND_WAIT_OFF) {
+        O2N_INFO("%s: the first draw or clear under each conditional rendering condition "
+                 "waits for the work before it%s (gpu_cond_wait %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->cond_wait == O2N_COND_WAIT_STORES
+                     ? " when its counters may have been written since the last full wait "
+                       "(draws whose shaders store to memory included)"
+                 : gi->cond_wait == O2N_COND_WAIT_NEEDED
+                     ? " when its counters may have been written since the last full wait"
+                     : "",
+                 gi->cond_wait == O2N_COND_WAIT_STORES   ? "stores"
+                 : gi->cond_wait == O2N_COND_WAIT_NEEDED ? "needed"
+                                                         : "on");
+    }
+    o2n_nvn_set_copy_sync(gi->copy_sync != 0);
+    if (gi->copy_sync) {
+        O2N_INFO("%s: each run of copies waits for the 3D engine's earlier work, and the work "
+                 "after it for the copy engine (semaphores the channel waits for; "
+                 "gpu_copy_sync on)",
+                 O2N_GAME_INFO_NAME);
+    }
+    o2n_nvn_set_depth_equal(gi->depth_equal != 0);
+    if (gi->depth_equal) {
+        O2N_INFO("%s: the game's draws that test depth equal without writing it test less or "
+                 "equal (gpu_depth_equal lequal)",
+                 O2N_GAME_INFO_NAME);
+    }
+    o2n_reclaim_set_backoff(gi->backoff_ms);
+    if (gi->backoff_ms) {
+        O2N_INFO("%s: a packing stage or a graphics service reclaim pass that finds under 1 MiB "
+                 "turns that off for %u ms (memory_backoff_ms)",
+                 O2N_GAME_INFO_NAME, gi->backoff_ms);
+    }
+    {
+        uint32_t big = gi->headroom_set ? gi->headroom_mib : 128;
+        uint32_t small = gi->small_headroom_set ? gi->small_headroom_mib : big;
+        o2n_nvn_set_map_headroom(big, small);
+        if (gi->headroom_set || gi->small_headroom_set) {
+            O2N_INFO("%s: GPU maps of lazy memory leave %u MiB free for the game, %u MiB for "
+                     "maps of 1 MiB or less (gpu_map_headroom_mib, gpu_map_small_headroom_mib)",
+                     O2N_GAME_INFO_NAME, big, small);
+        }
+    }
+    o2n_nvn_set_buffer_headroom(gi->buffer_headroom_mib);
+    if (gi->buffer_headroom_mib) {
+        O2N_INFO("%s: a buffer whose 2 MiB window finds no room gets a GPU block over its "
+                 "256 KiB grains while %u MiB stay free (gpu_map_buffer_headroom_mib)",
+                 O2N_GAME_INFO_NAME, gi->buffer_headroom_mib);
+    }
+    o2n_nvn_set_pool_share(gi->pool_share_kib);
+    if (gi->pool_share_kib) {
+        O2N_INFO("%s: memory pools of 64 KiB or less share GPU blocks over %u KiB windows of lazy "
+                 "memory (gpu_pool_share_kib)",
+                 O2N_GAME_INFO_NAME, gi->pool_share_kib);
+    }
+    o2n_nvn_set_reserve(gi->reserve_mib);
+    if (gi->reserve_mib) {
+        O2N_INFO("%s: %u MiB held from the first frame on for maps that find no memory, given "
+                 "back 16 MiB at a time (memory_reserve_mib)",
+                 O2N_GAME_INFO_NAME, gi->reserve_mib & ~7u);
+    }
+    o2n_nvn_set_mesh_task_args(gi->mesh_task_args != 0);
+    o2n_nvn_set_mesh_indexed(gi->mesh_indexed != 0);
+    o2n_nvn_set_mesh_cull(gi->mesh_cull != 0);
+    if (gi->mesh_cull) {
+        O2N_INFO("%s: mesh draws drop their primitives with a vertex at an all-zero or not "
+                 "finite position (gpu_mesh_cull on)",
+                 O2N_GAME_INFO_NAME);
+    }
+    if (gi->mesh_task_args || gi->mesh_indexed) {
+        O2N_INFO("%s: mesh draws: gpu_mesh_task_args %s (task shaders write the mesh "
+                 "arguments), gpu_mesh_indexed %s (indexed where the pack has the vertex shader)",
+                 O2N_GAME_INFO_NAME, gi->mesh_task_args ? "on" : "off",
+                 gi->mesh_indexed ? "on" : "off");
     }
     o2n_nvn_set_cached_pools(gi->cached_pools);
     O2N_INFO("%s: the game's CPU-cached memory pools are %s for the CPU in their GPU memory "

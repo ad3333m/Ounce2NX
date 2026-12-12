@@ -232,6 +232,51 @@ void o2n_nvn_set_clear_skip(uint32_t mode);
 
 /* gpu_tiled_cache (o2n/config.h, O2N_TILED_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_tiled_cache(uint32_t mode);
+/* gpu_zcull (o2n/config.h): false makes the game's queues without Zcull. Boot,
+   before the game. */
+void o2n_nvn_set_zcull(bool on);
+/* gpu_trails (o2n/config.h): whether the compute trail and the mesh trail
+   run. Boot, before the game. */
+void o2n_nvn_set_trails(bool compute, bool mesh);
+/* gpu_compute_wait (o2n/config.h, O2N_COMPUTE_WAIT_*). Boot, before the
+   game. */
+void o2n_nvn_set_compute_wait(uint32_t mode);
+/* gpu_cond_wait (o2n/config.h, O2N_COND_WAIT_*): whether the first draw or
+   clear under each conditional rendering condition waits for the work
+   before it, always or when needed. Boot, before the game. */
+void o2n_nvn_set_cond_wait(uint32_t mode);
+/* gpu_copy_sync (o2n/config.h): fence each run of copies against the 3D
+   engine. */
+void o2n_nvn_set_copy_sync(bool on);
+/* gpu_depth_equal (o2n/config.h): draws that test depth equal without
+   writing it test less or equal. */
+void o2n_nvn_set_depth_equal(bool lequal);
+/* gpu_map_headroom_mib, gpu_map_small_headroom_mib (o2n/config.h): MiB left
+   free when lazy memory is mapped for the GPU, for any map and for maps of
+   1 MiB or less. Boot, before the game. */
+void o2n_nvn_set_map_headroom(uint32_t mib, uint32_t small_mib);
+/* gpu_map_buffer_headroom_mib (o2n/config.h): MiB left free when a buffer
+   whose window finds no room gets a block of its own, 0 for none. Boot,
+   before the game. */
+void o2n_nvn_set_buffer_headroom(uint32_t mib);
+/* gpu_pool_share_kib (o2n/config.h): the window of shared GPU blocks for
+   small pools in KiB, 0 for none. Boot, before the game. */
+void o2n_nvn_set_pool_share(uint32_t kib);
+/* memory_reserve_mib (o2n/config.h): MiB to hold (in 8 MiB steps), 0 for
+   none. Boot, before the game. The supervisor takes what is missing when
+   free_now leaves floor free after it (o2n_nvn_reserve_take: returns the
+   bytes taken), gives it back in parts when a map found no memory
+   (o2n_nvn_reserve_give: returns the bytes given back); held: bytes held now. */
+void o2n_nvn_set_reserve(uint32_t mib);
+/* gpu_mesh_task_args, gpu_mesh_indexed (o2n/config.h). Boot, before the game. */
+void o2n_nvn_set_mesh_task_args(bool on);
+void o2n_nvn_set_mesh_indexed(bool on);
+/* gpu_mesh_cull (o2n/config.h): drop mesh primitives with a vertex at an
+   all-zero or not finite position. Boot, before the game. */
+void o2n_nvn_set_mesh_cull(bool on);
+uint64_t o2n_nvn_reserve_take(uint64_t free_now, uint64_t floor);
+uint64_t o2n_nvn_reserve_give(uint64_t bytes);
+uint64_t o2n_nvn_reserve_held(void);
 /* gpu_cached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */
 void o2n_nvn_set_cached_pools(uint32_t mode);
 /* gpu_pool_parts (o2n/config.h): MiB, 0 for none. Boot, before the game. */
@@ -263,6 +308,11 @@ void o2n_nvn_set_max_anisotropy(uint32_t max);
    queue's GPU progress and the syncs the GPU has not passed. Waits at most
    1 us per fence. */
 uint32_t o2n_nvn_health(void *ctx);
+/* Stall report (nvn_dk.c), from any thread: whether the graphics service
+   thread is waiting inside deko3d for a queue's GPU (its own command memory
+   or fence ring), and for how long. Reads two words only. Returns the
+   longer wait in ms (0: none). */
+uint32_t o2n_nvn_dk_wait_note(void);
 /* Frame pacing (nvn_dk.c), run on the graphics service thread through
    o2n_gfx_run when the game goes to the background: logs the summary of the
    frames since the last one (at least 60), which a run ended from HOME

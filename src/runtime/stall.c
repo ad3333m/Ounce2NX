@@ -25,8 +25,15 @@
 #include "o2n/stall.h"
 #include "o2n/util.h"
 
-#define STALL_FIRST_NS (15ull * 1000000000ull)
-#define STALL_AGAIN_NS (60ull * 1000000000ull)
+/* EVT118, EVT122 and EVT129 stopped 25 presents into Zelda's gameplay: the
+   GPU paused about 12 s between two of queue 1's mesh draws, then ran its
+   backlog at full speed. The graphics service gave up at 20 s. The report at
+   15 s came after the GPU had moved on, so it could not show what the GPU
+   waited on: the oldest list it had not passed already held nothing. The
+   first report now comes at 5 s, inside such a pause, and the second at
+   15 s. */
+#define STALL_FIRST_NS (5ull * 1000000000ull)
+#define STALL_AGAIN_NS (10ull * 1000000000ull)
 #define STALL_MAX_REPORTS 4
 #define STALL_FRAMES 16
 #define STALL_THREADS (O2N_GATE_MAX_THREADS + 1)
@@ -540,6 +547,9 @@ static void report(void)
     line[len] = 0;
     O2N_INFO("stall: game SVCs in the last 5 s:%s", len ? line : " none");
 
+    /* The graphics service's wait for a GPU after which the report reads
+       the NVN state from this thread. */
+    enum { STALL_GPU_WAIT_MS = 10000 };
     /* Only an idle mailbox: a call that overran would mark the service
        stuck, and graphics would stop for good. A game that keeps the
        service busy leaves it idle between its calls: up to 1 s for that. */
@@ -547,11 +557,8 @@ static void report(void)
     for (int k = 0; k < 100 && o2n_gfx_busy(&op) && !o2n_gfx_stuck(); k++) {
         svcSleepThread(10000000);
     }
-    /* Still busy: a call that runs on may overrun its 20 s in the next
-       seconds (the stall began 15 s ago); wait for that, up to 8 s. */
-    for (int k = 0; k < 80 && o2n_gfx_busy(&op) && !o2n_gfx_stuck(); k++) {
-        svcSleepThread(100000000);
-    }
+    /* Up to EVT146 it then waited up to 8 s more for a call to overrun the
+       deadline (20 s then, NVN_RPC_MS 90 s now), to read the report below. */
     if (o2n_gfx_busy(&op) && o2n_gfx_stuck()) {
         /* A call overran: the service thread waits in it (for the GPU, as a
            rule) and will not take the report. Read it from here: it only
@@ -561,9 +568,20 @@ static void report(void)
                  op);
         o2n_nvn_health(NULL);
     } else if (o2n_gfx_busy(&op)) {
-        O2N_INFO("stall: the graphics service mailbox is busy (last operation %u); no NVN "
-                 "report",
-                 op);
+        O2N_INFO("stall: the graphics service mailbox is busy (last operation %u)", op);
+        const uint32_t waited = o2n_nvn_dk_wait_note();
+        if (waited >= STALL_GPU_WAIT_MS) {
+            /* EVT147: it waits for a GPU, as a stuck call does: the report
+               is read from here (EVT146's longer deadline left both
+               reports without one). */
+            O2N_INFO("stall: it has waited %u ms for a GPU; the NVN report is read from this "
+                     "thread",
+                     waited);
+            o2n_nvn_health(NULL);
+        } else {
+            O2N_INFO("stall: no NVN report (the graphics service has waited %u ms for a GPU)",
+                     waited);
+        }
     } else {
         uint32_t rc = o2n_gfx_run(o2n_nvn_health, NULL, 20000);
         if (rc) {
@@ -1508,6 +1526,13 @@ void o2n_stall_tick(void)
     u64 now = armGetSystemTick();
     if (f != g_last_frames) {
         uint32_t recent = f - g_last_frames;
+        if (g_reports_this_stall) {
+            /* EVT146: a GPU that crawled through a frame may finish it. */
+            O2N_INFO("stall: frames presented again after %lu ms without one (%u frames "
+                     "since game entry)",
+                     (unsigned long)(armTicksToNs(now - g_last_change) / 1000000ull),
+                     f - g_base_frames);
+        }
         g_last_frames = f;
         g_last_change = now;
         g_reports_this_stall = 0;
@@ -1537,7 +1562,8 @@ void o2n_stall_tick(void)
     uint64_t idle = armTicksToNs(now - g_last_change);
     uint64_t due = STALL_FIRST_NS + STALL_AGAIN_NS * g_reports_this_stall;
     if (idle >= due) {
-        O2N_INFO("stall: no frame presented for %lu s (%u frames since game entry); report %u",
+        O2N_INFO("stall: no frame presented for %lu s (%u frames since game entry); report %u "
+                 "(a stall is reported at 5 s and 15 s)",
                  (unsigned long)(idle / 1000000000ull), f - g_base_frames, g_reports + 1);
         report();
         g_reports_this_stall++;

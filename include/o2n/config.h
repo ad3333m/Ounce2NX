@@ -298,6 +298,18 @@ typedef struct {
 enum { O2N_BARRIER_L2_OFF = 0, O2N_BARRIER_L2_ON = 1, O2N_BARRIER_L2_ALTERNATE = 2 };
 enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE = 2 };
 enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
+enum {
+    O2N_COMPUTE_WAIT_OFF = 0,
+    O2N_COMPUTE_WAIT_ON = 1,
+    O2N_COMPUTE_WAIT_ALTERNATE = 2,
+    O2N_COMPUTE_WAIT_DRAWS = 3
+};
+enum {
+    O2N_COND_WAIT_OFF = 0,
+    O2N_COND_WAIT_ON = 1,
+    O2N_COND_WAIT_NEEDED = 2,
+    O2N_COND_WAIT_STORES = 3
+};
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
 enum { O2N_CACHED_POOLS_UNCACHED = 0, O2N_CACHED_POOLS_CACHED = 1 };
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
@@ -465,6 +477,160 @@ typedef struct {
        boot refuses. */
     uint32_t tiled_cache;
     uint32_t tiled_cache_bad_line;
+    /* gpu_zcull = on | off: whether the game's queues use the GPU's Zcull
+       (coarse depth culling by screen tile; on, the default, 0, as deko3d
+       does) or are made without it (off, 1: no Zcull context, no Zcull
+       region; per-pixel depth tests are unchanged). An invalid line sets
+       zcull_bad_line; the boot refuses. */
+    uint32_t zcull_off;
+    uint32_t zcull_bad_line;
+    /* gpu_trails = on | off: whether the runtime's GPU trails run (on, the
+       default, 0): a timestamp before and after every dispatch of the
+       game's compute queues, the second behind a wait for the dispatch
+       (the compute trail), and timestamps after every step of an emulated
+       mesh draw (the mesh trail). The stall report reads them. off (1)
+       leaves both out: the game's dispatches then overlap where its own
+       barriers allow, as on its console (Zelda: 84 of 123 dispatches a
+       frame have no barrier of the game's between them). mesh (2) keeps
+       the mesh trail alone: timestamps, no wait (EVT146: where the GPU is
+       when a frame takes seconds). An invalid line sets trails_bad_line;
+       the boot refuses. */
+    uint32_t trails_off;
+    uint32_t trails_bad_line;
+    /* gpu_compute_wait = off | on | alternate | draws (O2N_COMPUTE_WAIT_*): whether
+       a draw, dispatch, mesh draw, event signal or fence that follows
+       compute work on its queue with no game barrier that waited for that
+       work waits for it first (a primitives barrier, the texture and
+       shader caches invalidated). off, the default, sends only the game's
+       barriers, and deko3d lets those dispatches and draws overlap. Zelda
+       (EVT134) draws its final picture right after the dispatch that
+       writes it, with no barrier, about 100 of its dispatches a frame
+       follow others with none, and the picture has stale screen blocks.
+       alternate switches with every frame pacing summary, like
+       gpu_barrier_l2. draws waits only before draws, mesh draws, event
+       signals and fences; dispatches still overlap (EVT135: on, about 80
+       waits a frame between dispatches, took Zelda's frames from about 50
+       to 110 ms). An invalid line sets compute_wait_bad_line; the boot
+       refuses. */
+    uint32_t compute_wait;
+    uint32_t compute_wait_bad_line;
+    /* gpu_cond_wait = off | on | needed | stores (O2N_COND_WAIT_*): whether
+       the
+       first draw or clear under a condition the game set with
+       SetRenderEnableConditional waits for all the work before it (a
+       full barrier), so the two counters the condition compares have
+       landed. off, the default, never waits; on always does (EVT137:
+       about 225 waits a frame in Zelda's temple, frames from about 50 to
+       71 ms); needed waits only when the counters may have been written
+       since the queue's last full wait: a report to them, the game's
+       compute work, a wait on a sync or an event, or more reports than
+       the runtime tracks (EVT139: about 12 waits a frame, but screen blocks
+       still flashed black); stores is needed plus the game's draws whose
+       shaders store to memory (buffers, images, atomics: the hardware
+       header's does-global-store bit), for counters a shader writes.
+       The GPU's front end reads the counters when the
+       render enable command gets there; the reports that write them are
+       written when the work before them finishes. OpenGL drivers for this
+       GPU wait for the query the same way before a conditional render
+       that must wait. An invalid line sets cond_wait_bad_line; the boot
+       refuses. */
+    uint32_t cond_wait;
+    uint32_t cond_wait_bad_line;
+    /* gpu_copy_sync = off | on: whether each run of copies on the copy
+       engine is fenced against the 3D engine (EVT141). deko3d sends texture
+       and buffer copies to the copy engine, which runs beside the 3D and
+       compute work of its channel; the full barriers around a run order
+       the 3D and compute work. on: before the run the 3D engine releases
+       a semaphore once its earlier work is done and the channel waits for
+       it before the copies; after the run the copy engine releases one
+       after its copies and the channel waits for that before the next
+       work. Zelda copies its depth prepass into the colour pass's depth
+       target, and the colour pass tests depth equal: a copy that lands
+       late leaves a range of the target with the last frame's depth
+       (black and mosaic screen blocks while the camera moves). off, the
+       default, keeps the barriers only. An invalid line sets
+       copy_sync_bad_line; the boot refuses. */
+    uint32_t copy_sync;
+    uint32_t copy_sync_bad_line;
+    /* gpu_depth_equal = equal | lequal: the depth test of the game's draws
+       that test depth equal without writing it (EVT143). Zelda draws its
+       colour pass with depth equal against a copy of its depth prepass.
+       Some frames on the console have black edges and patches where the
+       colour pass drew nothing (EVT142's 11:07:38 print; the same view 3 s
+       earlier was whole): fragments whose depth did not come out exactly
+       as the prepass's. lequal tests less or equal instead, so a fragment
+       a little nearer than the prepass's still draws. equal, the default,
+       keeps the game's test. An invalid line sets depth_equal_bad_line;
+       the boot refuses. */
+    uint32_t depth_equal;
+    uint32_t depth_equal_bad_line;
+    /* memory_backoff_ms = <ms>, 0..60000: 0 (the default) keeps every
+       memory reclaim pass and packing stage as before. Otherwise a packing
+       stage that packs less than 1 MiB turns packing off for that long (but
+       in a pass for a game thread waiting after a failed map), and a pass the
+       graphics service runs before it refuses GPU memory that gives back
+       less than 1 MiB turns the service's passes off for that long: the map
+       is refused at once and the supervisor's passes go on. An invalid line
+       sets backoff_bad_line; the boot refuses. */
+    uint32_t backoff_ms;
+    uint32_t backoff_bad_line;
+    /* gpu_map_headroom_mib = <MiB>, 0..1024, and gpu_map_small_headroom_mib
+       = <MiB>, 0..1024: memory the graphics service leaves free for the
+       game's own heap when it maps lazy memory for the GPU, for any map and
+       for maps of 1 MiB or less. Unset: 128 for both (the runtime's value).
+       An unset small headroom is the other one. An invalid line sets
+       headroom_bad_line; the boot refuses. */
+    uint32_t headroom_mib;
+    uint32_t small_headroom_mib;
+    bool headroom_set;
+    bool small_headroom_set;
+    uint32_t headroom_bad_line;
+    /* gpu_map_buffer_headroom_mib = <MiB>, 0..1024: 0 (the default) leaves
+       a buffer whose 2 MiB window finds no room reading the stand-in block.
+       Otherwise it gets a GPU block over its 256 KiB grains while that many
+       MiB stay free (256 such blocks at most), after its window's reclaim
+       pass; the block then answers later queries of that buffer without a
+       pass. An invalid line sets buffer_headroom_bad_line; the boot
+       refuses. */
+    uint32_t buffer_headroom_mib;
+    uint32_t buffer_headroom_bad_line;
+    /* gpu_pool_share_kib = <KiB>: 0 (the default) gives every memory pool
+       GPU memory blocks of its own. A power of two from 128 to 4096: a pool
+       of 64 KiB or less in lazy memory gets its range in one block over the
+       aligned window of that size that holds it, shared by the pools there
+       (nvn_dk.c share_range; the block is CPU-cached, the pools' own pages
+       uncached where they ask for it). A window whose lazy memory outside the
+       pool is more than a quarter unmapped is left out. An invalid line sets
+       pool_share_bad_line; the boot refuses. */
+    uint32_t pool_share_kib;
+    uint32_t pool_share_bad_line;
+    /* memory_reserve_mib = <MiB>, 0..256: 0 (the default) keeps no reserve.
+       Otherwise the runtime holds that much memory from the game's first
+       frame and gives it back, in parts, when a lazy chunk, a packed chunk or
+       a GPU map finds no memory (a crash turns into a slowdown); it takes it
+       again when that much is free over the reclaim mark. An invalid line
+       sets reserve_bad_line; the boot refuses. */
+    uint32_t reserve_mib;
+    uint32_t reserve_bad_line;
+    /* gpu_mesh_task_args = on|off (off, the default: meshfix runs between
+       a task dispatch and its mesh dispatch). On: the task shader's last
+       workgroup writes the mesh dispatch's and draw's arguments; it needs a
+       pack whose task shaders were wrapped by tools/shaders/o2n_mesh.py
+       from this change on (an older pack's task-fed draws then draw
+       nothing). gpu_mesh_indexed = on|off (off): mesh shaders of 3 vertices
+       a primitive draw their index words as an index buffer, when the pack
+       has their indexed vertex shader (o2n_meshbuild.py --indexed-vs; others
+       stay unindexed). gpu_mesh_cull = on|off (off, EVT153): after each
+       mesh dispatch a runtime shader drops the primitives with a vertex at
+       an all-zero or not finite position (a vertex the workgroup did not
+       write), which the Switch 1 draws as slivers from the screen's centre
+       (Zelda: the dotted lines its bloom turns into white streaks), and
+       counts them for each mesh shader. An invalid line sets
+       mesh_bad_line; the boot refuses. */
+    uint32_t mesh_task_args;
+    uint32_t mesh_indexed;
+    uint32_t mesh_cull;
+    uint32_t mesh_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU
        (O2N_CACHED_POOLS_*). The Switch 2's nvnMemoryPoolFlushMappedRange

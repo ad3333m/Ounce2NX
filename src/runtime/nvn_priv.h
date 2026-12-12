@@ -36,8 +36,12 @@
 #define NVN_PROG_BLOCK 1024
 #define NVN_PROG_BLOCKS 32 /* 32768 programs */
 
-/* RPC deadline for ordinary service-thread work; waits poll in slices. */
-#define NVN_RPC_MS 20000u
+/* RPC deadline for ordinary service-thread work; waits poll in slices.
+   Past it the graphics service is taken as stuck and every later call
+   fails. 20 s up to EVT145; EVT122 and EVT145 hit it while queue 1's GPU
+   still moved, through a frame of tens of seconds, and the game never
+   drew again. */
+#define NVN_RPC_MS 90000u
 #define NVN_WAIT_SLICE_NS 2000000ull
 
 /* --- recorded commands (nvn_cmd.h records) -------------------------------- */
@@ -203,6 +207,8 @@ enum {
     ST_DISCARD_DS,
     ST_RESOLVE_DEPTH,
     ST_PROVOKING, /* mode: 0 first vertex, 1 last (NVN2) */
+    ST_RENDER_COND, /* NVNconditionalRenderMode, counters' GPU address low, high */
+    ST_COMPUTE_OVERLAP, /* mode (NVN2 nvnCommandBufferSetComputeOverlapMode) */
 };
 
 typedef struct {
@@ -335,6 +341,11 @@ typedef struct NvnRange {
     uint64_t gpu;
     bool image; /* has deko3d's image mappings (textures can use it) */
     bool fine;  /* a texture's own block (range_get_tex): never a buffer's or a game address's */
+    /* gpu_pool_share_kib: 1 + the shared block (nvn_dk.c g_share) mb is, whose
+       GPU address is not gpu (0: mb is the range's own); share_uc: the range's
+       pages were made uncached for the CPU by the runtime, not by deko3d. */
+    uint32_t share;
+    bool share_uc;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
     struct NvnRange *next;
 } NvnRange;
@@ -581,6 +592,16 @@ typedef struct {
     /* A task shader's compute form (O2N_PACK_TASK): run by mesh_draw before
        the mesh shader, never bound as the game's compute shader. */
     uint8_t task;
+    /* A graphics shader whose hardware header says it stores to memory
+       (does-global-store: uam sets it for buffer and image stores and
+       atomics; nvn_dk.c sh_attrs). gpu_cond_wait stores. */
+    uint8_t stores;
+    /* gpu_mesh_indexed (nvn_dk.c mesh_vsi): a mesh shader's indexed
+       pass-through vertex shader (O2N_PACK_MESH_VSI_XOR), looked up at its
+       first draw with the setting on: 0 not yet, 1 found (vsi), 2 not in the
+       pack. */
+    uint8_t vsi_state;
+    void *vsi;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
 
@@ -589,11 +610,16 @@ typedef struct {
    same): mesh_i the mesh stage's index + 1 (0: none), task_i the task
    stage's; its most vertices and primitives a workgroup, vertices a
    primitive, and words a vertex (the header's enabled outputs); the task
-   shader's payload bytes and threads (control +0x5a, +0x58). */
+   shader's payload bytes and threads (control +0x5a, +0x58). From the mesh
+   shader's hardware header when its code was there (gpu_mesh_cull): the
+   components it outputs a vertex (sph_words, 0 unknown), the position's
+   first word (1 after a point size) and whether all four of the position's
+   components are among them (pos_all). */
 typedef struct {
     uint8_t mesh_i, task_i, verts, words;
     uint16_t max_v, max_p;
     uint16_t t_payload, t_threads;
+    uint8_t sph_words, pos_word, pos_all, pad;
 } NvnMeshInfo;
 
 typedef struct {
@@ -683,6 +709,16 @@ typedef struct {
     /* NVN2 SetProvokingVertexMode: 0 as the polygon state says, 1 the first
        vertex, 2 the last (nvn_dk.c rast_bind). */
     uint8_t provoking;
+    /* SetRenderEnableConditional is in force (nvn_dk.c rc_set): the GPU's
+       render enable gets rc_mode (3 equal, 4 different) and the counters at
+       rc_addr around each of the game's draws and clears; SetRenderEnable and
+       the submit's end end it. */
+    uint8_t render_cond;
+    uint32_t rc_mode;
+    uint64_t rc_addr;
+    /* gpu_cond_wait: the condition was set and nothing under it has run
+       yet (rc_begin waits for the work before it once). */
+    uint8_t rc_wait;
     /* The submit being replayed belongs to a frame the present gate does not
        show (NVN_SUBMIT_UNSHOWN): the work the shown frames repeat is left
        out (nvn_dk.c unshown_drops). */
@@ -731,10 +767,18 @@ typedef struct {
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
+    /* The game's last nvnCommandBufferSetComputeOverlapMode value on this
+       queue (ST_COMPUTE_OVERLAP; 0 before any). Service thread. */
+    uint32_t cs_overlap;
     /* Mesh draws (nvn_dk.c mesh_draw): the queue's ring of mesh outputs, made
        at its first mesh draw, and the next free byte in it. */
     DkMemBlock mesh_mem;
     uint32_t mesh_off;
+    /* gpu_copy_sync (nvn_dk.c ce_sync): the queue's 32 bytes of semaphores
+       for the copy engine fences, made at its first run of copies, and the
+       last payload. Service thread. */
+    DkMemBlock ce_sync_mem;
+    uint32_t ce_sync_seq;
     /* GPU command list (GPFIFO) entries the open list makes at its submit,
        roughly (nvn_dk.c list_ents); replay ends the list past
        LIST_ENTS_MAX. Service thread. */

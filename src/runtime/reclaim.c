@@ -115,6 +115,61 @@ static struct {
     uint64_t pack_bytes; /* packed by passes, in all */
 } g_stat;
 
+/* memory_backoff_ms (o2n/config.h). Near the limit (EVT121, EVT124, EVT127)
+   the graphics service's own passes, run before it refuses GPU memory
+   (o2n_reclaim_now), scanned and then packed for up to PACK_STAGE_NS every
+   RECLAIM_NOW_EVERY_NS; the stages packed 0-4 MiB in 254-305 ms each, and
+   game threads waited 178-348 ms a frame on the service ("service thread 359
+   ms, most in pool range"). With a backoff, what found under BACKOFF_WORTH
+   is not run again for that long: a packing stage (in any pass but the
+   supervisor's for a game thread waiting after a failed map, or packing
+   ahead), and a service pass (the GPU map is then refused at once, as after
+   a pass that found too little; the supervisor's passes go on). */
+#define BACKOFF_WORTH (1ull << 20)
+static uint64_t g_backoff_ns;
+static u64 g_pack_quiet_until, g_now_quiet_until; /* system ticks; 0: none */
+static uint64_t g_pack_quiets, g_pack_skips, g_now_quiets, g_now_skips;
+static bool g_service_ran; /* the service's last o2n_reclaim_now ran a pass (service thread) */
+
+/* EVT162: a graphics service pass (o2n_reclaim_now) runs no packing stage
+   itself. EVT161: each ran one of up to PACK_STAGE_NS at the service's
+   priority, and every game thread calling the service waited for it (pool 73
+   buffer blocks: 343-358 ms a call; frames of 350-880 ms, "pool range" 44 ms
+   a frame on average). EVT159-160 ran no service pass for buffer windows, and
+   without those stages packing fell behind and the game ran out of memory.
+   So the pass leaves what it still wants in g_pack_ask, and the supervisor's
+   next tick (pack_asked) packs it, at most every RECLAIM_NOW_EVERY_NS like the
+   service's passes, reading at the low priority of its own stages. */
+static uint64_t g_pack_ask;
+static u64 g_pack_ask_last;
+static uint64_t g_pack_asks, g_pack_ask_stages, g_pack_ask_bytes, g_pack_ask_ns;
+
+void o2n_reclaim_set_backoff(uint32_t ms)
+{
+    g_backoff_ns = (uint64_t)ms * 1000000ull;
+}
+
+static bool quiet_now(const u64 *until)
+{
+    u64 u = __atomic_load_n(until, __ATOMIC_RELAXED);
+    return g_backoff_ns && u && (int64_t)(armGetSystemTick() - u) < 0;
+}
+
+/* After something asked for `asked` bytes gave back got: quiet for the
+   backoff if it found too little. Logs the first time for each kind. */
+static void quiet_after(u64 *until, uint64_t *count, uint64_t got, uint64_t asked,
+                        const char *what)
+{
+    if (!g_backoff_ns || got >= BACKOFF_WORTH || got >= asked) {
+        return;
+    }
+    __atomic_store_n(until, armGetSystemTick() + armNsToTicks(g_backoff_ns), __ATOMIC_RELAXED);
+    if ((*count)++ == 0) {
+        O2N_INFO("memory reclaim: %s found %lu KiB; off for %lu ms (memory_backoff_ms)", what,
+                 (unsigned long)(got >> 10), (unsigned long)(g_backoff_ns / 1000000ull));
+    }
+}
+
 void o2n_pause_lock(void)
 {
     while (__atomic_exchange_n(&g_pause_lock, 1, __ATOMIC_ACQUIRE)) {
@@ -1102,12 +1157,16 @@ static void prescan_low(uint64_t want)
 }
 
 /* failed: a map has failed (the game's, or the runtime's own of given-back
-   memory): the reused runs of the kept data may go too, last. */
-static uint64_t pass(uint64_t want, bool background, bool failed)
+   memory): the reused runs of the kept data may go too, last. service: the
+   graphics service's pass (o2n_reclaim_now), else the supervisor's. */
+static uint64_t pass(uint64_t want, bool background, bool failed, bool service)
 {
     if (!g_ready || !g_o2n_commit.enabled || !want ||
         __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
         return 0;
+    }
+    if (service) {
+        g_service_ran = true;
     }
     if (want > RECLAIM_MAX_PASS) {
         want = RECLAIM_MAX_PASS;
@@ -1132,9 +1191,24 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
     }
     /* Then packing: unused chunks kept compressed (o2n/pack.h). */
     if (!stopped && got < want && o2n_pack_on()) {
-        uint64_t packed = pack_stage(want - got, gap_ns, !failed, &stopped);
-        got += packed;
-        g_stat.pack_bytes += packed;
+        if (service) {
+            /* The supervisor packs it (g_pack_ask). */
+            uint64_t asked = want - got;
+            if (asked > __atomic_load_n(&g_pack_ask, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&g_pack_ask, asked, __ATOMIC_RELEASE);
+            }
+            g_pack_asks++;
+        } else if (!failed && quiet_now(&g_pack_quiet_until)) {
+            g_pack_skips++;
+        } else {
+            uint64_t asked = want - got;
+            uint64_t packed = pack_stage(asked, gap_ns, !failed, &stopped);
+            got += packed;
+            g_stat.pack_bytes += packed;
+            if (!stopped) {
+                quiet_after(&g_pack_quiet_until, &g_pack_quiets, packed, asked, "a packing stage");
+            }
+        }
     }
     /* Then the data finalized pools left (o2n/giveback.h O2nGbKeep): only
        when memory must be found (below RECLAIM_URGENT, a failed map, the
@@ -1190,6 +1264,9 @@ static void pack_early(uint64_t left)
     if (g_pack_early_last && armTicksToNs(now - g_pack_early_last) < PACK_EARLY_EVERY_NS) {
         return;
     }
+    if (quiet_now(&g_pack_quiet_until)) {
+        return;
+    }
     if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
         return;
     }
@@ -1198,7 +1275,110 @@ static void pack_early(uint64_t left)
     uint64_t got = pack_stage(PACK_MAX_PASS, RECLAIM_BG_GAP_NS, true, &stopped);
     g_stat.pack_bytes += got;
     g_stat.bytes += got;
+    if (!stopped) {
+        quiet_after(&g_pack_quiet_until, &g_pack_quiets, got, PACK_MAX_PASS,
+                    "a packing stage ahead of need");
+    }
     __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+}
+
+/* The packing stage a graphics service pass left (g_pack_ask), on the
+   supervisor: whatever the free memory reads (the GPU's headroom is what
+   was short). */
+static void pack_asked(void)
+{
+    if (!__atomic_load_n(&g_pack_ask, __ATOMIC_ACQUIRE) || !g_ready ||
+        !g_o2n_commit.enabled || !o2n_pack_on()) {
+        return;
+    }
+    u64 now = armGetSystemTick();
+    if (g_pack_ask_last && armTicksToNs(now - g_pack_ask_last) < RECLAIM_NOW_EVERY_NS) {
+        return;
+    }
+    if (quiet_now(&g_pack_quiet_until)) {
+        return;
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint64_t ask = __atomic_exchange_n(&g_pack_ask, 0, __ATOMIC_ACQ_REL);
+    if (!ask) {
+        __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    g_pack_ask_last = now;
+    g_pack_early_last = now; /* a packing stage too: pack_early waits from here */
+    bool stopped = false;
+    uint64_t got = pack_stage(ask, RECLAIM_GAP_NS, true, &stopped);
+    uint64_t ns = armTicksToNs(armGetSystemTick() - now);
+    g_stat.pack_bytes += got;
+    g_stat.bytes += got;
+    g_pack_ask_stages++;
+    g_pack_ask_bytes += got;
+    g_pack_ask_ns += ns;
+    if (!stopped) {
+        quiet_after(&g_pack_quiet_until, &g_pack_quiets, got, ask,
+                    "a packing stage for the graphics service");
+    }
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+    if (g_pack_ask_stages <= 4 || !(g_pack_ask_stages & (g_pack_ask_stages - 1))) {
+        O2N_INFO("memory packing: stage %lu for the graphics service's passes, on the supervisor: "
+                 "%lu MiB packed of %lu asked in %lu ms; %lu MiB free",
+                 (unsigned long)g_pack_ask_stages, (unsigned long)(got >> 20),
+                 (unsigned long)(ask >> 20), (unsigned long)(ns / 1000000ull),
+                 (unsigned long)(free_bytes() >> 20));
+    }
+}
+
+/* memory_reserve_mib (o2n/gfx.h o2n_nvn_reserve_*). A thread waits after a
+   map that found no memory (oom: a lazy chunk, a packed chunk coming back, a
+   game map), or less than RESERVE_CRITICAL is free: RESERVE_GIVE of the
+   reserve goes back at once, before the pass (the thread tries again every 5
+   ms for 2 s). It is taken again, from the game's first frame, once
+   RESERVE_TAKE_FLOOR is left free above it (over RECLAIM_BELOW: taking it
+   starts no reclaim pass) and no part went back for RESERVE_CALM_NS. The
+   graphics service's own failed maps (o2n_reclaim_now) take a part before
+   their pass too, and skip the pass when it covers what they want. */
+#define RESERVE_GIVE (16ull << 20)
+#define RESERVE_CRITICAL (32ull << 20)
+#define RESERVE_TAKE_FLOOR (RECLAIM_BELOW + (64ull << 20))
+#define RESERVE_CALM_NS (10000ull * 1000000ull)
+static u64 g_res_gave_at;
+
+/* Gives back up to `want` (at least RESERVE_GIVE) of the reserve: the bytes. */
+static uint64_t reserve_give(uint64_t want)
+{
+    if (!o2n_nvn_reserve_held()) {
+        return 0;
+    }
+    uint64_t got = o2n_nvn_reserve_give(want > RESERVE_GIVE ? want : RESERVE_GIVE);
+    if (got) {
+        __atomic_store_n(&g_res_gave_at, armGetSystemTick(), __ATOMIC_RELAXED);
+    }
+    return got;
+}
+
+static void reserve_tick(bool oom, uint64_t *left, uint32_t frame)
+{
+    if (oom || *left < RESERVE_CRITICAL) {
+        if (reserve_give(RESERVE_GIVE)) {
+            *left = free_bytes();
+        }
+        return;
+    }
+    u64 gave = __atomic_load_n(&g_res_gave_at, __ATOMIC_RELAXED);
+    if (!frame || (gave && armTicksToNs(armGetSystemTick() - gave) < RESERVE_CALM_NS)) {
+        return;
+    }
+    static u64 tried;
+    u64 now = armGetSystemTick();
+    if (tried && armTicksToNs(now - tried) < 1000000000ull) {
+        return; /* at most once a second */
+    }
+    tried = now;
+    if (o2n_nvn_reserve_take(*left, RESERVE_TAKE_FLOOR)) {
+        *left = free_bytes();
+    }
 }
 
 void o2n_reclaim_tick(void)
@@ -1225,6 +1405,11 @@ void o2n_reclaim_tick(void)
        pass now, whatever the free memory reads (the kernel's limit is what
        failed). */
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
+    reserve_tick(oom, &left, frame);
+    if (!oom) {
+        pack_asked();
+        left = free_bytes();
+    }
     if (!oom && left >= RECLAIM_BELOW) {
         pack_early(left);
     }
@@ -1255,7 +1440,7 @@ void o2n_reclaim_tick(void)
     uint64_t passes0 = g_stat.passes, refused0 = g_stat.refused;
     uint32_t rc0 = g_stat.last_rc; /* kept for its log line, unless this pass sets one */
     g_stat.last_rc = 0;
-    uint64_t got = pass(want, left >= RECLAIM_URGENT && !oom, oom);
+    uint64_t got = pass(want, left >= RECLAIM_URGENT && !oom, oom, false);
     bool cut = g_stat.last_rc != 0;
     if (!cut) {
         g_stat.last_rc = rc0;
@@ -1323,12 +1508,27 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
     if (!g_ready) {
         return 0;
     }
+    /* memory_reserve_mib: a failed map takes the reserve first, at once. */
+    uint64_t res = failed ? reserve_give(want) : 0;
+    if (res >= want) {
+        return res;
+    }
+    want -= res;
     u64 now = armGetSystemTick();
     if (g_last_now && armTicksToNs(now - g_last_now) < RECLAIM_NOW_EVERY_NS) {
-        return 0;
+        return res;
+    }
+    if (quiet_now(&g_now_quiet_until)) {
+        g_now_skips++;
+        return res;
     }
     g_last_now = now;
-    return pass(want, false, failed);
+    g_service_ran = false;
+    uint64_t got = pass(want, false, failed, true);
+    if (g_service_ran) {
+        quiet_after(&g_now_quiet_until, &g_now_quiets, got, want, "a graphics service pass");
+    }
+    return got + res;
 }
 
 void o2n_reclaim_log_status(bool final)
@@ -1355,6 +1555,20 @@ void o2n_reclaim_log_status(bool final)
              (unsigned long)g_stat.pauses, (unsigned long)(g_stat.pause_ns_max / 1000),
              (unsigned long)g_stat.oom_passes, (unsigned long)(free_bytes() >> 20),
              (unsigned long)(resource_left() >> 10), final ? "; final" : "");
+    if (g_pack_asks) {
+        O2N_INFO("memory packing: %lu graphics service passes left packing to the supervisor; "
+                 "%lu stages there, %lu MiB packed in %lu ms",
+                 (unsigned long)g_pack_asks, (unsigned long)g_pack_ask_stages,
+                 (unsigned long)(g_pack_ask_bytes >> 20),
+                 (unsigned long)(g_pack_ask_ns / 1000000ull));
+    }
+    if (g_backoff_ns && (g_pack_quiets || g_now_quiets)) {
+        O2N_INFO("memory reclaim: backoff (%lu ms): packing off %lu times, %lu stages left out; "
+                 "graphics service passes off %lu times, %lu left out",
+                 (unsigned long)(g_backoff_ns / 1000000ull), (unsigned long)g_pack_quiets,
+                 (unsigned long)g_pack_skips, (unsigned long)g_now_quiets,
+                 (unsigned long)g_now_skips);
+    }
     log_scan();
 }
 

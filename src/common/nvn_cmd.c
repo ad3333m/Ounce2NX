@@ -45,6 +45,14 @@ void o2n_nvn_cmd_set_callback_enabled(O2nNvnCmd *c, int event, bool on)
     c->cb_off = on ? c->cb_off & ~bit : c->cb_off | bit;
 }
 
+static void drop(O2nNvnCmd *c, uint32_t why, uint32_t op, uint64_t bytes)
+{
+    c->drops++;
+    if (o2n_nvn_cmd_drop_note) {
+        o2n_nvn_cmd_drop_note(c, why, op, bytes);
+    }
+}
+
 static bool ctl_room(const O2nNvnCmd *c, size_t n)
 {
     return c->ctl && (size_t)(c->ctl_end - c->ctl) >= n;
@@ -101,7 +109,7 @@ static void close_piece(O2nNvnCmd *c, bool defer)
     if (defer) {
         c->pending = e;
     } else if (!ctl_put(c, e)) {
-        c->drops++;
+        drop(c, O2N_NVN_DROP_NO_CONTROL, 0, len);
     }
 }
 
@@ -111,7 +119,7 @@ static void flush_pending(O2nNvnCmd *c)
         uint64_t e = c->pending;
         c->pending = 0;
         if (!ctl_put(c, e)) {
-            c->drops++;
+            drop(c, O2N_NVN_DROP_NO_CONTROL, 0, ((e >> 44) & LEN_MASK) << 3);
         }
     }
 }
@@ -187,12 +195,12 @@ uint64_t o2n_nvn_cmd_end(O2nNvnCmd *c)
 void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload)
 {
     if (!c->recording) {
-        c->drops++;
+        drop(c, O2N_NVN_DROP_NOT_RECORDING, op, payload);
         return NULL;
     }
     size_t n = ((size_t)payload + 8 + 7) & ~(size_t)7;
     if (n > O2N_NVN_REC_MAX) {
-        c->drops++;
+        drop(c, O2N_NVN_DROP_TOO_BIG, op, n);
         return NULL;
     }
     flush_pending(c);
@@ -201,7 +209,7 @@ void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload)
         call_cb(c, O2N_NVN_OUT_OF_COMMAND_MEMORY, n);
         flush_pending(c);
         if (!c->cur || (size_t)(c->end - c->cur) < n) {
-            c->drops++;
+            drop(c, O2N_NVN_DROP_NO_COMMAND, op, n);
             return NULL;
         }
     }
@@ -244,7 +252,7 @@ bool o2n_nvn_cmd_call(O2nNvnCmd *c, uint64_t handle)
             return false;
         }
         if (!ctl_put(c, v)) {
-            c->drops++;
+            drop(c, O2N_NVN_DROP_CALL, 0, ((v >> 44) & LEN_MASK) << 3);
             return false;
         }
         e++;

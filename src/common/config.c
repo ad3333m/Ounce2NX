@@ -1141,6 +1141,107 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->tiled_cache_bad_line) {
                 gi->tiled_cache_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_zcull") == 0) {
+            static const char *const k_zc[] = {"on", "off"};
+            int i2 = lookup(val, k_zc, 2);
+            if (i2 >= 0) {
+                gi->zcull_off = (uint32_t)i2;
+            } else if (!gi->zcull_bad_line) {
+                gi->zcull_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_trails") == 0) {
+            static const char *const k_tr[] = {"on", "off", "mesh"};
+            int i2 = lookup(val, k_tr, 3);
+            if (i2 >= 0) {
+                gi->trails_off = (uint32_t)i2;
+            } else if (!gi->trails_bad_line) {
+                gi->trails_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_compute_wait") == 0) {
+            static const char *const k_cw[] = {"off", "on", "alternate", "draws"};
+            int i2 = lookup(val, k_cw, 4);
+            if (i2 >= 0) {
+                gi->compute_wait = (uint32_t)i2;
+            } else if (!gi->compute_wait_bad_line) {
+                gi->compute_wait_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_cond_wait") == 0) {
+            static const char *const k_cdw[] = {"off", "on", "needed", "stores"};
+            int i2 = lookup(val, k_cdw, 4);
+            if (i2 >= 0) {
+                gi->cond_wait = (uint32_t)i2;
+            } else if (!gi->cond_wait_bad_line) {
+                gi->cond_wait_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_copy_sync") == 0) {
+            static const char *const k_cps[] = {"off", "on"};
+            int i2 = lookup(val, k_cps, 2);
+            if (i2 >= 0) {
+                gi->copy_sync = (uint32_t)i2;
+            } else if (!gi->copy_sync_bad_line) {
+                gi->copy_sync_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_depth_equal") == 0) {
+            static const char *const k_deq[] = {"equal", "lequal"};
+            int i3 = lookup(val, k_deq, 2);
+            if (i3 >= 0) {
+                gi->depth_equal = (uint32_t)i3;
+            } else if (!gi->depth_equal_bad_line) {
+                gi->depth_equal_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_backoff_ms") == 0) {
+            if (parse_u64(val, &u) && u <= 60000) {
+                gi->backoff_ms = (uint32_t)u;
+            } else if (!gi->backoff_bad_line) {
+                gi->backoff_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_map_headroom_mib") == 0 ||
+                   strcmp(key, "gpu_map_small_headroom_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                if (strcmp(key, "gpu_map_small_headroom_mib") == 0) {
+                    gi->small_headroom_mib = (uint32_t)u;
+                    gi->small_headroom_set = true;
+                } else {
+                    gi->headroom_mib = (uint32_t)u;
+                    gi->headroom_set = true;
+                }
+            } else if (!gi->headroom_bad_line) {
+                gi->headroom_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_map_buffer_headroom_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                gi->buffer_headroom_mib = (uint32_t)u;
+            } else if (!gi->buffer_headroom_bad_line) {
+                gi->buffer_headroom_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_pool_share_kib") == 0) {
+            if (parse_u64(val, &u) &&
+                (u == 0 || (u >= 128 && u <= 4096 && (u & (u - 1)) == 0))) {
+                gi->pool_share_kib = (uint32_t)u;
+            } else if (!gi->pool_share_bad_line) {
+                gi->pool_share_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_task_args") == 0 ||
+                   strcmp(key, "gpu_mesh_indexed") == 0 || strcmp(key, "gpu_mesh_cull") == 0) {
+            static const char *const k_mo[] = {"off", "on"};
+            int i2 = lookup(val, k_mo, 2);
+            if (i2 < 0) {
+                if (!gi->mesh_bad_line) {
+                    gi->mesh_bad_line = lineno;
+                }
+            } else if (strcmp(key, "gpu_mesh_indexed") == 0) {
+                gi->mesh_indexed = (uint32_t)i2;
+            } else if (strcmp(key, "gpu_mesh_cull") == 0) {
+                gi->mesh_cull = (uint32_t)i2;
+            } else {
+                gi->mesh_task_args = (uint32_t)i2;
+            }
+        } else if (strcmp(key, "memory_reserve_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 256) {
+                gi->reserve_mib = (uint32_t)u;
+            } else if (!gi->reserve_bad_line) {
+                gi->reserve_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_cached_pools") == 0) {
             static const char *const k_cp[] = {"uncached", "cached"};
             int i2 = lookup(val, k_cp, 2);

@@ -18,14 +18,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
         {
             Operation operation = (Operation)node.Value;
             HelperFunctionName name;
+            // Ounce2NX: two atomics in place of the loop when the host asks for them (IGpuAccessor.QueryHostSharedStoreAtomics)
+            bool atomics = context.GpuAccessor.QueryHostSharedStoreAtomics();
 
             if (operation.StorageKind == StorageKind.SharedMemory8)
             {
-                name = HelperFunctionName.SharedStore8;
+                name = atomics ? HelperFunctionName.SharedStore8Atomic : HelperFunctionName.SharedStore8;
             }
             else if (operation.StorageKind == StorageKind.SharedMemory16)
             {
-                name = HelperFunctionName.SharedStore16;
+                name = atomics ? HelperFunctionName.SharedStore16Atomic : HelperFunctionName.SharedStore16;
             }
             else
             {

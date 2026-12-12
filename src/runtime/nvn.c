@@ -2469,7 +2469,9 @@ static bool nvnQueueInitialize(NvnQueue *q, const NvnQueueBuilder *b)
         O2N_ERR("NVN: more than %u queues", NVN_MAX_QUEUES);
         return false;
     }
-    NvnCall c = {.op = NC_QUEUE_INIT, .a = {slot, b->flags}};
+    /* a[2]: the command memory the game asked for (sizes deko3d's own,
+       GAME_CMDMEM_TIMES in nvn_dk.c). */
+    NvnCall c = {.op = NC_QUEUE_INIT, .a = {slot, b->flags, b->cmd_size}};
     if (rpc(&c) != 0) {
         g_nvn.queues[slot - 1].used = 0;
         return false;
@@ -4254,8 +4256,12 @@ static void free_prog(NvnProg *p)
    read as tools/shaders/o2n_mesh.py mesh_info reads them: +0x5f vertices a
    primitive (0: 3), +0x60 / +0x62 most vertices and primitives. The words
    a vertex come from the pack entry (nvn_dk.c load_shader): the code may be
-   given back by now. */
-static void mesh_facts(NvnMeshInfo *mi, uint32_t i, const uint8_t *ctl)
+   given back by now. The code area starts with the hardware header, whose
+   byte 0x35 enables the point size (bit 3) and the position's components
+   (bits 4..7) and bytes 0x36..0x45 the attributes' (a nibble each), in the
+   order of a vertex's words (o2n_mesh.py sph_outputs). */
+static void mesh_facts(NvnMeshInfo *mi, uint32_t i, const uint8_t *ctl, const uint8_t *code,
+                       uint32_t ncode)
 {
     uint8_t kind = ctl[0x56];
     if (kind == 6) {
@@ -4274,6 +4280,16 @@ static void mesh_facts(NvnMeshInfo *mi, uint32_t i, const uint8_t *ctl)
     mi->verts = ctl[0x5f] ? ctl[0x5f] : 3;
     mi->max_v = mv;
     mi->max_p = mp;
+    mi->sph_words = 0;
+    if (code && ncode >= 0x80) {
+        uint32_t words = (uint32_t)__builtin_popcount(code[0x35] & 0xF8u);
+        for (uint32_t b = 0x36; b < 0x46; b++) {
+            words += (uint32_t)__builtin_popcount(code[b]);
+        }
+        mi->sph_words = (uint8_t)words;
+        mi->pos_word = (uint8_t)((code[0x35] >> 3) & 1u);
+        mi->pos_all = (code[0x35] >> 4) == 0xFu;
+    }
 }
 
 static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
@@ -4304,7 +4320,7 @@ static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
             h->dctl[i] = sd[i].control;
             h->dcode[i] = code;
             h->dncode[i] = ncode;
-            mesh_facts(&h->mi, (uint32_t)i, sd[i].control);
+            mesh_facts(&h->mi, (uint32_t)i, sd[i].control, code, ncode);
         }
         if (!h->keyed[i]) {
             /* Its draws are skipped: the first 8 and every power of two
@@ -4781,6 +4797,37 @@ static void nvnQueuePresentTexture(NvnQueue *q, NvnWin *w, int idx)
 /* --- command buffers ------------------------------------------------------------------------ */
 
 #define CB(c) ((O2nNvnCmd *)(c))
+
+/* Each drop (o2n/nvn_cmd.h), as it happens (EVT147): every run since
+   EVT139 dropped records, and the per-buffer counts came only when the
+   game finalized a buffer, so not when or what. A piece dropped for want
+   of control memory loses every record in it, event signals included.
+   16 lines per kind; the counts run on. Game threads. */
+#define DROP_LINES 16u
+static uint32_t g_drop_n[O2N_NVN_DROP_KINDS];
+
+void o2n_nvn_cmd_drop_note(const O2nNvnCmd *c, uint32_t why, uint32_t op, uint64_t bytes)
+{
+    static const char *const k_why[O2N_NVN_DROP_KINDS] = {
+        "a record put while not recording", "a record over the largest size",
+        "a record (no command memory left)", "a piece of records (no control memory left)",
+        "a called list's piece (no control memory left)"};
+    if (why >= O2N_NVN_DROP_KINDS) {
+        return;
+    }
+    const uint32_t k = __atomic_add_fetch(&g_drop_n[why], 1, __ATOMIC_RELAXED);
+    if (k > DROP_LINES) {
+        return;
+    }
+    O2N_ERR("NVN: dropped %s: op %u, %lu bytes, at present %u; command memory %lu of %lu "
+            "bytes free, control %lu of %lu; callbacks off 0x%x (drop %u of this kind)",
+            k_why[why], op, (unsigned long)bytes,
+            __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED),
+            (unsigned long)(c->cur && c->end >= c->cur ? (uint64_t)(c->end - c->cur) : 0),
+            (unsigned long)c->cmd_size,
+            (unsigned long)(c->ctl && c->ctl_end >= c->ctl ? (uint64_t)(c->ctl_end - c->ctl) : 0),
+            (unsigned long)c->ctl_size, c->cb_off, k);
+}
 
 static bool nvnCommandBufferInitialize(O2nNvnCmd *c, void *d)
 {
@@ -5833,12 +5880,17 @@ static void nvnCommandBufferSetRenderEnable(O2nNvnCmd *c, uint32_t e)
     put_state1(c, ST_RENDER_ENABLE, NB(e));
 }
 
-/* deko3d has no conditional rendering: everything is drawn. */
+/* Draws and clears go on only while the two 64-bit counters at a and a + 16
+   compare as mode says (0 equal, 1 not equal). deko3d has no call for it: the
+   replay sets the 3D engine's render enable itself (nvn_dk.c ST_RENDER_COND).
+   Before, everything was drawn: the game wraps clears of depth targets it has
+   just filled by a copy in one, and those clears ran. */
 static void nvnCommandBufferSetRenderEnableConditional(O2nNvnCmd *c, int mode, uint64_t a)
 {
-    (void)mode;
-    (void)a;
-    unsupported(c, U_CONDITIONAL);
+    static bool noted;
+    uint64_t g = a ? game_buf_addr(a, 32, "SetRenderEnableConditional counters", &noted) : 0;
+    uint32_t v[3] = {(uint32_t)mode, (uint32_t)g, (uint32_t)(g >> 32)};
+    put_state(c, ST_RENDER_COND, 3, v);
 }
 
 /* NVN2 (no prototypes known; modelled on SetRenderEnable and its
@@ -7233,7 +7285,13 @@ S2(nvnCommandBufferResetDeviceMessageBuffer, S2_DEVCMD)
 S2(nvnCommandBufferResetDeviceMessageBufferDeferred, S2_DEVCMD)
 S2(nvnCommandBufferSetColorReductionEnable, S2_DTM)
 S2(nvnCommandBufferSetColorReductionThresholds, S2_DTM)
-S2(nvnCommandBufferSetComputeOverlapMode, S2_HINT)
+/* NVN2: whether the command buffer's later dispatches may overlap. Its
+   values are not known; the replay logs each one it sees, and counts the
+   waits gpu_compute_wait adds under each (nvn_dk.c compute_wait). */
+static void nvnCommandBufferSetComputeOverlapMode(O2nNvnCmd *c, uint32_t mode)
+{
+    put_state1(c, ST_COMPUTE_OVERLAP, mode);
+}
 S2(nvnCommandBufferSetComputeWorkloadPriority, S2_HINT)
 S2(nvnCommandBufferSetConservativeRasterMode, S2_S2U)
 S2(nvnCommandBufferSetExclusiveScissor, S2_S2U)

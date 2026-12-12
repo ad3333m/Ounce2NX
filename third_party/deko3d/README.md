@@ -1,4 +1,4 @@
-# deko3d command buffer and zcull size (two fixes)
+# deko3d command buffer and zcull size (two fixes, one addition)
 
 `source/dk_cmdbuf.cpp` and `source/maxwell/gpu_3d_zcull.cpp` of deko3d 0.5.0
 (upstream tag `v0.5.0`, commit `5cc144d`) and the private headers they
@@ -40,6 +40,24 @@ bits of the layer size (the same two words otherwise).
 `Device::calcZcullStorageInfo`, the only function of the library's
 `gpu_3d_zcull.o`; only the depth target bind reads it. The runtime's NVN
 start-up calls it for 8192x8192 (log: `zcull size check passed`).
+
+## The render enable (an addition)
+
+NVN's `nvnCommandBufferSetRenderEnableConditional` makes the GPU skip draws
+and clears unless two 64-bit counters in memory (at an address and 16 bytes
+past it) compare equal or different. deko3d has no call for it.
+`o2n-deko3d.patch` also adds `o2n_dkCmdBufSetRenderEnable` to
+`dk_cmdbuf.cpp`: it writes the 3D engine's render enable methods
+(`SetRenderEnableA`-`C`, 0x1550-0x1558: the counters' address and the mode,
+0 never, 1 always, 3 if equal, 4 if different). The runtime keeps the game's
+conditional calls itself and sends the condition right before each of the
+game's draws and clears under one, and mode 1 right after
+(`src/runtime/nvn_dk.c`, `rc_begin` and `rc_end`). The enable is not left
+on between them: the 3D engine then also drops what the runtime sends
+through it, such as `dkCmdBufPushData` (written with the 3D engine's
+inline-to-memory methods). One title clears depth targets it has just
+filled by a copy under such a call; drawn unconditionally, those clears
+left its main colour pass testing against a depth of 1.0.
 
 ## How it is built
 

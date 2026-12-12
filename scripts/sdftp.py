@@ -507,6 +507,90 @@ def read_tiled_cache(path):
     return v
 
 
+def read_zcull(path):
+    """The profile's 'gpu_zcull = on|off' value, or None."""
+    lines = read_key_lines(path, "gpu_zcull")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: gpu_zcull must be on or off" % at)
+    return v
+
+
+def read_trails(path):
+    """The profile's 'gpu_trails = on|off|mesh' value, or None."""
+    lines = read_key_lines(path, "gpu_trails")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off", "mesh"):
+        die("%s: gpu_trails must be on, off or mesh" % at)
+    return v
+
+
+def read_compute_wait(path):
+    """The profile's 'gpu_compute_wait = off|on|alternate|draws' value, or None."""
+    lines = read_key_lines(path, "gpu_compute_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "alternate", "draws"):
+        die("%s: gpu_compute_wait must be off, on, alternate or draws" % at)
+    return v
+
+
+def read_cond_wait(path):
+    """The profile's 'gpu_cond_wait = off|on|needed|stores' value, or None."""
+    lines = read_key_lines(path, "gpu_cond_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "needed", "stores"):
+        die("%s: gpu_cond_wait must be off, on, needed or stores" % at)
+    return v
+
+
+def read_depth_equal(path):
+    """The profile's 'gpu_depth_equal = equal|lequal' value, or None."""
+    lines = read_key_lines(path, "gpu_depth_equal")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("equal", "lequal"):
+        die("%s: gpu_depth_equal must be equal or lequal" % at)
+    return v
+
+
+def read_on_off(path, key):
+    """The profile's '<key> = on|off' value, or None."""
+    lines = read_key_lines(path, key)
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off"):
+        die("%s: %s must be on or off" % (at, key))
+    return v
+
+
+def read_number(path, key, hi):
+    """The profile's '<key> = <n>' value (0..hi), or None."""
+    lines = read_key_lines(path, key)
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if not v.isdigit() or int(v) > hi:
+        die("%s: %s must be 0 to %d" % (at, key, hi))
+    return v
+
+
 def read_cached_pools(path):
     """The profile's 'gpu_cached_pools = uncached|cached' value, or None."""
     lines = read_key_lines(path, "gpu_cached_pools")
@@ -1248,6 +1332,63 @@ def ini_text(profile):
         info += "# Whether the game's tiled cache actions reach the GPU (docs/profile.md).\n"
         info += "gpu_tiled_cache = %s\n" % tc
         print("game.ini: gpu_tiled_cache = %s" % tc)
+    zc = read_zcull(profile)
+    if zc:
+        info += "# Whether the game's queues use the GPU's Zcull (o2n/config.h).\n"
+        info += "gpu_zcull = %s\n" % zc
+        print("game.ini: gpu_zcull = %s" % zc)
+    tr = read_trails(profile)
+    if tr:
+        info += "# Whether the runtime's compute and mesh trails run on the GPU (o2n/config.h).\n"
+        info += "gpu_trails = %s\n" % tr
+        print("game.ini: gpu_trails = %s" % tr)
+    cw = read_compute_wait(profile)
+    if cw:
+        info += "# Whether draws and dispatches wait for compute work no barrier waited for (o2n/config.h).\n"
+        info += "gpu_compute_wait = %s\n" % cw
+        print("game.ini: gpu_compute_wait = %s" % cw)
+    cdw = read_cond_wait(profile)
+    if cdw:
+        info += "# Whether conditional rendering waits for the counters it compares (o2n/config.h).\n"
+        info += "gpu_cond_wait = %s\n" % cdw
+        print("game.ini: gpu_cond_wait = %s" % cdw)
+    cps = read_on_off(profile, "gpu_copy_sync")
+    if cps:
+        info += "# Whether each run of copies is fenced against the 3D engine (o2n/config.h).\n"
+        info += "gpu_copy_sync = %s\n" % cps
+        print("game.ini: gpu_copy_sync = %s" % cps)
+    deq = read_depth_equal(profile)
+    if deq:
+        info += "# The depth test of draws that test depth equal without writing it (o2n/config.h).\n"
+        info += "gpu_depth_equal = %s\n" % deq
+        print("game.ini: gpu_depth_equal = %s" % deq)
+    for key, hi, note in (("memory_backoff_ms", 60000,
+                           "How long reclaim packing or service passes that found nothing stay off"),
+                          ("gpu_map_headroom_mib", 1024,
+                           "MiB left free for the game when lazy memory is mapped for the GPU"),
+                          ("gpu_map_small_headroom_mib", 1024,
+                           "The same for GPU maps of 1 MiB or less"),
+                          ("gpu_map_buffer_headroom_mib", 1024,
+                           "MiB left free when a buffer whose window finds no room gets a "
+                           "block of its own, 0 for none"),
+                          ("gpu_pool_share_kib", 4096,
+                           "Window of the GPU blocks small pools share, 0 for none"),
+                          ("memory_reserve_mib", 256,
+                           "MiB held for maps that find no memory, 0 for none")):
+        v = read_number(profile, key, hi)
+        if v is not None:
+            info += "# %s (o2n/config.h).\n" % note
+            info += "%s = %s\n" % (key, v)
+            print("game.ini: %s = %s" % (key, v))
+    for key, note in (("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
+                      ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows"),
+                      ("gpu_mesh_cull", "Whether mesh primitives with a vertex at a zero or "
+                                        "not finite position are dropped")):
+        v = read_on_off(profile, key)
+        if v:
+            info += "# %s (o2n/config.h).\n" % note
+            info += "%s = %s\n" % (key, v)
+            print("game.ini: %s = %s" % (key, v))
     cp = read_cached_pools(profile)
     if cp:
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"

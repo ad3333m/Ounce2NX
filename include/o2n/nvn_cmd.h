@@ -72,6 +72,22 @@ typedef struct {
    turned them off (nvnCommandBufferSet{Command,Control}MemoryCallbackEnabled). */
 extern uint32_t g_o2n_nvn_cb_skipped;
 
+/* What a drop lost (drops): a record put while not recording, a record
+   over O2N_NVN_REC_MAX, a record with no command memory left, a piece of
+   records with no control memory left for its entry, or a called list's
+   piece with none. */
+#define O2N_NVN_DROP_NOT_RECORDING 0u
+#define O2N_NVN_DROP_TOO_BIG 1u
+#define O2N_NVN_DROP_NO_COMMAND 2u
+#define O2N_NVN_DROP_NO_CONTROL 3u
+#define O2N_NVN_DROP_CALL 4u
+#define O2N_NVN_DROP_KINDS 5u
+/* Called at each drop when a program defines it (the runtime's nvn.c;
+   weak here): why (O2N_NVN_DROP_*), the record's op (0 for a piece) and
+   the bytes lost. The recording thread. */
+void o2n_nvn_cmd_drop_note(const O2nNvnCmd *c, uint32_t why, uint32_t op, uint64_t bytes)
+    __attribute__((weak));
+
 _Static_assert(offsetof(O2nNvnCmd, game10) == 0x10, "game-owned bytes");
 /* The game's NVNcommandBuffer: 0xA0 bytes in the NVN headers; a 160-byte
    record ran this title. */

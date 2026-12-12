@@ -33,8 +33,11 @@ APP_TITLE   := Ounce2NX game runtime
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
 # for the GPU fault report (nvn_dk.c). The GPU channel's command list ring
 # allocation is wrapped so the game's queues get a bigger ring (nvn_dk.c).
+# libnx's fence wait is wrapped to time deko3d's own waits for a queue's GPU
+# inside the service thread's submits (nvn_dk.c, EVT132).
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
-                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2
+                 -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2 \
+                 -Wl,--wrap=nvFenceWait
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.
@@ -185,7 +188,8 @@ movie_vpx.o vdec_vpx.o: CFLAGS += -I$(VPX_DIR) -I$(VPX_DIR)/config
 -include $(VPX_OBJ:.o=.d)
 
 # deko3d 0.5.0's command buffer (third_party/deko3d, upstream's file) with
-# o2n-deko3d.patch applied here (its clear fix), built with the flags of
+# o2n-deko3d.patch applied here (its clear fix and the render enable call
+# o2n_dkCmdBufSetRenderEnable), built with the flags of
 # deko3d's release build. Linked ahead of -ldeko3d, it replaces the
 # library's dk_cmdbuf.o (it defines all of that member's symbols).
 DK_DIR      := $(TOPDIR)/../third_party/deko3d

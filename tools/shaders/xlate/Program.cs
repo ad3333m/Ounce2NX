@@ -52,6 +52,9 @@ sealed class Accessor : IGpuAccessor
     // exact, so depth passes still match).
     // Short predicated blocks before their branch (ConditionalHoist); the host file's false builds without them.
     public bool QueryHostConditionalHoist() => H("QueryHostConditionalHoist", true);
+    // Byte and half-word shared stores as an AND and an OR on their word, not a compare-and-swap loop; off by default, the host
+    // file's true builds them so (IGpuAccessor.QueryHostSharedStoreAtomics: a mesh shader's primitive index bytes).
+    public bool QueryHostSharedStoreAtomics() => H("QueryHostSharedStoreAtomics", false);
     public bool QueryHostReducedPrecision() =>
         H("QueryHostReducedPrecision", false) ||
         (H("QueryHostReducedPrecisionFragment", false) && (string)_job["stage"] == "ps");

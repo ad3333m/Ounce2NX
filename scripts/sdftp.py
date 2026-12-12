@@ -615,6 +615,18 @@ def read_pool_parts(path):
     return v
 
 
+def read_pack_early(path):
+    """The profile's 'memory_pack_early = <MiB>' value (1024..3072), or None."""
+    lines = read_key_lines(path, "memory_pack_early")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if not v.isdigit() or not 1024 <= int(v) <= 3072:
+        die("%s: memory_pack_early must be a size in MiB, 1024 to 3072" % at)
+    return v
+
+
 def read_timestamps(path):
     """The profile's 'gpu_timestamps = ns|raw' value, or None."""
     lines = read_key_lines(path, "gpu_timestamps")
@@ -1400,6 +1412,12 @@ def ini_text(profile):
                  "# their address (docs/profile.md).\n")
         info += "gpu_pool_parts = %s\n" % pp
         print("game.ini: gpu_pool_parts = %s" % pp)
+    pe = read_pack_early(profile)
+    if pe:
+        info += ("# Packing of unused heap memory starts below this much free memory, at a\n"
+                 "# faster pace (docs/profile.md).\n")
+        info += "memory_pack_early = %s\n" % pe
+        print("game.ini: memory_pack_early = %s" % pe)
     ts = read_timestamps(profile)
     if ts:
         info += "# The unit of GPU counter report timestamps (docs/profile.md).\n"

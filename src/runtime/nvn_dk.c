@@ -25587,6 +25587,11 @@ typedef struct {
 static HwOk g_hw_ok;
 static bool hw_readable(uint64_t a, uint64_t n)
 {
+    /* An address whose end wraps past zero passed the test below (BZ09: a
+       word of all ones read as a name pointer, and the census faulted). */
+    if (a + n < a) {
+        return false;
+    }
     if (a >= g_hw_ok.lo && a + n <= g_hw_ok.hi) {
         return true;
     }
@@ -25639,6 +25644,8 @@ static HwHeap g_hw[HW_MAX];
 static uint64_t g_hw_own[HW_MAX];
 static int g_hwn, g_hw_capped;
 static uint64_t g_hw_main, g_hw_slot29;
+static uint64_t g_hw_main_end;
+static bool g_hw_generic;
 static int hw_add(uint64_t obj, int parent, int depth)
 {
     uint64_t vt, slot, start, size, namep;
@@ -25646,11 +25653,24 @@ static int hw_add(uint64_t obj, int parent, int depth)
         g_hw_capped++;
         return -1;
     }
-    if (depth > 8 || !hw_rd64(obj, &vt) || !hw_rd64(vt + 232, &slot) ||
-        slot != g_hw_slot29 || !hw_rd64(obj + 40, &start) || !hw_rd64(obj + 48, &size)) {
+    if (depth > 8 || !hw_rd64(obj, &vt) || !hw_rd64(obj + 40, &start) ||
+        !hw_rd64(obj + 48, &size)) {
         return -1;
     }
-    if (vt == g_hw_main + 0x4bf7628) { /* the address-region heap: its range at +224/+232 */
+    if (g_hw_generic) {
+        /* Another sead game (heap_walk_generic): a vtable in main, and a
+           range inside its parent's. */
+        if (vt < g_hw_main || vt >= g_hw_main_end || !size || start + size < start) {
+            return -1;
+        }
+        if (parent >= 0 && (start < g_hw[parent].start ||
+                            start + size > g_hw[parent].start + g_hw[parent].size)) {
+            return -1;
+        }
+    } else if (!hw_rd64(vt + 232, &slot) || slot != g_hw_slot29) {
+        return -1;
+    }
+    if (!g_hw_generic && vt == g_hw_main + 0x4bf7628) { /* the address-region heap: its range at +224/+232 */
         uint64_t lo, hi;
         if (hw_rd64(obj + 224, &lo) && hw_rd64(obj + 232, &hi) && lo < hi) {
             start = lo;
@@ -25716,17 +25736,107 @@ static void hw_print(int idx)
         }
     }
 }
+/* A game the table of addresses below does not know (Donkey Kong Bananza: the
+   same heap library, sead, other addresses). Its root heaps are looked for
+   from main's own memory: sead keeps them in a static array, so some word of
+   main points at each. A root heap is an object in the lazy heap with a vtable
+   in main and, in its first 0x88 bytes, a pointer to the text "RootHeap". The
+   lazy heap's base does not hold one (BZ08: an allocator's own record lies
+   there). Each one found is logged with its first words, so that a layout
+   other than the one hw_add reads (name at +32, range at +40 and +48) can be
+   told from the log; with the name at +32 it is added as a root. */
+static bool hw_root_name(uint64_t p)
+{
+    static const char k_name[8] = {'R', 'o', 'o', 't', 'H', 'e', 'a', 'p'};
+    if (!p || !hw_readable(p, 8)) {
+        return false;
+    }
+    const volatile char *s = (const volatile char *)(uintptr_t)p;
+    for (int i = 0; i < 8; i++) {
+        if (s[i] != k_name[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+static void heap_walk_generic(void)
+{
+    const uint64_t base = g_o2n_commit.base, lim = g_o2n_commit.limit;
+    if (!g_o2n_commit.enabled || !base || !lim) {
+        return;
+    }
+    uint64_t roots[8];
+    uint32_t nroots = 0, offs[8], cand = 0;
+    for (uint64_t a = g_hw_main; a < g_hw_main_end && nroots < 8;) {
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || mi.size == 0) {
+            break;
+        }
+        uint64_t e = mi.addr + mi.size < g_hw_main_end ? mi.addr + mi.size : g_hw_main_end;
+        /* Data and bss only: code and constants hold no pointer to a heap. */
+        if (mi.type == MemType_Unmapped || !(mi.perm & Perm_R) || !(mi.perm & Perm_W)) {
+            a = e;
+            continue;
+        }
+        for (a = (a + 7) & ~7ull; a + 8 <= e && nroots < 8; a += 8) {
+            uint64_t p = *(const volatile uint64_t *)(uintptr_t)a, vt, w;
+            if (p < base || p >= base + lim || (p & 7)) {
+                continue;
+            }
+            bool seen = false;
+            for (uint32_t i = 0; i < nroots; i++) {
+                seen = seen || roots[i] == p;
+            }
+            if (seen || !hw_rd64(p, &vt) || vt < g_hw_main || vt >= g_hw_main_end) {
+                continue;
+            }
+            cand++;
+            for (uint32_t k = 8; k <= 0x80; k += 8) {
+                if (hw_rd64(p + k, &w) && hw_root_name(w)) {
+                    roots[nroots] = p;
+                    offs[nroots++] = k;
+                    break;
+                }
+            }
+        }
+        a = e;
+    }
+    O2N_INFO("memory: game heaps: %u root heap(s) found from main's data (%u objects with a "
+             "vtable in main looked at; lazy heap 0x%lx, main 0x%lx..0x%lx)",
+             nroots, cand, (unsigned long)base, (unsigned long)g_hw_main,
+             (unsigned long)g_hw_main_end);
+    for (uint32_t i = 0; i < nroots; i++) {
+        O2N_INFO("memory:   root heap at 0x%lx, its name pointer at +%u; first words:",
+                 (unsigned long)roots[i], offs[i]);
+        for (uint32_t r = 0; r < 0xc0; r += 0x20) {
+            uint64_t w[4] = {0, 0, 0, 0};
+            for (int j = 0; j < 4; j++) {
+                (void)hw_rd64(roots[i] + r + 8ull * j, &w[j]);
+            }
+            O2N_INFO("memory:   +0x%03x: %016lx %016lx %016lx %016lx", r, (unsigned long)w[0],
+                     (unsigned long)w[1], (unsigned long)w[2], (unsigned long)w[3]);
+        }
+        if (offs[i] != 32 || hw_add(roots[i], -1, 0) < 0) {
+            O2N_INFO("memory:   not walked: its fields are not where this census reads them");
+        }
+    }
+}
+
 static void heap_walk_log(void)
 {
-    uint64_t main_start = 0;
+    uint64_t main_start = 0, main_end = 0;
     for (uint32_t k = 0; k < g_o2n_gate.module_count; k++) {
         if (!o2n_strcmp(g_o2n_gate.modules[k].name, "main")) {
             main_start = g_o2n_gate.modules[k].start;
+            main_end = g_o2n_gate.modules[k].end;
         }
     }
     if (!main_start) {
         return;
     }
+    g_hw_generic = false;
+    g_hw_main_end = main_end;
     g_hw_main = main_start;
     g_hw_slot29 = main_start + 0x9bfe30;
     g_hw_ok.lo = g_hw_ok.hi = 0;
@@ -25749,6 +25859,10 @@ static void heap_walk_log(void)
     uint64_t vah;
     if (hw_rd64(main_start + 0x4e7f460, &vah) && vah) {
         hw_add(vah, -1, 0);
+    }
+    if (!g_hwn) {
+        g_hw_generic = true;
+        heap_walk_generic();
     }
     for (int i = 0; i < g_hwn; i++) {
         hw_children(i);

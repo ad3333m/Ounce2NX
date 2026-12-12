@@ -125,6 +125,11 @@ void o2n_gate_reset(void);
 void o2n_gate_note_thread(uint32_t handle);
 /* Copies up to max handles to out; returns how many. */
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max);
+/* Whether the game made this thread and has not started it yet: the kernel
+   refuses to pause it (InvalidState) and it runs nothing. A pause of the game
+   passes over such a thread, and asks again once the others are paused: a
+   thread started meanwhile must be paused too, or the pause is given up. */
+bool o2n_gate_thread_unstarted(uint32_t handle);
 /* "WaitSynchronization" etc., or "?" */
 const char *o2n_gate_svc_name(uint32_t n);
 

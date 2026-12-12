@@ -51,10 +51,15 @@ static uint32_t g_lock;
 static uint64_t g_nchunks;
 static Slot *g_lslot; /* the lazy heap's chunks */
 /* The game's own memory (o2n/giveback.h covered range): slots in segments
-   of OSEG chunks, made by the supervisor as it first reads a segment. */
-#define OSEG_SHIFT 14u
+   of OSEG chunks, made by the supervisor as it first reads a segment.
+   Segments of 64 MiB (32 KiB of slots each), not 1 GiB (512 KiB each): the
+   game's maps are spread over its 55 GiB range, and 1 GiB segments could
+   take 27 MiB of the 80 MiB runtime heap (OoT run28: the heap grew from 57
+   to 72 MiB as own packing began; EVT135 crashed with the heap full). The
+   covered range stays OSEG_MAX << OSEG_SHIFT chunks (64 GiB). */
+#define OSEG_SHIFT 10u
 #define OSEG (1u << OSEG_SHIFT)
-#define OSEG_MAX 64u
+#define OSEG_MAX 1024u
 static Slot *g_oseg[OSEG_MAX];
 static uint64_t g_obase, g_onchunks;
 static uint32_t g_osegs;

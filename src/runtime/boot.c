@@ -1475,7 +1475,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->nvn_discard_bad_line);
     }
     if (gi->texture_size_bad_line) {
-        FAIL("%s line %u: texture_size must be full, 2048, 1024, 512 or 256", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: texture_size must be full, 2048, 1024, 512, 256 or 128", O2N_GAME_INFO_NAME,
              gi->texture_size_bad_line);
     }
     if (gi->render_bad_line) {

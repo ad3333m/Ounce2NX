@@ -71,8 +71,8 @@
    (full) or one of these. Larger textures with a mip chain are drawn from
    their first level that fits, and the memory of the levels above it is
    given back (nvn.c tex_cut). */
-#define O2N_TEXTURE_SIZE_COUNT 4u
-extern const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT]; /* 2048, 1024, 512, 256 */
+#define O2N_TEXTURE_SIZE_COUNT 5u
+extern const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT]; /* 2048, 1024, 512, 256, 128 */
 /* The recording buffer an application hands am (libnx, switchbrew: 0x6000000). */
 #define O2N_VIDEO_CAPTURE_BYTES 0x6000000ull
 

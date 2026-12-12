@@ -99,7 +99,9 @@ def bnsh_entries(d, base, lo, size, skipped):
         prog = q(base + pvar + 0x40 * v + 0x10)
         if not prog:
             continue
-        for si in range(len(ex.STAGES)):
+        # the task and mesh stage pointers too (7, 8): without them their code went with
+        # the pool's pixel shaders' 64 KiB chunks and their programs went unkeyed (OoT run29)
+        for si in [*range(len(ex.STAGES)), *(p for p, _ in ex.MESH_PTRS)]:
             sc = q(base + prog + 8 + 8 * si)
             if not sc or base + sc + 0x20 > len(d):
                 continue

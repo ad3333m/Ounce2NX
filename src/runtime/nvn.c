@@ -4055,7 +4055,8 @@ typedef struct {
     uint64_t data, head, key;
     uint64_t cpu; /* the code's CPU address if it may be given back, else 0 */
     uint32_t ncode;
-    uint32_t used; /* 1; 2: keyed ahead (o2n_nvn_shader_prekey) and not set by the game yet */
+    uint16_t used; /* 1; 2: keyed ahead (o2n_nvn_shader_prekey) and not set by the game yet */
+    uint16_t sph;  /* sph_facts of its code while the code was there, 0 unknown */
 } ShaderCacheEnt;
 static ShaderCacheEnt g_shader_cache[1u << SHADER_CACHE_BITS];
 static O2nSpin g_shader_cache_lock = O2N_SPIN_INIT;
@@ -4076,12 +4077,30 @@ static uint64_t fnv1a(const uint8_t *p, size_t n)
     return h;
 }
 
+/* What mesh_facts reads of a mesh shader's hardware header, kept while its
+   code is there: a shader keyed ahead (o2n_nvn_shader_prekey) or set again
+   after its code was given back has none to read, and gpu_mesh_cull then
+   skipped it. 0x8000 | words a vertex | pos_word << 8 | pos_all << 9. */
+static uint16_t sph_facts(const uint8_t *code, uint32_t ncode)
+{
+    if (!code || ncode < 0x80) {
+        return 0;
+    }
+    uint32_t words = (uint32_t)__builtin_popcount(code[0x35] & 0xF8u);
+    for (uint32_t b = 0x36; b < 0x46; b++) {
+        words += (uint32_t)__builtin_popcount(code[b]);
+    }
+    return (uint16_t)(0x8000u | (words & 0xFFu) | ((code[0x35] >> 3) & 1u) << 8 |
+                      (uint32_t)((code[0x35] >> 4) == 0xFu) << 9);
+}
+
 /* Looks (data, ncode, head) up; inserts key (and cpu) if insert and it is
    missing, marked insert (1, or 2 for a shader keyed ahead). True if found
    (*key set) or inserted. *pre (if given): the entry found was keyed ahead
-   and this is the game's first look at it. */
+   and this is the game's first look at it. *sph (if given): stored with an
+   insert when not 0, else what the entry found keeps. */
 static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t *key,
-                         uint32_t insert, uint64_t cpu, bool *pre)
+                         uint32_t insert, uint64_t cpu, bool *pre, uint16_t *sph)
 {
     uint64_t h = (data ^ head ^ ncode) * 0x9e3779b97f4a7c15ull;
     uint32_t mask = (1u << SHADER_CACHE_BITS) - 1, i = (uint32_t)(h >> 40) & mask;
@@ -4093,9 +4112,15 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
             if (insert) {
                 e->key = *key;
                 e->cpu = cpu;
-                e->used = insert;
+                e->used = (uint16_t)insert;
+                if (sph && *sph) {
+                    e->sph = *sph;
+                }
             } else {
                 *key = e->key;
+                if (sph) {
+                    *sph = e->sph;
+                }
                 if (pre && e->used == 2) {
                     e->used = 1;
                     *pre = true;
@@ -4109,7 +4134,8 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
                 e->head = head;
                 e->key = *key;
                 e->cpu = cpu;
-                e->used = insert;
+                e->used = (uint16_t)insert;
+                e->sph = sph ? *sph : 0;
                 g_shader_cache_used++;
                 done = true;
             }
@@ -4126,7 +4152,8 @@ static bool shader_cache(uint64_t data, uint32_t ncode, uint64_t head, uint64_t 
 /* The key of code given back at cpu (an entry that kept its CPU address):
    a pool made again over the same memory names it by a new GPU address.
    Scans the table, which happens only then. */
-static bool shader_cache_by_cpu(uint64_t cpu, uint32_t ncode, uint64_t head, uint64_t *key)
+static bool shader_cache_by_cpu(uint64_t cpu, uint32_t ncode, uint64_t head, uint64_t *key,
+                                uint16_t *sph)
 {
     bool found = false;
     o2n_spin_lock(&g_shader_cache_lock);
@@ -4134,6 +4161,7 @@ static bool shader_cache_by_cpu(uint64_t cpu, uint32_t ncode, uint64_t head, uin
         const ShaderCacheEnt *e = &g_shader_cache[i];
         if (e->used && e->cpu == cpu && e->ncode == ncode && e->head == head) {
             *key = e->key;
+            *sph = e->sph;
             found = true;
         }
     }
@@ -4150,17 +4178,22 @@ static bool shader_cache_by_cpu(uint64_t cpu, uint32_t ncode, uint64_t head, uin
 bool o2n_nvn_shader_prekey(uint64_t data, uint32_t ncode, uint64_t head, uint64_t key,
                            uint64_t cpu)
 {
-    return shader_cache(data, ncode, head, &key, 2, cpu, NULL);
+    /* cpu: its code, still there now (prekey_pool gives it back after this) */
+    uint16_t sph = cpu ? sph_facts((const uint8_t *)(uintptr_t)cpu, ncode) : 0;
+    return shader_cache(data, ncode, head, &key, 2, cpu, NULL, &sph);
 }
 
 /* The shader key: SHA-256 of the control section's first 0x48 bytes (bytes
    0x30..0x33 as zero) and the code area (its length at control +0x44).
    *c1, *c1n: the CPU address and size of the shader's own constants (the
-   c1 segment, code area offsets at control +0x40..+0x44), 0 if none. */
-static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uint32_t *c1n)
+   c1 segment, code area offsets at control +0x40..+0x44), 0 if none.
+   *sph: sph_facts of the code, kept with its key (0 unknown). */
+static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uint32_t *c1n,
+                       uint16_t *sph)
 {
     *c1 = 0;
     *c1n = 0;
+    *sph = 0;
     const uint8_t *ctl = sd->control;
     if (!ctl) {
         return false;
@@ -4190,7 +4223,7 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
     o2n_memset(head + 0x30, 0, 4);
     uint64_t hh = fnv1a(head, sizeof(head));
     bool pre = false;
-    if (shader_cache(sd->data, ncode, hh, key, 0, 0, &pre)) {
+    if (shader_cache(sd->data, ncode, hh, key, 0, 0, &pre, sph)) {
         if (pre) {
             /* Keyed ahead (o2n_nvn_shader_prekey), its constants kept and its
                code given back then: the service thread still hears that the
@@ -4205,8 +4238,8 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
     if (o2n_nvn_code_gone(cpu, ncode)) {
         /* Keyed before and given back since (shader_seen), now under another
            GPU address: its entry kept the CPU address. */
-        if (shader_cache_by_cpu(cpu, ncode, hh, key)) {
-            (void)shader_cache(sd->data, ncode, hh, key, 1, cpu, NULL);
+        if (shader_cache_by_cpu(cpu, ncode, hh, key, sph)) {
+            (void)shader_cache(sd->data, ncode, hh, key, 1, cpu, NULL, sph);
             return true;
         }
         static uint32_t gone_logged;
@@ -4231,7 +4264,8 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
     /* A shader the pack lacks keeps its code: it is written to logs/shader-dumps when its
        program is first drawn (prog_load). */
     bool may_go = o2n_nvn_may_drop(cpu) && !o2n_nvn_pack_lacks(k);
-    if (shader_cache(sd->data, ncode, hh, key, 1, may_go ? cpu : 0, NULL)) {
+    *sph = sph_facts(code, ncode);
+    if (shader_cache(sd->data, ncode, hh, key, 1, may_go ? cpu : 0, NULL, sph)) {
         /* The service thread keeps the shader's own constants (the code
            pages may be given back after this) and gives back the code if
            its entry kept the CPU address (a[4]). */
@@ -4261,7 +4295,7 @@ static void free_prog(NvnProg *p)
    (bits 4..7) and bytes 0x36..0x45 the attributes' (a nibble each), in the
    order of a vertex's words (o2n_mesh.py sph_outputs). */
 static void mesh_facts(NvnMeshInfo *mi, uint32_t i, const uint8_t *ctl, const uint8_t *code,
-                       uint32_t ncode)
+                       uint32_t ncode, uint16_t sph)
 {
     uint8_t kind = ctl[0x56];
     if (kind == 6) {
@@ -4281,14 +4315,12 @@ static void mesh_facts(NvnMeshInfo *mi, uint32_t i, const uint8_t *ctl, const ui
     mi->max_v = mv;
     mi->max_p = mp;
     mi->sph_words = 0;
-    if (code && ncode >= 0x80) {
-        uint32_t words = (uint32_t)__builtin_popcount(code[0x35] & 0xF8u);
-        for (uint32_t b = 0x36; b < 0x46; b++) {
-            words += (uint32_t)__builtin_popcount(code[b]);
-        }
-        mi->sph_words = (uint8_t)words;
-        mi->pos_word = (uint8_t)((code[0x35] >> 3) & 1u);
-        mi->pos_all = (code[0x35] >> 4) == 0xFu;
+    /* the header, or what its cache entry kept of it when the code went first */
+    uint16_t f = code ? sph_facts(code, ncode) : sph;
+    if (f & 0x8000u) {
+        mi->sph_words = (uint8_t)f;
+        mi->pos_word = (uint8_t)((f >> 8) & 1u);
+        mi->pos_all = (uint8_t)((f >> 9) & 1u);
     }
 }
 
@@ -4308,7 +4340,8 @@ static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
     NvnProgHost *h = nvn_prog_host(slot);
     h->n = (uint32_t)n;
     for (int i = 0; i < n; i++) {
-        h->keyed[i] = shader_key(&sd[i], &h->key[i], &h->c1[i], &h->c1n[i]);
+        uint16_t sph;
+        h->keyed[i] = shader_key(&sd[i], &h->key[i], &h->c1[i], &h->c1n[i], &sph);
         if (h->keyed[i] && sd[i].control) {
             uint32_t ncode;
             o2n_memcpy(&ncode, sd[i].control + 0x44, 4);
@@ -4320,7 +4353,7 @@ static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
             h->dctl[i] = sd[i].control;
             h->dcode[i] = code;
             h->dncode[i] = ncode;
-            mesh_facts(&h->mi, (uint32_t)i, sd[i].control, code, ncode);
+            mesh_facts(&h->mi, (uint32_t)i, sd[i].control, code, ncode, sph);
         }
         if (!h->keyed[i]) {
             /* Its draws are skipped: the first 8 and every power of two
@@ -4862,10 +4895,19 @@ static void nvnCommandBufferSetMemoryCallbackData(O2nNvnCmd *c, void *d)
 static void nvnCommandBufferAddCommandMemory(O2nNvnCmd *c, const NvnPool *p, int64_t off,
                                              size_t n)
 {
-    if (!p || off < 0 || (uint64_t)off + n > p->size) {
+    if (!p || off < 0 || (uint64_t)off >= p->size) {
         ONCE("NVN: command memory outside its pool (offset 0x%lx, size 0x%lx)",
              (unsigned long)off, (unsigned long)n);
         return;
+    }
+    if (n > p->size - (uint64_t)off) {
+        /* OoT and Bananza give a pool's last piece past its end (0x200 bytes at 0xffe78
+           of a 1 MiB pool). Refused whole, its command buffer had no memory and dropped
+           every record, indexed draws among them (run29: 51, Bananza run4: 138). */
+        ONCE("NVN: command memory past its pool's end (offset 0x%lx, size 0x%lx, pool "
+             "0x%lx): the part inside the pool is used",
+             (unsigned long)off, (unsigned long)n, (unsigned long)p->size);
+        n = p->size - (uint64_t)off;
     }
     NvnPoolHost *h = pool_host(p);
     if (h && !__atomic_load_n(&h->cmdmem, __ATOMIC_RELAXED)) {

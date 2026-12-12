@@ -391,6 +391,12 @@ def cmd_all(profile, romfs, work, out, jobs, tool):
     os.makedirs(work, exist_ok=True)
     steps = []
     if yes(cfg.get("textures", "enabled", fallback="no")):
+        # The largest side kept, in pixels (diet_build.py's caps unless romfs.ini sets them);
+        # diet_build.main hands them to its pool's workers.
+        db.MIP_CAP = cfg.getint("textures", "mip_cap", fallback=db.MIP_CAP)
+        db.FLAT_CAP = cfg.getint("textures", "flat_cap", fallback=db.FLAT_CAP)
+        db.UI_CAP = cfg.getint("textures", "ui_cap", fallback=db.UI_CAP)
+        db.UI_MIP_CAP = cfg.getint("textures", "ui_mip_cap", fallback=db.UI_MIP_CAP)
         steps.append(("textures", lambda: cmd_textures(romfs, work, jobs)))
     levels = cfg.getint("models", "levels", fallback=0)
     if levels:

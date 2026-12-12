@@ -41,6 +41,8 @@ import diet_lib as dl  # noqa: E402
 zr = bl.zr
 Z = zr.Z
 MIP_CAP, FLAT_CAP, UI_CAP = 1024, 2048, 2048
+# UI textures with mip levels have their own cap, so a smaller mip_cap leaves the menus sharp.
+UI_MIP_CAP = 1024
 VAT = re.compile(r"_V[a-z]{2}$")
 RESAMPLE = {"BC4", "BC5", "BC6H", "BC7", "R8", "RG8", "R16", "RGBA8", "BGRA8"}
 _dec = None
@@ -66,8 +68,9 @@ def decide(t, top):
     if typ in (3, 4, 5) or t["depth"] > 1 or t["tdim"] not in (1, 5):
         return 0, "keep", "data format or shape"
     if t["mips"] > 1:
+        cap = UI_MIP_CAP if top == "UI" else MIP_CAP
         k = 0
-        while (side >> k) > MIP_CAP and k < t["mips"] - 1:
+        while (side >> k) > cap and k < t["mips"] - 1:
             k += 1
         if k == 0 and side >= 512:
             k = 1
@@ -311,9 +314,12 @@ def zsdic_of(src):
     return os.path.join(src, "Pack", "ZsDic.pack.zs")
 
 
-def init(src, out, plain, level, zsdic=None):
-    global SRC, OUT, PLAIN, LEVEL
+def init(src, out, plain, level, zsdic=None, caps=None):
+    global SRC, OUT, PLAIN, LEVEL, MIP_CAP, FLAT_CAP, UI_CAP, UI_MIP_CAP
     SRC, OUT, PLAIN, LEVEL = src, out, plain, level
+    if caps:
+        # the parent's caps: a forkserver or spawned worker imported this module afresh
+        MIP_CAP, FLAT_CAP, UI_CAP, UI_MIP_CAP = caps
     if not zr.DICTS:
         zr.load_dicts(zsdic or zsdic_of(src))
 
@@ -389,7 +395,8 @@ def main(argv=None):
     tot = collections.Counter()
     errs = []
     M = 1048576
-    with multiprocessing.Pool(j, init, (src, out, plain, level, zsdic)) as pool:
+    caps = (MIP_CAP, FLAT_CAP, UI_CAP, UI_MIP_CAP)
+    with multiprocessing.Pool(j, init, (src, out, plain, level, zsdic, caps)) as pool:
         for n, (rel, st0, st1, p0, p1, rows, err) in enumerate(pool.imap_unordered(one, files, chunksize=4), 1):
             if err:
                 errs.append((rel, err))

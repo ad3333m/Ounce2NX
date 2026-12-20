@@ -17,7 +17,7 @@
  * called through o2n_heap_map_tramp): the pinned thread spins without SVCs
  * until a helper has mapped the chunk (or brought a compressed one back, or
  * shown one on probation again), then returns from the exception, which a
- * pinned thread may. The helpers (cores 0, 1 and 3) poll for work every
+ * pinned thread may. The helper (any core) polls for work every
  * O2N_PIN_POLL_NS. The pinned thread waits up to 3 s, holding the
  * exception entry meanwhile, then takes the crash path; a fault the helpers
  * cannot handle (outside the lazy heap, or the map failed) is logged by a
@@ -31,10 +31,9 @@
 #include <stdint.h>
 
 #define O2N_PIN_POLL_NS 2000000ull
-#define O2N_PIN_HELPERS 3
+#define O2N_PIN_HELPERS 1
 
-/* Launcher thread, after lazy memory is up: starts the helpers (cores 0, 1
-   and 3). Returns false (logged) if it cannot; such faults then end the
+/* Launcher thread, after lazy memory is up: starts the helper (any core). Returns false (logged) if it cannot; such faults then end the
    process. */
 bool o2n_pin_start(void);
 

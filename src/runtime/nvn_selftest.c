@@ -138,9 +138,10 @@ static bool vp_run(VpRec *r, uint32_t off, uint32_t n, uint32_t w, uint32_t step
    Buffer reads must give the words in order, the texture what the same
    texture over the same words in the self-test's own pool gives. The verdict
    decides whether games' virtual pools get GPU page mappings (g_nvn_vp_mode).
-   Then a depth texture on the same page, which gets the pool's depth range
-   and the depth kind there, against the same depth texture in the self-test's
-   pool: *rk_ok decides whether depth textures get their kind
+   The textures are made before their page is mapped, as a game's sparse
+   texture is. Then the depth texture on the same page, which lies in the
+   pool's range of its kind, against the same depth texture in the
+   self-test's pool: *rk_ok decides whether depth textures get their kind
    (g_nvn_vp_rekind). Last the colour texture is copied out again, which must
    still read the same (*alias_ok: colour pages keep their kind). */
 static bool vpool_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
@@ -264,6 +265,31 @@ static bool vpool_test(void *dev, void *queue, void *sync, void *pool, uint8_t *
     if (!vp_run(&r, 0, 256, 0x22000000u, 1, ~0u, got)) {
         goto out;
     }
+    /* The colour and the depth texture are made on the pool's second page
+       before anything is mapped there, as a game makes a sparse texture
+       before its tiles (nvn_vpool.c: each page kind has its range from the
+       start; kbdfh98uv/Ounce2NX-MKW 21460eb). The depth texture's result
+       is the depth verdict's (*rk_step), checked below. */
+    *step = "colour texture before its page is mapped";
+    nvnTextureBuilderSetDefaults(&vtexb);
+    nvnTextureBuilderSetDevice(&vtexb, dev);
+    nvnTextureBuilderSetFormat(&vtexb, NVN_FORMAT_RGBA8);
+    nvnTextureBuilderSetSize2D(&vtexb, VP_TEX_W, VP_TEX_W);
+    nvnTextureBuilderSetStorage(&vtexb, &vpool, VP_PAGE);
+    if (nvnTextureBuilderGetStorageSize(&vtexb) > VP_PAGE ||
+        nvnTextureBuilderGetStorageClass(&vtexb) != cls ||
+        !(have_t = nvnTextureInitialize(&vtex, &vtexb))) {
+        goto out;
+    }
+    *rk_step = "depth texture before its page is mapped";
+    nvnTextureBuilderSetFormat(&vtexb, 0x35); /* DEPTH24_STENCIL8 */
+    nvnTextureBuilderSetStorage(&vtexb, &vpool, VP_PAGE);
+    if (nvnTextureBuilderGetStorageSize(&vtexb) > VP_PAGE ||
+        nvnTextureBuilderGetStorageClass(&vtexb) != 0x105 ||
+        !(have_d = nvnTextureInitialize(&vdep, &vtexb))) {
+        *rk_step = "depth texture";
+    }
+    nvnTextureBuilderSetFormat(&vtexb, NVN_FORMAT_RGBA8);
     *step = "remap";
     const NvnMapRequest m2[2] = {{NULL, 0, 0, VP_PAGE, 0, 0},
                                  {(const NvnPool *)&ppool, 0, VP_PAGE, VP_PAGE, cls, 0}};
@@ -274,17 +300,6 @@ static bool vpool_test(void *dev, void *queue, void *sync, void *pool, uint8_t *
     vp_begin(&r);
     nvnCommandBufferCopyBufferToBuffer(&vcmd, va + VP_PAGE, rb, 256, 0);
     if (!vp_run(&r, 0, 256, 0x11000000u, 1, ~0u, got)) {
-        goto out;
-    }
-    *step = "texture in the virtual pool";
-    nvnTextureBuilderSetDefaults(&vtexb);
-    nvnTextureBuilderSetDevice(&vtexb, dev);
-    nvnTextureBuilderSetFormat(&vtexb, NVN_FORMAT_RGBA8);
-    nvnTextureBuilderSetSize2D(&vtexb, VP_TEX_W, VP_TEX_W);
-    nvnTextureBuilderSetStorage(&vtexb, &vpool, VP_PAGE);
-    if (nvnTextureBuilderGetStorageSize(&vtexb) > VP_PAGE ||
-        nvnTextureBuilderGetStorageClass(&vtexb) != cls ||
-        !(have_t = nvnTextureInitialize(&vtex, &vtexb))) {
         goto out;
     }
     *step = "reference texture in the self-test's pool";
@@ -314,14 +329,10 @@ static bool vpool_test(void *dev, void *queue, void *sync, void *pool, uint8_t *
        page through its kind), so only the comparison says something; it is
        reported (*dsame), and the verdict is that the kind change and the
        copy work: depth on generic pages faults. */
-    *rk_step = "depth texture";
-    nvnTextureBuilderSetFormat(&vtexb, 0x35); /* DEPTH24_STENCIL8 */
-    nvnTextureBuilderSetStorage(&vtexb, &vpool, VP_PAGE);
-    if (nvnTextureBuilderGetStorageSize(&vtexb) > VP_PAGE ||
-        nvnTextureBuilderGetStorageClass(&vtexb) != 0x105 ||
-        !(have_d = nvnTextureInitialize(&vdep, &vtexb))) {
+    if (!have_d) {
         goto out;
     }
+    nvnTextureBuilderSetFormat(&vtexb, 0x35); /* DEPTH24_STENCIL8 */
     *rk_step = "reference depth texture in the self-test's pool";
     nvnTextureBuilderSetStorage(&vtexb, pool, VP_REF_OFF + VP_PAGE);
     if (!(have_rd = nvnTextureInitialize(&vrefd, &vtexb))) {

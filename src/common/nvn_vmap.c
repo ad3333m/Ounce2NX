@@ -15,6 +15,71 @@
 #define KIND_ZF32_X24S8 0xc3u
 #define KIND_GENERIC_16BX2 0xfeu
 
+/* One 64 KiB sparse tile is a row of 512-byte GOBs one block high: 2^tw
+   GOBs wide and 2^th GOBs high, tw + th = 7, which gives the standard
+   sparse shapes (256x256 texels at 1 byte per block, 256x128 at 2, 128x128
+   at 4, 128x64 at 8, 64x64 at 16; block-compressed formats in blocks). A
+   level is tiled while it holds at least one whole tile; the smaller ones
+   are the mip tail. The automatic heights are the NVN layouts nxnative
+   measured (56cb4558, docs/reference/rendering.md). Ported from
+   kbdfh98uv/Ounce2NX-MKW (MIT), commit 21460eb. */
+bool o2n_nvn_sparse_tiles(uint32_t flags, uint32_t target, uint32_t format, int32_t width,
+                          int32_t height, int32_t levels, int32_t samples, const uint8_t *layout,
+                          O2nNvnSparseTileLayout *out, uint32_t *tile_w, uint32_t *tile_h)
+{
+    *out = (O2nNvnSparseTileLayout){0};
+    *tile_w = *tile_h = 0;
+    if (!(flags & NVN_TEX_SPARSE) || (flags & (NVN_TEX_LINEAR | NVN_TEX_LINEAR_RENDER_TARGET)) ||
+        width <= 0 || height <= 0 || levels > 16) {
+        return false;
+    }
+    switch (target) {
+    case NVN_TARGET_2D:
+    case NVN_TARGET_2D_ARRAY:
+    case NVN_TARGET_2D_MULTISAMPLE:
+    case NVN_TARGET_2D_MULTISAMPLE_ARRAY:
+    case NVN_TARGET_RECTANGLE:
+    case NVN_TARGET_CUBEMAP:
+    case NVN_TARGET_CUBEMAP_ARRAY:
+        break;
+    default:
+        return false;
+    }
+    const O2nNvnFormat *f = o2n_nvn_format(format);
+    uint32_t bw = 1, bh = 1;
+    uint32_t bpb = f && f->image ? o2n_dk_format_block(f->image, &bw, &bh) : 0;
+    if (!bpb || bpb > 16 || (bpb & (bpb - 1)) ||
+        (samples > 1 && samples != 2 && samples != 4 && samples != 8)) {
+        return false;
+    }
+    uint32_t th = layout ? layout[0] & 0xfu : bpb == 1 ? 5u : bpb <= 4 ? 4u : 3u;
+    if (th > 5 || (layout && (layout[0] >> 4))) {
+        return false;
+    }
+    uint32_t tw = 7 - th;
+    if (layout && (layout[1] & 0xfu) && (layout[1] & 0xfu) != tw) {
+        return false;
+    }
+    uint32_t sx = samples == 8 ? 4 : samples >= 2 ? 2 : 1;
+    uint32_t sy = samples >= 4 ? 2 : 1;
+    uint32_t cols = (64u << tw) / bpb, rows = 8u << th;
+    out->width = (int32_t)(cols * bw / sx);
+    out->height = (int32_t)(rows * bh / sy);
+    out->depth = 1;
+    int32_t count = levels > 0 ? levels : 1;
+    for (int32_t level = 0; level < count; level++) {
+        uint64_t w = (uint64_t)(uint32_t)width * sx >> level;
+        uint64_t h = (uint64_t)(uint32_t)height * sy >> level;
+        if ((w + bw - 1) / bw < cols || (h + bh - 1) / bh < rows) {
+            break;
+        }
+        out->levels++;
+    }
+    *tile_w = tw;
+    *tile_h = th;
+    return true;
+}
+
 uint32_t o2n_vmap_check(int64_t voff, uint64_t size, uint64_t vsize, bool has_phys, int64_t poff,
                         uint64_t psize)
 {

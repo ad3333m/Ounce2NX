@@ -140,3 +140,24 @@ header, and 0 when a bind leaves that stage empty). The writer is in
 render condition is, because that file is already built into the runtime;
 neither has to do with zcull. `make` applies the patch again and rebuilds
 `o2n_dk_zcull.o` whenever the patch changes.
+
+## Sparse image layout
+
+Ported from kbdfh98uv/Ounce2NX-MKW (MIT, commit `21460eb`). The runtime
+also overrides 0.5.0's `dk_image.o` and `tic_generate.o` with
+`o2n-deko3d-sparse-layout.patch` and `o2n-deko3d-sparse-tic.patch` applied
+to `source/dk_image.cpp` and `source/maxwell/tic_generate.cpp`. The
+original sources and the private headers `dk_image_descriptor.h` and
+`maxwell/texture_image_control_block.h` are from tag `v0.5.0`. The two
+`maxwell/engine_*.h` files are generated from that tag's
+`source/maxwell/engine_*.def` with `dekodef -h` from devkitPro/dekotools
+commit `c15523cea963c04fad77a46f23c3a96d26a86ab9`.
+
+NVN gives a sparse texture's last independently tiled mip level through its
+sparse tile layout (`src/common/nvn_vmap.c` `o2n_nvn_sparse_tiles`). The
+override pads the tiled levels' rows to the sparse tile width, packs the
+mip tail, and aligns each layer to 64 KiB. Descriptor generation sets the
+sparse bit. Both changes act only on layouts that carry the private
+`O2N_DK_SPARSE` flag (`include/o2n/deko_sparse.h`); every other image is
+laid out as by the library. The one other change is a 64-bit product in
+`calcLevelOffset`, which gives the same result for images under 4 GiB.

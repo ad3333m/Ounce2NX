@@ -240,6 +240,22 @@ o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
 OFILES      += o2n_dk_fence.o
 $(OUTPUT).elf: o2n_dk_fence.o
 -include o2n_dk_fence.d
+# Sparse texture layouts and descriptors (third_party/deko3d/README.md,
+# ported from kbdfh98uv/Ounce2NX-MKW 21460eb): deko3d 0.5.0's dk_image.cpp
+# and maxwell/tic_generate.cpp with the sparse patches. Linked ahead of
+# -ldeko3d, they replace the library's dk_image.o and tic_generate.o.
+o2n_dk_sparse_layout.cpp: $(DK_DIR)/source/dk_image.cpp $(DK_DIR)/o2n-deko3d-sparse-layout.patch
+	@echo o2n-deko3d-sparse-layout.patch
+	@patch -s --fuzz=0 --no-backup-if-mismatch -r - -o $@ $< $(DK_DIR)/o2n-deko3d-sparse-layout.patch
+o2n_dk_sparse_tic.cpp: $(DK_DIR)/source/maxwell/tic_generate.cpp $(DK_DIR)/o2n-deko3d-sparse-tic.patch
+	@echo o2n-deko3d-sparse-tic.patch
+	@patch -s --fuzz=0 --no-backup-if-mismatch -r - -o $@ $< $(DK_DIR)/o2n-deko3d-sparse-tic.patch
+o2n_dk_sparse_layout.o o2n_dk_sparse_tic.o: %.o: %.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -I$(TOPDIR)/../include -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_sparse_layout.o o2n_dk_sparse_tic.o
+$(OUTPUT).elf: o2n_dk_sparse_layout.o o2n_dk_sparse_tic.o
+-include o2n_dk_sparse_layout.d o2n_dk_sparse_tic.d
 endif
 
 %.bin.o %_bin.h : %.bin

@@ -1,0 +1,68 @@
+--- a/source/dk_image.cpp
++++ b/source/dk_image.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "engine_3d.h"
+ #include "engine_2d.h"
++#include "o2n/deko_sparse.h"
+ 
+ using namespace dk::detail;
+ using namespace maxwell;
+@@ -100,14 +101,15 @@
+ 		uint32_t levelHeightTiles = (levelHeightGobs + levelTileHGobs - 1) >> levelTileHShift;
+ 		uint32_t levelDepthTiles = (levelDepth + levelTileD - 1) >> levelTileDShift;
+ 
+-		if (m_tileW && tileWidth <= levelWidth && tileHeight <= levelHeight && tileDepth <= levelDepth)
++		if ((m_flags & O2N_DK_SPARSE) ? i < m_stride :
++		    (m_tileW && tileWidth <= levelWidth && tileHeight <= levelHeight && tileDepth <= levelDepth))
+ 		{
+ 			// For sparse images, we need to align the width using the sparse tile width.
+ 			uint32_t align = 1U << m_tileW;
+ 			levelWidthTiles = (levelWidthTiles + align - 1) &~ (align - 1);
+ 		}
+ 
+-		offset += uint64_t(levelWidthTiles*levelHeightTiles*levelDepthTiles) << (9 + levelTileWShift + levelTileHShift + levelTileDShift);
++		offset += (uint64_t(levelWidthTiles)*levelHeightTiles*levelDepthTiles) << (9 + levelTileWShift + levelTileHShift + levelTileDShift);
+ 	}
+ 
+ 	return offset;
+@@ -191,6 +193,8 @@
+ 	if (!(image->m_flags & DkImageFlags_PitchLinear))
+ 	{
+ 		unsigned tileWShift = image->m_tileW;
++		if ((image->m_flags & O2N_DK_SPARSE) && view->mipLevelOffset >= image->m_stride)
++			tileWShift = 0;
+ 		unsigned tileHShift = image->m_tileH;
+ 		unsigned tileDShift = image->m_tileD;
+ 		if (view->mipLevelOffset)
+@@ -228,7 +232,10 @@
+ 		uint32_t tileWidth = (64 / traits.bytesPerBlock) << tileWShift;
+ 		m_horizontal  = (m_widthMs + tileWidth - 1) &~ (tileWidth - 1);
+ 		m_vertical    = m_heightMs;
+-		m_tileMode    = TM::Width{tileWShift} | TM::Height{tileHShift} | TM::Depth{tileDShift};
++		// The sparse tile is a run of ordinary block-linear GOB columns.
++		// The padded horizontal extent sets the physical pitch.
++		m_tileMode    = TM::Width{(image->m_flags & O2N_DK_SPARSE) ? 0u : tileWShift}
++			| TM::Height{tileHShift} | TM::Depth{tileDShift};
+ 		if (isRenderTarget)
+ 			m_tileMode |= TM::Is3D{type==DkImageType_3D};
+ 		m_layerStride = image->m_layerSize;
+@@ -476,6 +483,18 @@
+ 		obj->m_alignment = 512;
+ }
+ 
++// The NVN geometry supplies the width in GOBs (log2) and the first
++// mip in the tail. m_stride is otherwise unused by block-linear images.
++extern "C" void o2n_dk_sparse_layout(DkImageLayout* obj, uint32_t tileWidth, uint32_t tiledLevels)
++{
++	obj->m_flags |= O2N_DK_SPARSE;
++	obj->m_tileW = tileWidth;
++	obj->m_stride = tiledLevels;
++	obj->m_alignment = 0x10000;
++	obj->m_layerSize = (obj->calcLevelOffset(obj->m_mipLevels) + 0xffff) & ~0xffffull;
++	obj->m_storageSize = obj->m_hasLayers ? obj->m_layerSize * obj->m_dimensions[2] : obj->m_layerSize;
++}
++
+ uint64_t dkImageLayoutGetSize(DkImageLayout const* obj)
+ {
+ 	return obj->m_storageSize;

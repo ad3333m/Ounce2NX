@@ -27,6 +27,7 @@
 #include "o2n/codec.h"
 #include "o2n/commit.h"
 #include "o2n/config.h"
+#include "o2n/deko_sparse.h"
 #include "o2n/freekeep.h"
 #include "o2n/gfx.h"
 #include "o2n/fpsblock.h"
@@ -160,6 +161,7 @@ static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out)
 {
     const O2nNvnFormat *f = o2n_nvn_format(t->format);
     if (!f || !f->image || t->target > NVN_TARGET_BUFFER ||
+        ((t->flags & NVN_TEX_SPARSE) && t->target == NVN_TARGET_BUFFER) ||
         !__atomic_load_n(&g_nvn.device_up, __ATOMIC_ACQUIRE)) {
         return false;
     }
@@ -229,6 +231,25 @@ static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out)
         if (!m.pitchStride) {
             return false;
         }
+    }
+    if (t->flags & NVN_TEX_SPARSE) {
+        /* A sparse texture: the tiles its sparse tile layout gives the game
+           (nvn_state.c), the tiled levels' rows padded to the tile width,
+           the mip tail packed after them, each layer on 64 KiB (deko3d with
+           o2n-deko3d-sparse-layout.patch, third_party/deko3d/README.md).
+           Ported from kbdfh98uv/Ounce2NX-MKW (MIT), commit 21460eb. */
+        O2nNvnSparseTileLayout tiles;
+        uint32_t tw, th;
+        if (cut || !o2n_nvn_sparse_tiles(t->flags, t->target, t->format, t->width, t->height,
+                                        t->levels, t->samples, t->has_layout ? t->layout : NULL,
+                                        &tiles, &tw, &th)) {
+            return false;
+        }
+        m.flags = fl | DkImageFlags_CustomTileSize;
+        m.tileSize = tiles.levels ? (DkTileSize)th : (DkTileSize)nvn_tile_h(t);
+        dkImageLayoutInitialize(out, &m);
+        o2n_dk_sparse_layout(out, tiles.levels ? tw : 0, (uint32_t)tiles.levels);
+        return true;
     }
     bool per_layer_2d = t->target == NVN_TARGET_2D || t->target == NVN_TARGET_2D_ARRAY ||
                         t->target == NVN_TARGET_2D_MULTISAMPLE ||
@@ -3942,7 +3963,10 @@ static size_t nvnTextureBuilderGetStorageSize(const NvnTexBuilder *b)
 {
     DkImageLayout l;
     if (!builder_layout(b, &l)) {
-        return 4096; /* never 0: games allocate this from their own heaps */
+        /* Never 0 for other textures: games allocate this from their own
+           heaps. A sparse texture with no layout here gets 0, as it has no
+           tiles either (kbdfh98uv/Ounce2NX-MKW 21460eb). */
+        return (b->flags & NVN_TEX_SPARSE) ? 0 : 4096;
     }
     return (size_t)dkImageLayoutGetSize(&l);
 }
@@ -3951,7 +3975,7 @@ static size_t nvnTextureBuilderGetStorageAlignment(const NvnTexBuilder *b)
 {
     DkImageLayout l;
     if (!builder_layout(b, &l)) {
-        return 4096;
+        return (b->flags & NVN_TEX_SPARSE) ? 0 : 4096;
     }
     uint32_t a = dkImageLayoutGetAlignment(&l);
     return a < 512 ? 512 : a;
@@ -4035,7 +4059,7 @@ static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *sk
     bool depth = f->image >= DkImageFormat_S8 && f->image <= DkImageFormat_ZF32_X24S8;
     if (depth || (!t->has_layout && !compressed) ||
         (t->flags & (NVN_TEX_LINEAR | NVN_TEX_LINEAR_RENDER_TARGET | NVN_TEX_COMPRESSIBLE |
-                     NVN_TEX_DISPLAY | NVN_TEX_VIDEO_DECODE)) ||
+                     NVN_TEX_DISPLAY | NVN_TEX_VIDEO_DECODE | NVN_TEX_SPARSE)) ||
         ((t->flags & NVN_TEX_IMAGE) && !compressed) ||
         ((t->flags & NVN_TEX_MINIMAL_LAYOUT) && !t->has_layout) ||
         (p->flags & (NVN_POOL_VIRTUAL | NVN_POOL_PHYSICAL | NVN_POOL_COMPRESSIBLE))) {
@@ -4112,6 +4136,18 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     ensure_device();
     NvnTex rec;
     tex_from_builder(&rec, b);
+    if (rec.flags & NVN_TEX_SPARSE) {
+        /* The first sparse textures, for the log (kbdfh98uv/Ounce2NX-MKW
+           21460eb). */
+        static uint32_t sparse_told;
+        if (__atomic_fetch_add(&sparse_told, 1, __ATOMIC_RELAXED) < 12) {
+            O2N_INFO("NVN: sparse texture: pool %u + 0x%lx, %dx%dx%d, %d level(s), format 0x%x, "
+                     "target %u, flags 0x%x, %d sample(s)",
+                     rec.pool && rec.pool->magic == NVN_POOL_MAGIC ? rec.pool->slot : 0,
+                     (unsigned long)rec.off, rec.width, rec.height, rec.depth, rec.levels,
+                     rec.format, rec.target, rec.flags, rec.samples);
+        }
+    }
     /* The game made a texture in this object before (finalized or not, the
        old fields are still there) with the same memory and format, and this
        one is smaller: a scene target lowered in place. Its first size goes
@@ -4348,6 +4384,10 @@ static bool bl_tex(const NvnTex *t, const NvnView *v, const NvnCopyRegion *r, Bl
     }
     *why = "its pool has no CPU access";
     if (t->pool->flags & NVN_POOL_CPU_NO_ACCESS) {
+        return false;
+    }
+    *why = "a sparse texture (its rows are padded to its tiles)";
+    if (t->flags & NVN_TEX_SPARSE) {
         return false;
     }
     *why = "its larger levels are left out (texture_size)";

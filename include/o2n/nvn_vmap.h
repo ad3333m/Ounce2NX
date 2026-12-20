@@ -11,9 +11,33 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/nvn_abi.h"
+
 /* The granularity of every mapping here: deko3d's big page, the page size of
    its GPU address space. */
 #define O2N_VMAP_PAGE 0x10000ull
+
+/* NVNtextureSparseTileLayout: four signed words (tiled levels, tile width,
+   height and depth) and 16 reserved bytes. The tile exponents also give the
+   Maxwell layout of the same texture (src/runtime/nvn.c layout_make), so
+   the pages a game maps by tile are the pages the GPU reads. Ported from
+   kbdfh98uv/Ounce2NX-MKW (MIT), commit 21460eb. */
+typedef struct {
+    int32_t levels, width, height, depth;
+    uint32_t reserved[4];
+} O2nNvnSparseTileLayout;
+_Static_assert(sizeof(O2nNvnSparseTileLayout) == 32, "NVNtextureSparseTileLayout");
+
+/* The sparse tile layout of a texture with these builder fields (layout:
+   the packaged layout's two bytes, or NULL). *tile_w and *tile_h: the
+   tile's width in GOBs and height in GOBs, log2. False, with *out all
+   zero, when the texture is not sparse or its layout is not one the
+   Switch 1 backend makes (linear, 1D, 3D or buffer textures, a format of
+   other than 1 to 16 bytes per block, a packaged layout in conflict with
+   the 64 KiB tile). */
+bool o2n_nvn_sparse_tiles(uint32_t flags, uint32_t target, uint32_t format, int32_t width,
+                          int32_t height, int32_t levels, int32_t samples, const uint8_t *layout,
+                          O2nNvnSparseTileLayout *out, uint32_t *tile_w, uint32_t *tile_h);
 
 /* One run of mapped pages of a virtual pool. */
 typedef struct {

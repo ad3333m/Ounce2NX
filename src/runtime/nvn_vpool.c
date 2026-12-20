@@ -18,13 +18,20 @@
  *  - a texture in the pool gets a deko3d image whose GPU address is in one
  *    of the pool's ranges (deko3d makes images only on its memory blocks:
  *    the image is made on a small carrier block and its address replaced,
- *    see vtex). As deko3d gives each memory block a generic mapping for
- *    block-linear images and one more whose kind it changes per depth
- *    image, the pool gets those two ranges too, with every run mapped there
- *    again, at its first texture of each sort (xrange): block-linear
- *    textures point into the generic range, depth textures into the depth
- *    range, where their pages get their kind (rekind). Colour textures,
- *    which may alias a depth texture's memory, never see a depth kind.
+ *    see vtex). Each page kind an image there needs (generic 16Bx2 for
+ *    block-linear images, each depth kind) gets a range of its own, made at
+ *    the pool's first image of that kind and kept until the pool goes
+ *    (xrange), with every run mapped there again with that kind, those
+ *    mapped later included (xmap_run). So an image has its address and its
+ *    kind before its pages are mapped (a sparse texture is made before its
+ *    tiles are), and colour and depth images of different kinds can share
+ *    pages without changing each other's kind. Ported from
+ *    kbdfh98uv/Ounce2NX-MKW (MIT), commit 21460eb, in place of one depth
+ *    range whose pages got their kind per texture;
+ *  - runs over the same physical pages (pool, offset and size) share one
+ *    nvmap handle (VpMap): a sparse texture's unused tiles may all be the
+ *    same page of the game's, and a handle per run used up the GPU driver's
+ *    handles (kbdfh98uv/Ounce2NX-MKW d3b6f56, its sixth 1.8.0 boot).
  *
  * deko3d has no API for its address space; it is found in the device as
  * deko3d 0.5.0 lays it out and checked before use (dev_as). Whether all of
@@ -68,15 +75,28 @@ _Static_assert(sizeof(DkImageLayout) >= 64 && sizeof(DkImage) >= IMAGE_IOVA + 8,
 #define KIND_PITCH 0x00u
 #define KIND_GENERIC 0xfeu
 
-/* The pool's ranges besides its own (pitch): block-linear images, depth
-   images. */
-enum { XR_GENERIC, XR_DEPTH, XR_N };
-static const char *const k_xr_name[XR_N] = {"block-linear", "depth"};
+/* The pool's image ranges besides its own (pitch): one per uncompressed
+   page kind deko3d's pickImageMemoryKind gives an image, generic first. */
+static const NvKind k_image_kind[] = {
+    NvKind_Generic_16BX2, NvKind_Z16, NvKind_S8Z24, NvKind_S8,
+    NvKind_Z24S8, NvKind_ZF32, NvKind_ZF32_X24S8,
+};
+enum { XR_N = sizeof(k_image_kind) / sizeof(k_image_kind[0]) };
+
+/* The physical pages of a run, shared by every run over exactly the same
+   pages of the same physical pool (an nvmap handle is mapped whole, so
+   runs that only overlap cannot share). Service thread. */
+typedef struct VpMap {
+    struct VpMap *next;
+    uint64_t poff, size;
+    uint32_t pslot, refs;
+    NvMap map;
+} VpMap;
 
 typedef struct {
     O2nVmapRun r;
-    NvMap map;       /* over the physical pages of the run */
-    bool xmap[XR_N]; /* also mapped in that range of the pool */
+    VpMap *map;      /* one reference to its physical pages */
+    bool xmap[XR_N]; /* also mapped in that image range of the pool */
     /* Not mapped yet: its physical pages are not all committed (lazy memory
        or given back, o2n/giveback.h) and the CPU may not touch them, so it
        is mapped, a window at a time, when a texture or buffer there needs
@@ -87,15 +107,10 @@ typedef struct {
 struct NvnVPool {
     uint64_t span; /* bytes reserved: the pool's size in whole pages */
     bool sparse;
-    uint64_t xgpu[XR_N]; /* the other ranges (0: none yet) */
+    uint64_t xgpu[XR_N]; /* the image ranges (0: none yet) */
     VpRun *run;
     uint32_t n, cap;
     uint32_t textures;
-    uint32_t rekinded; /* depth textures whose pages got their kind */
-    /* Each page's kind in the depth range as rekind gave it, 0 for generic,
-       not mapped there or not known (dkind_note); NULL until the first
-       rekind. */
-    uint8_t *dkind;
 };
 
 uint8_t g_nvn_vp_mode;
@@ -106,6 +121,92 @@ static bool g_as_checked;
 static DkMemBlock g_carrier;
 static uint64_t g_requests;
 static uint32_t g_deferred;
+static VpMap *g_vp_maps;
+static uint32_t g_vp_map_live, g_vp_map_reused;
+
+/* A reference to the nvmap handle over physical pool r->pslot's pages
+   [r->poff, r->poff + r->size), made at its first run. */
+static Result vp_map_acquire(const O2nVmapRun *r, uint8_t *cpu, bool cached, VpMap **out)
+{
+    *out = NULL;
+    for (VpMap *m = g_vp_maps; m; m = m->next) {
+        if (m->pslot == r->pslot && m->poff == r->poff && m->size == r->size) {
+            m->refs++;
+            g_vp_map_reused++;
+            *out = m;
+            return 0;
+        }
+    }
+    VpMap *m = calloc(1, sizeof(*m));
+    if (!m) {
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    }
+    Result rc = nvMapCreate(&m->map, cpu, (u32)r->size, (u32)O2N_VMAP_PAGE, NvKind_Pitch, cached);
+    if (R_FAILED(rc)) {
+        free(m);
+        return rc;
+    }
+    m->pslot = r->pslot;
+    m->poff = r->poff;
+    m->size = r->size;
+    m->refs = 1;
+    m->next = g_vp_maps;
+    g_vp_maps = m;
+    g_vp_map_live++;
+    *out = m;
+    return 0;
+}
+
+static void vp_map_release(VpMap *m)
+{
+    if (--m->refs) {
+        return;
+    }
+    VpMap **link = &g_vp_maps;
+    while (*link != m) {
+        link = &(*link)->next;
+    }
+    *link = m->next;
+    nvMapClose(&m->map);
+    g_vp_map_live--;
+    free(m);
+}
+
+/* A sparse range costs the GPU driver page tables over all of it, made in
+   this process's GPU driver memory (gfx_service.c: the transfer memory
+   nvdrv got): about 2 MiB per GiB on the console (Mario Kart World 1.0.0's
+   virtual pools, 12 GiB of sparse ranges, took 17 of its 24 MiB), and when
+   that memory runs out the GPU driver's own process stops, which takes the
+   whole system down (Atmosphere fatal 2162-0002 in nvservices). A plain
+   range costs nothing until pages are mapped; its unmapped pages fault the
+   GPU instead of reading 0. So a range is sparse only while the driver
+   keeps SPARSE_MARGIN_KIB free after it, counting 3 MiB per GiB. From
+   RalphElMurr's MKW 1.0.0 port (kbdfh98uv/Ounce2NX-MKW PR #1, MIT). */
+#define SPARSE_KIB_PER_MIB 3u
+#define SPARSE_MARGIN_KIB (8u << 10)
+
+static bool sparse_affordable(uint32_t slot, uint64_t span, const char *what, uint32_t kind)
+{
+    uint32_t sz[4], err;
+    if (o2n_nv_status(sz, &err) != 0) {
+        return true; /* not known: as before */
+    }
+    uint64_t free_kib = sz[0] >> 10;
+    uint64_t cost_kib = (span >> 20) * SPARSE_KIB_PER_MIB;
+    if (free_kib >= cost_kib + SPARSE_MARGIN_KIB) {
+        return true;
+    }
+    static uint32_t logged;
+    if (logged++ < 8) {
+        O2N_ERR("NVN: virtual memory pool %u: its %s range (page kind 0x%x) of 0x%lx bytes is "
+                "reserved plain, not sparse: the GPU driver has %lu KiB of memory left and a "
+                "sparse range would take about %lu KiB (when it runs out the system stops); the "
+                "GPU faults on its pages that are not mapped",
+                slot, what, kind, (unsigned long)span, (unsigned long)free_kib,
+                (unsigned long)cost_kib);
+    }
+    return false;
+}
 
 /* --- deko3d's address space ---------------------------------------------------- */
 
@@ -181,7 +282,8 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
     }
     vp->span = (h->size + O2N_VMAP_PAGE - 1) & ~(O2N_VMAP_PAGE - 1);
     iova_t iova = 0;
-    Result rc = nvAddressSpaceAlloc(as, true, vp->span, &iova);
+    bool want_sparse = sparse_affordable(slot, vp->span, "own", KIND_PITCH);
+    Result rc = want_sparse ? nvAddressSpaceAlloc(as, true, vp->span, &iova) : k_fail;
     vp->sparse = R_SUCCEEDED(rc);
     if (R_FAILED(rc)) {
         Result rc2 = nvAddressSpaceAlloc(as, false, vp->span, &iova);
@@ -193,9 +295,11 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
             __atomic_store_n(&h->state, 2, __ATOMIC_RELEASE);
             return k_fail;
         }
-        O2N_ERR("NVN: virtual memory pool %u: a sparse GPU range was refused (0x%x); a plain one "
-                "is used, and the GPU faults on its pages that are not mapped",
-                slot, rc);
+        if (want_sparse) {
+            O2N_ERR("NVN: virtual memory pool %u: a sparse GPU range was refused (0x%x); a plain "
+                    "one is used, and the GPU faults on its pages that are not mapped",
+                    slot, rc);
+        }
     }
     h->vp = vp;
     h->mb = NULL;
@@ -209,28 +313,6 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
     return 0;
 }
 
-/* Notes kind for the pages of [lo, hi) in the pool's depth range: only
-   whole pages inside for a kind, every page touched for 0 (a mapping made
-   or taken away there leaves generic pages or none). */
-static void dkind_note(struct NvnVPool *vp, uint64_t lo, uint64_t hi, uint8_t kind)
-{
-    uint64_t n = vp->span / O2N_VMAP_PAGE;
-    if (!vp->dkind) {
-        if (!kind) {
-            return; /* nothing noted yet: every page is 0 */
-        }
-        vp->dkind = calloc(n, 1);
-        if (!vp->dkind) {
-            return;
-        }
-    }
-    uint64_t a = kind ? (lo + O2N_VMAP_PAGE - 1) / O2N_VMAP_PAGE : lo / O2N_VMAP_PAGE;
-    uint64_t b = kind ? hi / O2N_VMAP_PAGE : (hi + O2N_VMAP_PAGE - 1) / O2N_VMAP_PAGE;
-    for (b = b < n ? b : n; a < b; a++) {
-        vp->dkind[a] = kind;
-    }
-}
-
 static void unmap_at(uint64_t gpu)
 {
     Result rc = nvAddressSpaceUnmap(g_as, gpu);
@@ -242,7 +324,6 @@ static void unmap_at(uint64_t gpu)
 static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
 {
     VpRun *e = &vp->run[i];
-    dkind_note(vp, e->r.voff, e->r.voff + e->r.size, 0);
     if (e->pending) {
         vp->run[i] = vp->run[vp->n - 1];
         vp->n--;
@@ -258,25 +339,34 @@ static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
             }
         }
     }
-    nvMapClose(&e->map);
+    vp_map_release(e->map);
     vp->run[i] = vp->run[vp->n - 1];
     vp->n--;
     __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
 }
 
-/* Maps run e into range x of the pool too, as generic 16Bx2 (a depth
-   texture in the depth range changes its own pages' kind). A failure is
-   logged; textures over the run then fall back (tex_gpu). */
-static void xmap_run(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, VpRun *e, int x)
+/* Maps run e into image range x of the pool too, with that range's page
+   kind (mapped generic 16Bx2, then given the kind as deko3d's
+   getGpuAddrForImage does). A failure is logged and undone. */
+static Result xmap_run(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, VpRun *e, int x)
 {
-    Result res = nvAddressSpaceMapFixed(g_as, nvMapGetHandle(&e->map),
-                                        !o2n_nvn_pool_gpu_uncached(v->flags), NvKind_Generic_16BX2,
-                                        vp->xgpu[x] + e->r.voff);
-    e->xmap[x] = R_SUCCEEDED(res);
-    if (!e->xmap[x]) {
-        O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes into its %s range failed: 0x%x",
-                vslot, (unsigned long)e->r.size, k_xr_name[x], res);
+    uint64_t gpu = vp->xgpu[x] + e->r.voff;
+    Result rc = nvAddressSpaceMapFixed(g_as, nvMapGetHandle(&e->map->map),
+                                       !o2n_nvn_pool_gpu_uncached(v->flags), NvKind_Generic_16BX2,
+                                       gpu);
+    if (R_SUCCEEDED(rc) && k_image_kind[x] != NvKind_Generic_16BX2) {
+        rc = nvAddressSpaceModify(g_as, gpu, 0, e->r.size, k_image_kind[x]);
+        if (R_FAILED(rc)) {
+            unmap_at(gpu);
+        }
     }
+    e->xmap[x] = R_SUCCEEDED(rc);
+    if (R_FAILED(rc)) {
+        O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes at +0x%lx with page kind 0x%x "
+                "failed: 0x%x",
+                vslot, (unsigned long)e->r.size, (unsigned long)e->r.voff, k_image_kind[x], rc);
+    }
+    return rc;
 }
 
 static bool run_room(struct NvnVPool *vp)
@@ -338,30 +428,52 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
     VpRun *e = &vp->run[vp->n];
     memset(e, 0, sizeof(*e));
     e->r = *r;
-    Result res = nvMapCreate(&e->map, cpu, (u32)r->size, (u32)O2N_VMAP_PAGE, NvKind_Pitch,
-                             o2n_nvn_pool_cpu_cached(p->flags));
+    Result res = vp_map_acquire(r, cpu, o2n_nvn_pool_cpu_cached(p->flags), &e->map);
     if (R_FAILED(res)) {
-        O2N_ERR("NVN: virtual memory pool %u: no nvmap handle over 0x%lx bytes of pool %u: 0x%x",
-                vslot, (unsigned long)r->size, r->pslot, res);
+        O2N_ERR("NVN: virtual memory pool %u: no nvmap handle over 0x%lx bytes of pool %u: 0x%x "
+                "(%u live, %u reused)",
+                vslot, (unsigned long)r->size, r->pslot, res, g_vp_map_live, g_vp_map_reused);
         return k_fail;
     }
-    res = nvAddressSpaceMapFixed(as, nvMapGetHandle(&e->map), !o2n_nvn_pool_gpu_uncached(v->flags),
-                                 NvKind_Pitch, v->gpu + r->voff);
+    res = nvAddressSpaceMapFixed(as, nvMapGetHandle(&e->map->map),
+                                 !o2n_nvn_pool_gpu_uncached(v->flags), NvKind_Pitch,
+                                 v->gpu + r->voff);
     if (R_FAILED(res)) {
         O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes of pool %u at GPU 0x%lx failed: "
                 "0x%x",
                 vslot, (unsigned long)r->size, r->pslot, (unsigned long)(v->gpu + r->voff), res);
-        nvMapClose(&e->map);
+        vp_map_release(e->map);
         return k_fail;
     }
+    /* Into every image range the pool has: an image there keeps its kind
+       over pages mapped after it was made. */
     for (int x = 0; x < XR_N; x++) {
-        if (vp->xgpu[x]) {
-            xmap_run(vslot, v, vp, e, x);
+        if (!vp->xgpu[x]) {
+            continue;
+        }
+        if (R_FAILED(xmap_run(vslot, v, vp, e, x))) {
+            for (int j = 0; j < x; j++) {
+                if (e->xmap[j]) {
+                    unmap_at(vp->xgpu[j] + r->voff);
+                }
+            }
+            unmap_at(v->gpu + r->voff);
+            vp_map_release(e->map);
+            return k_fail;
         }
     }
-    dkind_note(vp, r->voff, r->voff + r->size, 0); /* generic in the depth range */
     vp->n++;
     __atomic_add_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+    uint32_t reused = g_vp_map_reused;
+    if (reused && !(reused & (reused - 1))) {
+        static uint32_t last_reused;
+        if (last_reused != reused) {
+            last_reused = reused;
+            O2N_INFO("NVN: virtual memory pools: %u nvmap handles over physical pages live, %u "
+                     "runs shared one",
+                     g_vp_map_live, reused);
+        }
+    }
     return 0;
 }
 
@@ -387,7 +499,9 @@ static void cut(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t lo
             }
             continue;
         }
-        if (k && !idled) {
+        if (!idled) {
+            /* The run's pages go from every range, also when nothing of it
+               is mapped again: the GPU must be done with them. */
             idle_queues();
             idled = true;
         }
@@ -530,11 +644,6 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
                       "(the pages are mapped as the textures there need all the same)",
                       (unsigned)q[i].storage_class);
         }
-        if (vp->rekinded) {
-            ONCE_INFO("NVN: virtual memory pool %u is mapped again while depth textures in it have "
-                      "pages of their own kind: the new pages are generic in its depth range",
-                      slot);
-        }
         uint64_t lo = (uint64_t)q[i].voff, hi = lo + q[i].size;
         cut(slot, v, vp, lo, hi);
         if (p) {
@@ -612,13 +721,13 @@ void o2n_nvn_vpool_destroy(uint32_t slot)
             if (g_as && vp->xgpu[x]) {
                 Result rc = nvAddressSpaceFree(g_as, vp->xgpu[x], vp->span);
                 if (R_FAILED(rc)) {
-                    O2N_ERR("NVN: virtual memory pool %u: freeing its %s range failed: 0x%x", slot,
-                            k_xr_name[x], rc);
+                    O2N_ERR("NVN: virtual memory pool %u: freeing its range of page kind 0x%x "
+                            "failed: 0x%x",
+                            slot, k_image_kind[x], rc);
                 }
             }
         }
         free(vp->run);
-        free(vp->dkind);
         free(vp);
         h->vp = NULL;
     }
@@ -711,8 +820,11 @@ static bool carrier(void)
     return g_carrier != NULL;
 }
 
-/* Range x of the pool: the size of its own range, with every run mapped
-   there too. Made at the pool's first texture that needs it. */
+/* Image range x of the pool: the size of its own range, made at its first
+   image of that page kind and kept until the pool goes, with every run
+   mapped there too, with that kind. Published only once every run is
+   there. Sparse when the pool's own range is (and the GPU driver can
+   afford it), so pages not mapped yet read 0 there as well. */
 static bool xrange(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, int x)
 {
     if (vp->xgpu[x]) {
@@ -722,118 +834,76 @@ static bool xrange(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, int x)
         return false;
     }
     iova_t iova = 0;
-    Result rc = nvAddressSpaceAlloc(g_as, true, vp->span, &iova);
-    if (R_FAILED(rc) && R_FAILED(nvAddressSpaceAlloc(g_as, false, vp->span, &iova))) {
-        ONCE("NVN: virtual memory pool %u: no %s range of 0x%lx bytes (0x%x)", slot, k_xr_name[x],
-             (unsigned long)vp->span, rc);
-        return false;
+    bool sparse = vp->sparse && sparse_affordable(slot, vp->span, "image", k_image_kind[x]);
+    Result rc = sparse ? nvAddressSpaceAlloc(g_as, true, vp->span, &iova) : k_fail;
+    if (R_FAILED(rc)) {
+        Result rc2 = nvAddressSpaceAlloc(g_as, false, vp->span, &iova);
+        if (R_FAILED(rc2)) {
+            ONCE("NVN: virtual memory pool %u: no range of 0x%lx bytes for page kind 0x%x (0x%x, "
+                 "0x%x)",
+                 slot, (unsigned long)vp->span, k_image_kind[x], rc, rc2);
+            return false;
+        }
+        sparse = false;
     }
     vp->xgpu[x] = iova;
     for (uint32_t i = 0; i < vp->n; i++) {
-        if (!vp->run[i].pending) {
-            xmap_run(slot, h, vp, &vp->run[i], x);
+        if (!vp->run[i].pending && R_FAILED(xmap_run(slot, h, vp, &vp->run[i], x))) {
+            for (uint32_t j = 0; j < i; j++) {
+                if (vp->run[j].xmap[x]) {
+                    unmap_at(iova + vp->run[j].r.voff);
+                    vp->run[j].xmap[x] = false;
+                }
+            }
+            nvAddressSpaceFree(g_as, iova, vp->span);
+            vp->xgpu[x] = 0;
+            return false;
         }
     }
     static uint32_t logged;
-    if (logged++ < 8) {
-        O2N_INFO("NVN: virtual memory pool %u: %s range 0x%lx..0x%lx (its pages mapped again for "
-                 "%s textures)",
-                 slot, k_xr_name[x], (unsigned long)iova, (unsigned long)(iova + vp->span),
-                 k_xr_name[x]);
+    if (logged++ < 12) {
+        O2N_INFO("NVN: virtual memory pool %u: image range 0x%lx..0x%lx for page kind 0x%x (%s; "
+                 "its pages mapped again there)",
+                 slot, (unsigned long)iova, (unsigned long)(iova + vp->span), k_image_kind[x],
+                 sparse ? "sparse" : "plain");
     }
     return true;
 }
 
-/* Whether every run under [lo, hi) is mapped in range x (and pages are
-   mapped there at all). */
-static bool xcovered(const struct NvnVPool *vp, uint64_t lo, uint64_t hi, int x)
+/* The image range index of page kind kind, -1 for none. */
+static int xrange_of(uint32_t kind)
 {
-    bool any = false;
-    for (uint32_t i = 0; i < vp->n; i++) {
-        if (o2n_vmap_overlaps(&vp->run[i].r, lo, hi)) {
-            if (vp->run[i].pending || !vp->run[i].xmap[x]) {
-                return false;
-            }
-            any = true;
+    for (int x = 0; x < XR_N; x++) {
+        if (k_image_kind[x] == kind) {
+            return x;
         }
     }
-    return any;
-}
-
-/* Gives the pages of [off, off + size) in the pool's depth range page kind
-   kind (deko3d dk_memblock.cpp getGpuAddrForImage: nvAddressSpaceModify over
-   the block's mapping). The texture starts on a page (checked by the
-   caller); its last page changes whole. Returns false if a run is not in
-   the depth range or a change failed (logged). */
-static bool rekind(uint32_t slot, struct NvnVPool *vp, uint64_t off, uint64_t size, uint32_t kind)
-{
-    uint64_t lo = off, hi = (off + size + O2N_VMAP_PAGE - 1) & ~(O2N_VMAP_PAGE - 1);
-    if (!xcovered(vp, lo, hi, XR_DEPTH)) {
-        return false;
-    }
-    for (uint32_t i = 0; i < vp->n; i++) {
-        const O2nVmapRun *r = &vp->run[i].r;
-        if (vp->run[i].pending || !o2n_vmap_overlaps(r, lo, hi)) {
-            continue;
-        }
-        uint64_t a = lo > r->voff ? lo : r->voff;
-        uint64_t b = hi < r->voff + r->size ? hi : r->voff + r->size;
-        Result rc = nvAddressSpaceModify(g_as, vp->xgpu[XR_DEPTH] + r->voff, a - r->voff, b - a,
-                                         (NvKind)kind);
-        if (R_FAILED(rc)) {
-            O2N_ERR("NVN: virtual memory pool %u: giving 0x%lx bytes at 0x%lx page kind 0x%x "
-                    "failed: 0x%x",
-                    slot, (unsigned long)(b - a), (unsigned long)a, kind, rc);
-            dkind_note(vp, a, b, 0); /* not known */
-            return false;
-        }
-        dkind_note(vp, a, b, (uint8_t)kind);
-    }
-    if (!vp->rekinded++) {
-        O2N_INFO("NVN: virtual memory pool %u: a depth texture's pages (0x%lx..0x%lx) got its page "
-                 "kind 0x%x in the depth range",
-                 slot, (unsigned long)lo, (unsigned long)hi, kind);
-    }
-    return true;
+    return -1;
 }
 
 /* The GPU address of a texture at off in the pool: the pool's own range
-   (pitch) for a pitch texture, the block-linear range for a generic one,
-   the depth range with its pages given the texture's kind for a depth one.
-   *failed: it could not get its range (logged); the address given is the
-   nearest fallback (a depth texture the block-linear range; a block-linear
-   one the pool's range, whose pitch pages show its data reordered). */
+   (pitch) for a pitch texture, the image range of its page kind for the
+   others. 0 when it has none (logged). */
 static uint64_t tex_gpu(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, uint64_t off,
-                        uint64_t size, uint32_t kind, bool *failed)
+                        uint32_t kind)
 {
-    *failed = false;
     if (kind == KIND_PITCH) {
         return h->gpu + off;
     }
-    uint64_t lo = off, hi = off + (size ? size : 1);
-    if (kind != KIND_GENERIC) {
-        uint64_t phi = (off + size + O2N_VMAP_PAGE - 1) & ~(O2N_VMAP_PAGE - 1);
-        const char *why = g_nvn_vp_rekind == 2         ? "the boot self-test found it not working"
-                          : (off & (O2N_VMAP_PAGE - 1)) ? "the texture does not start on a page"
-                          : !xrange(slot, h, vp, XR_DEPTH) ? "the pool has no depth range"
-                          : !xcovered(vp, off, phi, XR_DEPTH) ? "its pages are not mapped (yet)"
-                                                              : NULL;
-        if (!why && rekind(slot, vp, off, size, kind)) {
-            return vp->xgpu[XR_DEPTH] + off;
-        }
-        *failed = true;
-        ONCE("NVN: a depth texture (page kind 0x%x) in virtual memory pool %u gets generic pages "
-             "(%s): depth rendering there faults the GPU",
-             kind, slot, why ? why : "the kind change failed");
+    if (kind != KIND_GENERIC && g_nvn_vp_rekind == 2) {
+        ONCE("NVN: a depth texture (page kind 0x%x) in virtual memory pool %u cannot get its kind "
+             "(the boot self-test found it not working); it is not drawn",
+             kind, slot);
+        return 0;
     }
-    if (xrange(slot, h, vp, XR_GENERIC) && xcovered(vp, lo, hi, XR_GENERIC)) {
-        return vp->xgpu[XR_GENERIC] + off;
+    int x = xrange_of(kind);
+    if (x < 0) {
+        ONCE("NVN: a texture in virtual memory pool %u has page kind 0x%x, which has no image "
+             "range; it is not drawn",
+             slot, kind);
+        return 0;
     }
-    *failed = true;
-    ONCE("NVN: a block-linear texture in virtual memory pool %u has no generic pages: it points at "
-         "the pool's pitch pages, where its data shows reordered",
-         slot);
-    return h->gpu + off;
+    return xrange(slot, h, vp, x) ? vp->xgpu[x] + off : 0;
 }
 
 /* deko3d makes an image only on one of its memory blocks: it copies the
@@ -850,7 +920,10 @@ static bool carrier_image(DkImage *img, const DkImageLayout *l, uint8_t *kind)
     *kind = ((const uint8_t *)l)[LAYOUT_KIND];
     uint32_t align = dkImageLayoutGetAlignment(l);
     bool special = *kind != KIND_PITCH && *kind != KIND_GENERIC;
-    bool sane = special ? align == O2N_VMAP_PAGE : *kind == KIND_PITCH ? align <= 128 : align == 512;
+    /* A sparse layout (o2n/deko_sparse.h) puts generic images on 64 KiB. */
+    bool sane = special              ? align == O2N_VMAP_PAGE
+                : *kind == KIND_PITCH ? align <= 128
+                                      : align == 512 || align == O2N_VMAP_PAGE;
     if (!sane) {
         ONCE("NVN: deko3d's image layout is not as deko3d 0.5.0 lays it out (kind byte 0x%x, "
              "alignment 0x%x); textures in virtual memory pools or in image mappings of the "
@@ -885,23 +958,15 @@ static bool carrier_place(DkImage *img, uint64_t gpu, uint8_t kind)
 
 bool o2n_nvn_vtex_kind_kept(const DkImageLayout *l, uint32_t slot, uint64_t off)
 {
+    /* A depth image in a virtual pool lies in its kind's own image range,
+       whose pages have that kind from the start: making one changes no
+       page kind anything else draws through. Only the range's first image
+       makes the range (and maps the runs there); that one waits. */
     struct NvnVPool *vp = slot && slot <= NVN_MAX_POOLS ? g_nvn.pools[slot - 1].vp : NULL;
     uint8_t kind = ((const uint8_t *)l)[LAYOUT_KIND];
-    uint64_t size = dkImageLayoutGetSize(l);
-    if (!vp || !vp->dkind || !vp->xgpu[XR_DEPTH] || kind == KIND_PITCH || kind == KIND_GENERIC ||
-        (off & (O2N_VMAP_PAGE - 1)) || !size || off >= vp->span || size > vp->span - off) {
-        return false;
-    }
-    uint64_t hi = (off + size + O2N_VMAP_PAGE - 1) & ~(O2N_VMAP_PAGE - 1);
-    if (!xcovered(vp, off, hi, XR_DEPTH)) {
-        return false;
-    }
-    for (uint64_t p = off / O2N_VMAP_PAGE; p < hi / O2N_VMAP_PAGE; p++) {
-        if (vp->dkind[p] != kind) {
-            return false;
-        }
-    }
-    return true;
+    int x = xrange_of(kind);
+    (void)off;
+    return vp && x >= 0 && kind != KIND_GENERIC && vp->xgpu[x];
 }
 
 bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t off)
@@ -912,14 +977,12 @@ bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t 
     if (!vp || !carrier_image(img, l, &kind)) {
         return false;
     }
-    bool failed = false;
     __atomic_store_n(&h->vraw, 1, __ATOMIC_RELEASE); /* later runs map at once */
+    /* Pending pages under it are mapped now; a failure is logged there and
+       the pages stay pending (they read 0 in a sparse range). */
     (void)o2n_nvn_vpool_ensure(slot, off, dkImageLayoutGetSize(l));
-    uint64_t gpu = tex_gpu(slot, h, vp, off, dkImageLayoutGetSize(l), kind, &failed);
-    if (failed && g_nvn_vp_rekind == 3) {
-        return false; /* the self-test: it is the verdict (a game's texture stays) */
-    }
-    if (!carrier_place(img, gpu, kind)) {
+    uint64_t gpu = tex_gpu(slot, h, vp, off, kind);
+    if (!gpu || !carrier_place(img, gpu, kind)) {
         return false;
     }
     static uint32_t logged;
@@ -1039,7 +1102,7 @@ const char *o2n_nvn_ximg_find(const struct NvnXImg *x, uint64_t addr, uint64_t *
     uint64_t best = UINT64_MAX;
     for (int i = 0; x && i < XIMG_MAPS; i++) {
         uint64_t g = ximg_gpu(x, i);
-        const char *what = k_xr_name[i == 0 ? XR_GENERIC : XR_DEPTH];
+        const char *what = i == 0 ? "block-linear" : "depth";
         if (!g) {
             continue;
         }

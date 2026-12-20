@@ -13666,9 +13666,38 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
     uint32_t stride = r->stride ? r->stride : (idx ? 20u : 16u);
     uint64_t base = r->indirect;
     n = n ? multi_draw_args(&base, n, stride, idx ? 20u : 16u) : 0;
+    /* The GPU is idle here, so each draw's numbers are read too, and a draw
+       far out of range is left out. The work that writes them can be lost
+       to a failed GPU channel, and what the memory held before then reads
+       as a draw: in RalphElMurr's MKW 1.0.0 runs 114 and 115 a count of
+       1.0f and a read far past every pool faulted the GPU, and a new
+       channel failed at each restart (kbdfh98uv/Ounce2NX-MKW PR #1, MIT). */
+    uint64_t span = n ? (uint64_t)(n - 1) * stride + (idx ? 20u : 16u) : 0;
+    const uint8_t *args = n ? cap_cpu(r->indirect, span) : NULL;
+    if (args) {
+        armDCacheFlush((void *)(uintptr_t)args, span);
+    }
+    static uint32_t bad_told;
     for (uint32_t i = 0; i < n; i++) {
         if (!draw_ready(q, r->prim)) {
             break;
+        }
+        if (args) {
+            uint32_t w[5];
+            memcpy(w, args + (uint64_t)i * stride, idx ? 20 : 16);
+            /* count, instances, first index or vertex, base vertex
+               (indexed), base instance */
+            bool bad = w[0] > (1u << 24) || w[1] > (1u << 16) || w[2] > (1u << 27) ||
+                       (idx && ((int32_t)w[3] > (1 << 26) || (int32_t)w[3] < -(1 << 26))) ||
+                       w[idx ? 4 : 3] > (1u << 20);
+            if (bad) {
+                if (bad_told++ < 8) {
+                    O2N_ERR("NVN: MultiDraw*IndirectCount: draw %u of %u reads %08x %08x %08x "
+                            "%08x: out of range (left over in memory?); left out",
+                            i, n, w[0], w[1], w[2], w[3]);
+                }
+                continue;
+            }
         }
         uint64_t a = base + (uint64_t)i * stride;
         mk_indirect(q, a);

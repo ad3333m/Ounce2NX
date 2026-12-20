@@ -465,6 +465,18 @@ static uint32_t hk_init_vp9(void *t, uint64_t bs, uint16_t w, uint16_t h, uint32
     return dec_init(t, VD_VP9, w, h, in, out);
 }
 
+/* The 1.0.0 SDK of Mario Kart World: the initializer without a work buffer
+   takes two sizes before the dimensions (mmttj). From RalphElMurr's MKW 1.0.0
+   port (kbdfh98uv/Ounce2NX-MKW PR #1, MIT). */
+static uint32_t hk_init_vp9_mm(void *t, uint64_t bs, uint64_t bs2, uint16_t w, uint16_t h,
+                               uint32_t refs, uint32_t in, uint32_t out)
+{
+    (void)bs;
+    (void)bs2;
+    (void)refs;
+    return dec_init(t, VD_VP9, w, h, in, out);
+}
+
 static uint32_t hk_init_vp8_work(void *t, void *work, uint64_t wsize, uint64_t bs, uint16_t w,
                                  uint16_t h, uint32_t refs, uint32_t in, uint32_t out)
 {
@@ -741,6 +753,20 @@ static uint32_t hk_props(uint16_t *w, uint16_t *h, uint16_t *cw, uint16_t *ch, i
         O2N_ERR("vdec: decoder %u: picture properties asked for buffer %u before its picture "
                 "came (result 3604); a movie player may then read a frame it never got",
                 key & 0xff, i);
+    }
+    return rc;
+}
+
+/* The same with an nn::movie::ColorSpace out before the time stamp
+   (Mario Kart World 1.0.0's SDK). libvpx gives no colour space; the
+   answer is the default, 0. From RalphElMurr's MKW 1.0.0 port
+   (kbdfh98uv/Ounce2NX-MKW PR #1, MIT). */
+static uint32_t hk_props_cs(uint16_t *w, uint16_t *h, uint16_t *cw, uint16_t *ch, uint32_t *cs,
+                            int64_t *ts, bool *eos, void *t, uint32_t i)
+{
+    uint32_t rc = hk_props(w, h, cw, ch, ts, eos, t, i);
+    if (!rc && cs) {
+        *cs = 0;
     }
     return rc;
 }
@@ -1187,7 +1213,9 @@ static void hk_spt_destroy(void *e)
     X("_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEPvmmttjNS0_23VideoDecod" \
       "erInputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9_work, false) \
     X("_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDecoderI" \
-      "nputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9, false) \
+      "nputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9, true) \
+    X("_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmmttjNS0_23VideoDecoder" \
+      "InputFormatENS0_24VideoDecoderOutputFormatE", hk_init_vp9_mm, true) \
     X("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTyp" \
       "eE", hk_pool_fin, false) \
     X("_ZN2nn5codec24RegisterVp9DecoderBufferEPNS0_14Vp9DecoderTypeEjPNS0_25VideoDecode" \
@@ -1211,7 +1239,9 @@ static void hk_spt_destroy(void *e)
     X("_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPPNS_2os15SystemEventTypeEPNS0_1" \
       "4Vp9DecoderTypeE", hk_event, false) \
     X("_ZN2nn5codec35GetVp9DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanEPbPNS" \
-      "0_14Vp9DecoderTypeEj", hk_props, false) \
+      "0_14Vp9DecoderTypeEj", hk_props, true) \
+    X("_ZN2nn5codec35GetVp9DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_5movie10ColorSpac" \
+      "eEPNS_8TimeSpanEPbPNS0_14Vp9DecoderTypeEj", hk_props_cs, true) \
     X("_ZN2nn5codec5video10InitializeEv", hk_video_init, false) \
     X("_ZN2nn5codec5video8FinalizeEv", hk_video_fin, false) \
     X("_ZN2nn6syncpt3sdk20CancelSyncPointEventEPNS1_18SyncPointEventTypeE", hk_spt_cancel, false) \

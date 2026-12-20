@@ -479,6 +479,27 @@ static bool vdec_complete(bool log)
         }
         return false;
     }
+    /* Functions whose signature changed between SDKs (optional in the hook
+       table): the game needs one of each pair. From RalphElMurr's MKW 1.0.0 port
+       (kbdfh98uv/Ounce2NX-MKW PR #1, MIT). */
+    static const char *const k_alt[][2] = {
+        {"_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDecod"
+         "erInputFormatENS0_24VideoDecoderOutputFormatE",
+         "_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmmttjNS0_23VideoDeco"
+         "derInputFormatENS0_24VideoDecoderOutputFormatE"},
+        {"_ZN2nn5codec35GetVp9DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_8TimeSpanEPb"
+         "PNS0_14Vp9DecoderTypeEj",
+         "_ZN2nn5codec35GetVp9DecoderOutputBufferPropertiesEPtS1_S1_S1_PNS_5movie10Colo"
+         "rSpaceEPNS_8TimeSpanEPbPNS0_14Vp9DecoderTypeEj"},
+    };
+    for (uint32_t a = 0; a < sizeof(k_alt) / sizeof(k_alt[0]); a++) {
+        required++;
+        if (find_sym(k_alt[a][0], false) || find_sym(k_alt[a][1], false)) {
+            found++;
+        } else if (!missing) {
+            missing = k_alt[a][0];
+        }
+    }
     if (missing) {
         if (log) {
             O2N_ERR("vdec: %u of %u nn::codec decoder functions found (no %s); the SDK's "

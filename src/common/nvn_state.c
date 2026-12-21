@@ -952,43 +952,41 @@ static size_t nvnTextureGetZCullStorageSize(const NvnTex *t)
 }
 
 /* NVNtextureSparseTileLayout: the tiled levels, the tile's width, height and
-   depth in texels, then 16 reserved bytes. A tile is one 64 KiB GPU page in
-   the standard sparse block shapes (Vulkan's): 2D 256x256 texels at 1 byte
-   a block down to 64x64 at 16 (a compressed block counts as one texel of its
-   bytes, times its size in texels), 3D 64x32x32 down to 16x16x16; samples
-   halve height, then width. Levels at least one tile in each dimension are
-   tiled, the smaller ones the mip tail (a 512x512 DEPTH16 array: 2 levels of
-   256x128 tiles, as Mario Kart World's shadow maps get on the Switch 2).
-   The backend still has no sparse residency: this lets a game size its
-   sparse pools and their MapVirtual requests, which were all 0 bytes with no
-   tiled levels. */
+   depth in texels, then 16 reserved bytes. A tile is one 64 KiB block-linear
+   GPU page: 2D 512 bytes by 128 rows (2 to 7 samples: half the width, 4 or
+   more: 64 rows; 8 or more: a quarter of the width), 3D 4 KiB rows by 16
+   deep (64 rows at 1 byte a block, 32 at 2 or 4, 16 at 8 or 16). A
+   compressed block counts as one texel of its bytes, times its size in
+   texels. Levels at least one tile in each dimension are tiled, the smaller
+   ones the mip tail (a 512x512 DEPTH16 array: 2 levels of 256x128 tiles).
+   As Worldigital's Mario Kart World runtime gives them. The backend still
+   has no sparse residency: this lets a game size its sparse pools and their
+   MapVirtual requests, which were all 0 bytes with no tiled levels. */
 static void sparse_layout(uint32_t target, uint32_t format, int32_t w, int32_t h, int32_t d,
                           int32_t levels, int32_t samples, void *out)
 {
-    static const uint16_t w2[5] = {256, 256, 128, 128, 64}, h2[5] = {256, 128, 128, 64, 64};
-    static const uint8_t w3[5] = {64, 32, 32, 32, 16}, h3[5] = {32, 32, 32, 16, 16},
-                         d3[5] = {32, 32, 16, 16, 16};
     if (!out) {
         return;
     }
     o2n_memset(out, 0, 32);
     const O2nNvnFormat *f = o2n_nvn_format(format);
     uint32_t bw = 1, bh = 1, bytes = f ? o2n_dk_format_block(f->image, &bw, &bh) : 0;
-    int k = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : bytes == 8 ? 3 : bytes == 16 ? 4 : -1;
-    if (k < 0) {
+    if (!bytes || bytes > 16 || (bytes & (bytes - 1))) {
         ONCE("NVN: a sparse tile layout was asked for format 0x%x (%u bytes a block): no tiled "
              "levels returned", format, bytes);
         return;
     }
     bool is3d = target == NVN_TARGET_3D;
-    int32_t tw = (int32_t)((is3d ? w3[k] : w2[k]) * bw), th = (int32_t)((is3d ? h3[k] : h2[k]) * bh),
-            td = is3d ? d3[k] : 1;
-    for (int32_t s = samples > 1 ? samples : 1, i = 0; s > 1; s >>= 1, i++) {
-        if (i % 2 == 0) {
-            th = th > 1 ? th / 2 : 1;
-        } else {
-            tw = tw > 1 ? tw / 2 : 1;
-        }
+    int32_t tw, th, td = 1;
+    if (is3d) {
+        uint32_t rows = bytes == 1 ? 64 : bytes <= 4 ? 32 : 16;
+        tw = (int32_t)(4096 / (rows * bytes) * bw);
+        th = (int32_t)(rows * bh);
+        td = 16;
+    } else {
+        uint32_t split = samples > 7 ? 4 : samples > 1 ? 2 : 1;
+        tw = (int32_t)(512 / bytes / split * bw);
+        th = (int32_t)((samples >= 4 ? 64 : 128) * bh);
     }
     int32_t n = 0;
     while (n < (levels > 0 ? levels : 1) && (w >> n ? w >> n : 1) >= tw && (h >> n ? h >> n : 1) >= th &&

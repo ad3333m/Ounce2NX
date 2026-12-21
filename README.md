@@ -24,6 +24,12 @@ The desktop app shows experimental games. To hide them, set
 
 ## Zelda: Ocarina of Time (this fork)
 
+> **Disclaimer.** This is a personal research project. It does not aim to be
+> a faithful copy of the game, and it never will be. Its only goal is to find
+> out what a limited piece of hardware can do with extreme optimization and
+> heavy cuts to the game's features. Expect missing effects, lower detail and
+> a lower frame rate than on a Switch 2.
+
 This fork works toward the Switch 2's Zelda: Ocarina of Time. Status on
 2026-12-16 (EVT204):
 
@@ -51,6 +57,42 @@ This fork works toward the Switch 2's Zelda: Ocarina of Time. Status on
   listed at the end of [PROGRESS.md](games/oot-test/PROGRESS.md#where-this-stands-12-16).
   Pull requests are welcome. What could go back upstream, split into small
   PRs: [docs/upstream-prs.md](docs/upstream-prs.md).
+
+### Why it can't match the Switch 2, and what we aim for
+
+The same game at the same quality and 60 fps is out of reach on a Switch 1,
+whatever is cut. The hardware gap is too wide:
+
+| | Switch 1 | Switch 2 |
+|---|---|---|
+| GPU | 256 Maxwell cores, about 0.4 TFLOPS handheld (768 MHz) | 1536 Ampere cores, about 1.7 TFLOPS handheld, 3 TFLOPS docked |
+| Memory bandwidth | about 25 GB/s (about 34 GB/s overclocked) | about 68 GB/s handheld, 102 GB/s docked |
+| RAM | 4 GB | 12 GB |
+| Upscaling | none | DLSS |
+
+What our measurements show (December 2026):
+
+- **GPU:** in Hyrule Field the GPU spends 60 to 80 ms a frame, already at
+  about 704x396. 60 fps needs 16.7 ms, so about 75 to 80% of the GPU work
+  would have to go. A smaller picture doesn't get there: much of the cost
+  is geometry, shadows, the light lists and the fog volumes, which don't
+  shrink with the resolution.
+- **CPU:** turning the game's GPU commands into the Switch 1's takes 5 to
+  25 ms a frame on top of the game itself, more when memory runs low.
+- **Memory:** the game and its GPU pools need more than the 4 GB the
+  console has, so memory is packed and read back from the SD card. That,
+  more than the average frame rate, is what makes it hitch.
+
+Turning off volumetric fog, shadows, plants, bloom and other post effects,
+and simplifying the water, gains maybe 1.5 to 2.5 times. Reaching 60 fps
+would mean rewriting the game's whole rendering with simpler shaders of our
+own, which would be a different-looking game, not this one.
+
+**The target is a steady 30 fps in most places**, with fewer hitches, and
+20 fps in the heaviest areas. The work goes, in order, to measuring what
+each render pass costs, cutting what costs much and shows little (by
+swapping shaders, as with the grass and the fog), and cutting the hitches
+caused by memory.
 
 More about it:
 

@@ -496,6 +496,112 @@ static bool pack_check(const char *pack, const Walk *w, const uint64_t *bases,
     return true;
 }
 
+/* The whole RomFS as it is (its header at 0), in the parts 0, 1, ... of the
+   folder <romfs>.o2n-image beside the romfs folder (an empty romfs folder
+   makes the dump list it; FAT32 holds files below 4 GiB). Served byte for
+   byte, with no file table in the runtime heap: for a game whose table does
+   not fit there (Mario Kart World: 205781 files, some 50 MiB of table next to
+   the graphics' 40 of the 80). romfs_hide and movies.pack do not apply to it.
+   From the oot-support branch (PR #8). */
+#define IMAGE_SUFFIX ".o2n-image"
+static FsFile g_image_files[O2N_ROMFS_PART_MAX];
+static O2nRomfsHandle g_image_parts[O2N_ROMFS_PART_MAX];
+static uint64_t g_image_sizes[O2N_ROMFS_PART_MAX];
+static uint32_t g_image_nparts;
+static uint64_t g_image_size;
+static uint32_t g_image_err_logged;
+
+static uint32_t image_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size)
+{
+    (void)ctx;
+    if (off > g_image_size || size > g_image_size - off) {
+        if (__atomic_fetch_add(&g_image_err_logged, 1, __ATOMIC_RELAXED) < 8) {
+            O2N_ERR("romfs image: a read of [0x%lx, +0x%lx) runs past its end (0x%lx)",
+                    (unsigned long)off, (unsigned long)size, (unsigned long)g_image_size);
+        }
+        return O2N_FS_RC_OUT_OF_RANGE;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    uint64_t done = 0;
+    while (done < size) {
+        uint32_t k;
+        uint64_t in, left, got = 0;
+        if (!o2n_romfs_part_at(g_image_sizes, g_image_nparts, off + done, &k, &in, &left)) {
+            return O2N_FS_RC_OUT_OF_RANGE;
+        }
+        uint64_t n = size - done < left ? size - done : left;
+        uint32_t rc = o2n_romfs_file_read(&g_image_parts[k], in, addr + done, n, &got);
+        if (rc || got == 0) {
+            if (__atomic_fetch_add(&g_image_err_logged, 1, __ATOMIC_RELAXED) < 8) {
+                O2N_ERR("romfs image: IFile Read of part %u at 0x%lx (0x%lx bytes): 0x%x, %lu read",
+                        k, (unsigned long)in, (unsigned long)n, rc, (unsigned long)got);
+            }
+            return rc ? rc : O2N_FS_RC_OUT_OF_RANGE;
+        }
+        done += got;
+    }
+    o2n_romfs_io_count(size, armGetSystemTick() - t0);
+    return 0;
+}
+
+/* 1: the image is served; 0: there is one, and it cannot be served; -1: there is none. */
+static int image_start(const char *dir, const char *dev)
+{
+    char path[FS_MAX_PATH];
+    struct stat st;
+    int pl = snprintf(path, sizeof(path), "%s%s", dir, IMAGE_SUFFIX);
+    if (pl < 0 || (size_t)pl >= sizeof(path) || stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return -1;
+    }
+    u64 t0 = armGetSystemTick();
+    uint32_t np;
+    uint64_t total;
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    if (!sd || !parts_scan(path, &np, &total)) {
+        O2N_ERR("romfs image: %s cannot be read; not served", path);
+        return 0;
+    }
+    for (uint32_t k = 0; k < np; k++) {
+        char pp[FS_MAX_PATH];
+        snprintf(pp, sizeof(pp), "%s/%u", path + strlen(dev), k);
+        s64 size = 0;
+        Result rc = fsFsOpenFile(sd, pp, FsOpenMode_Read, &g_image_files[k]);
+        if (R_SUCCEEDED(rc)) {
+            rc = fsFileGetSize(&g_image_files[k], &size);
+        }
+        if (R_FAILED(rc)) {
+            O2N_ERR("romfs image: open %s: 0x%x; not served", pp, rc);
+            for (uint32_t j = 0; j <= k; j++) {
+                if (serviceIsActive(&g_image_files[j].s)) {
+                    fsFileClose(&g_image_files[j]);
+                }
+            }
+            return 0;
+        }
+        g_image_parts[k].session = g_image_files[k].s.session;
+        g_image_parts[k].object = g_image_files[k].s.object_id;
+        g_image_sizes[k] = (uint64_t)size;
+    }
+    g_image_nparts = np;
+    g_image_size = total;
+    /* The header's first word is its own size (0x50): a cheap check that part 0 is an image. */
+    uint8_t head[16] = {0};
+    if (image_read(NULL, 0, (uint64_t)(uintptr_t)head, sizeof(head)) != 0 || head[0] != 0x50 ||
+        head[1] || head[2] || head[3]) {
+        O2N_ERR("romfs image: %s/0 does not start with a RomFS header; not served", path);
+        return 0;
+    }
+    g_storage.size = g_image_size;
+    g_storage.read = image_read;
+    g_storage.ctx = NULL;
+    o2n_ipc_set_rom_storage(&g_storage);
+    O2N_INFO("romfs image: %s, %u parts, 0x%lx bytes, %lu ms; served for fsp-srv 200 (no file "
+             "table: the romfs folder is not listed)",
+             path, np, (unsigned long)total,
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+    return 1;
+}
+
 bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
 {
     if (!dir || !dir[0]) {
@@ -506,6 +612,14 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
     if (strncmp(dir, dev, strlen(dev)) != 0) {
         O2N_ERR("romfs: %s is not on the SD card; not served", dir);
         return false;
+    }
+    int im = image_start(dir, dev);
+    if (im >= 0) {
+        if (im == 1 && nhide) {
+            O2N_ERR("romfs image: game.ini romfs_hide does not apply to an image (%u line(s))",
+                    nhide);
+        }
+        return im == 1;
     }
     u64 t0 = armGetSystemTick();
     Walk w = {0};

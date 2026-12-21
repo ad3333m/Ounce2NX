@@ -134,6 +134,9 @@ uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size
 /* Reads served so far and their bytes (successful reads only, every image).
    Any thread. */
 void o2n_romfs_io_stats(uint64_t *reads, uint64_t *bytes);
+/* Counts one successful read of bytes that took ticks, for the stats above
+   (o2n_romfs_io_read's own, and romfs_boot.c's whole-image reads). */
+void o2n_romfs_io_count(uint64_t bytes, uint64_t ticks);
 /* Files of the base game's image the game has read from so far, of how
    many. Any thread. */
 void o2n_romfs_io_files(uint32_t *read, uint32_t *total);

@@ -716,15 +716,19 @@ uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size
         addr += sp.len;
         size -= sp.len;
     }
-    uint64_t dt = armGetSystemTick() - t0;
-    __atomic_add_fetch(&g_read_ticks, dt, __ATOMIC_RELAXED);
-    uint64_t m = __atomic_load_n(&g_read_max, __ATOMIC_RELAXED);
-    while (dt > m &&
-           !__atomic_compare_exchange_n(&g_read_max, &m, dt, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
-    __atomic_add_fetch(&g_reads, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_bytes, asked, __ATOMIC_RELAXED);
+    o2n_romfs_io_count(asked, armGetSystemTick() - t0);
     __atomic_add_fetch(&s->reads, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s->bytes, asked, __ATOMIC_RELAXED);
     return 0;
+}
+
+void o2n_romfs_io_count(uint64_t bytes, uint64_t ticks)
+{
+    __atomic_add_fetch(&g_read_ticks, ticks, __ATOMIC_RELAXED);
+    uint64_t m = __atomic_load_n(&g_read_max, __ATOMIC_RELAXED);
+    while (ticks > m &&
+           !__atomic_compare_exchange_n(&g_read_max, &m, ticks, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    __atomic_add_fetch(&g_reads, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_bytes, bytes, __ATOMIC_RELAXED);
 }

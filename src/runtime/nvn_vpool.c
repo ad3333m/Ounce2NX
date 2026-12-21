@@ -760,6 +760,20 @@ static bool xcovered(const struct NvnVPool *vp, uint64_t lo, uint64_t hi, int x)
     return any;
 }
 
+/* Whether no run, mapped or pending, lies under [lo, hi): a sparse texture
+   made before MapVirtual gives its pool pages. Runs mapped later go into
+   every range the pool has by then (run_map), so the texture's range is
+   right for them. */
+static bool unmapped(const struct NvnVPool *vp, uint64_t lo, uint64_t hi)
+{
+    for (uint32_t i = 0; i < vp->n; i++) {
+        if (o2n_vmap_overlaps(&vp->run[i].r, lo, hi)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Gives the pages of [off, off + size) in the pool's depth range page kind
    kind (deko3d dk_memblock.cpp getGpuAddrForImage: nvAddressSpaceModify over
    the block's mapping). The texture starts on a page (checked by the
@@ -821,12 +835,21 @@ static uint64_t tex_gpu(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, uint
         if (!why && rekind(slot, vp, off, size, kind)) {
             return vp->xgpu[XR_DEPTH] + off;
         }
+        if (unmapped(vp, off, phi) && g_nvn_vp_rekind != 2 && !(off & (O2N_VMAP_PAGE - 1)) &&
+            xrange(slot, h, vp, XR_DEPTH)) {
+            ONCE_INFO("NVN: a depth texture (page kind 0x%x) in virtual memory pool %u has no pages "
+                      "yet (sparse): it points into the depth range, where the pages MapVirtual "
+                      "maps later are generic",
+                      kind, slot);
+            return vp->xgpu[XR_DEPTH] + off;
+        }
         *failed = true;
         ONCE("NVN: a depth texture (page kind 0x%x) in virtual memory pool %u gets generic pages "
              "(%s): depth rendering there faults the GPU",
              kind, slot, why ? why : "the kind change failed");
     }
-    if (xrange(slot, h, vp, XR_GENERIC) && xcovered(vp, lo, hi, XR_GENERIC)) {
+    if (xrange(slot, h, vp, XR_GENERIC) &&
+        (xcovered(vp, lo, hi, XR_GENERIC) || unmapped(vp, lo, hi))) {
         return vp->xgpu[XR_GENERIC] + off;
     }
     *failed = true;

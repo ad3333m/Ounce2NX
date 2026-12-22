@@ -51,6 +51,51 @@ Those games fit the Switch 1: what they keep in memory fits in 4 GB, and their f
 
 Thanks to everyone who tested, especially WhiteCoreWebUI and BakedMountain92. Their reports found more than half of what got fixed.
 
+### How it continues (2026-12-22)
+
+Arthur has stopped working on this game. WhiteCoreWebUI, one of the testers named above, carries
+the research on as a collaborator of this repository, with the help of AI assistants. The
+disclaimer above still holds: this is research, not a faithful copy of the game.
+
+How the work is split:
+
+- **This repository stays the reference.** Only what has held up on a console comes here, as pull
+  requests, one topic each, with the measurements that support it.
+- **New work starts in an experimental fork,
+  [WhiteCoreWebUI/Ounce2NX](https://github.com/WhiteCoreWebUI/Ounce2NX)** (branch `switch1-4gb`).
+  Ideas, diagnostics and half-finished fixes are tried there first and may be dropped again.
+
+The test-by-test record goes on as before:
+
+- **Every build that goes to a console is an EVT**, numbered on from Arthur's. EVT221 to EVT223
+  are on his last branches (perf/hitch, zelda/next2); EVT224 is the first build of the
+  continuation. The title's version ends with the number (`0.1.170-evt224`).
+- **Commits keep his pattern**: the technical change first, then `Zelda: EVTnnn (what it
+  changes)` with its entry in [PROGRESS.md](games/oot-test/PROGRESS.md) and the profile, then
+  `Zelda: EVTnnn result on the console` once it has run. Each entry says what changed, why, and
+  what the console showed, with the numbers. Builds of the experimental fork get their EVT number
+  there; a pull request here names the EVT it was tested as.
+- **The clocks are part of every result.** Arthur measured on battery at 614 MHz. The tester's
+  console is a Switch 1 (Mariko, 4 GB) with sys-clk at CPU 1785 MHz, GPU 922 MHz and memory 1600
+  MHz, on the charger, and results from it say so. Overclocking is the user's own choice and risk.
+
+What is being worked on:
+
+- **The water's neon lines are fixed** in the experimental fork (EVT224): two existing switches,
+  `gpu_barrier_l2 = on` and `gpu_l2_wait = lists`, found by a bisect on the console. With the
+  vegetation rows off, Lake Hylia runs at about 21 fps at 922 MHz. A pull request for the profile
+  is next.
+- **Memory left behind by earlier scenes.** On a Switch 1 the game's texture heap (pool 129) only
+  grows: from the Temple of Time over Castle Town to the Lake Hylia bridge it went from 370 to 750
+  MiB, and the bridge then had no memory free and fell to a few fps. Loaded there straight from a
+  save, the same bridge has about 130 MiB free and the tester saw about 19 fps. Capping the heap
+  does not help (at 640 MiB the game evicts and reloads textures all the time). The plan is to
+  have the game drop the textures it only keeps as a cache at the black loading screens between
+  scenes.
+- **The CPU side of the frame.** In crowded places such as the market the service thread needs
+  45 to 60 ms a frame to turn about 2000 of the game's draws into the Switch 1's commands, more
+  than the GPU needs for them.
+
 ### Earlier status
 
 This fork works toward the Switch 2's Zelda: Ocarina of Time. Status on

@@ -30,6 +30,29 @@ The desktop app shows experimental games. To hide them, set
 > heavy cuts to the game's features. Expect missing effects, lower detail and
 > a lower frame rate than on a Switch 2.
 
+### Final status (2026-12-22)
+
+This is the best I could get out of a very complex game on very limited hardware. I'm not going to keep improving it. Pull requests are welcome from anyone who wants to try. If this work gets accepted into the original project, the fork will stop existing.
+
+Every fix uncovers the next problem, and the road from here isn't practical. It would take resources I don't have, and even if I had them, it wouldn't make sense: getting further would mean changing the art direction of a beautiful game to fit hardware it was never designed for.
+
+#### Where it stands (Mariko, handheld, battery)
+- It boots, plays, saves and holds over long sessions. There's no crash I know of.
+- With grass, plants, tall grass, tree leaves and distant trees off and a 512x288 floor, the GPU needs 21–28 ms a frame in the lighter areas at 614 MHz, but Lake Hylia still needs 38–48 ms. Steady mode holds 20 fps; 30 fps needs a faster GPU than the stock clock tool allows.
+- The long hitches left are memory: the game's working set doesn't fit, so memory is packed to the SD card and game threads wait for it. At the lake that's hundreds of waits in a single frame.
+- The water "neon" artifacts remain.
+
+#### Why Pokopia and Bananza run well and this doesn't
+Those games fit the Switch 1: what they keep in memory fits in 4 GB, and their frame fits the GPU's budget with modest cuts. Ocarina of Time misses on both counts, and by a wide margin:
+- **GPU:** with full detail, Hyrule Field takes 60–80 ms a frame at 704x396 and 768 MHz, against 16.7 ms for the Switch 2's 60 fps and 33 ms for 30 fps. Turning off every piece of vegetation still leaves 44–49 ms: the base renderer itself (main pass, depth pre-pass, lighting, water, hundreds of small draws) is the cost, and nothing short of rewriting it removes that.
+- **Mesh shaders:** the game draws much of its world with mesh shaders, which the Switch 1's Maxwell GPU doesn't have; the runtime emulates them with compute work, at a cost on every frame.
+- **Memory:** the game uses 1.7–2.0 GB of its own plus about 1.9 GB in GPU pools that can't be packed, on a console with about 3.2 GB for the game. Everything else competes for what's left, and riding across Hyrule Field streams in another ~300 MB.
+- **Hardware gap:** the Switch 2 has about 4–8x the GPU, 3–4x the memory bandwidth, 3x the RAM, and DLSS. The details are in the table below.
+
+Thanks to everyone who tested, especially WhiteCoreWebUI and BakedMountain92. Their reports found more than half of what got fixed.
+
+### Earlier status
+
 This fork works toward the Switch 2's Zelda: Ocarina of Time. Status on
 2026-12-16 (EVT204):
 
@@ -88,11 +111,9 @@ and simplifying the water, gains maybe 1.5 to 2.5 times. Reaching 60 fps
 would mean rewriting the game's whole rendering with simpler shaders of our
 own, which would be a different-looking game, not this one.
 
-**The target is a steady 30 fps in most places**, with fewer hitches, and
-20 fps in the heaviest areas. The work goes, in order, to measuring what
-each render pass costs, cutting what costs much and shows little (by
-swapping shaders, as with the grass and the fog), and cutting the hitches
-caused by memory.
+The target was a steady 30 fps in most places, with fewer hitches, and
+20 fps in the heaviest areas. Where that ended up is in the final status
+above.
 
 More about it:
 

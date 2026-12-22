@@ -2861,6 +2861,28 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### EVT224 (12-22)
+
+**Change.** The profile sets `gpu_barrier_l2 = on` and `gpu_l2_wait = lists`: every game barrier
+that invalidates texture or shader caches waits for the GPU and flushes the L2, and the wait comes
+at list ends and lone fences too. EVT221 to EVT223 are on perf/hitch and zelda/next2; this one is on
+main alone, so the number follows theirs.
+
+**Why.** A tester's bisect at Lake Hylia (fork issue comment 7927797298; Switch 1 with sys-clk at
+CPU 1785 MHz, GPU 922 MHz and memory 1600 MHz, on the charger; child save, by day), one key at a
+time from the old game.ini: `gpu_self_read` alone, `gpu_barrier_l2 = on` alone and `gpu_l2_wait`
+alone all left the neon lines on the water and their bloom; `on` with `lists` took them away. On
+perf/hitch the flush after the light grid shader only (`compute c109d8aafce9a7f3`, fix/neon-l2) left
+them too, so it is not that one dispatch's hand-over alone.
+
+**Cost.** In the bisect 22.7 fps down to 17.6 (82 to 94 such barriers a frame on queue 1). At the
+same spot with the adult save the GPU took 57 to 69 ms a frame with both keys against 61 to 63 ms
+with neither: the scene's own change was larger than the flushes.
+
+**Result.** Console (perf/hitch merged into the fork, same keys, adult save): the neon lines and
+their bloom are gone at Lake Hylia; GPU 65 to 66 ms a frame with every vegetation row On, 46 ms with
+them Off (21 fps at the lake on the charger).
+
 ### EVT220 (12-20)
 
 **Change.** The pack store's card file is a log: writes take the slots at a write head, one after

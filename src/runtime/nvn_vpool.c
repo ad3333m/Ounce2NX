@@ -108,6 +108,7 @@ typedef struct {
 struct NvnVPool {
     uint64_t span; /* bytes reserved: the pool's size in whole pages */
     bool sparse;
+    bool xplain; /* an image range is plain: what is not mapped faults */
     bool lazy; /* its own range is plain and mapped at first use (VP_LAZY_PITCH) */
     uint64_t xgpu[XR_N]; /* the image ranges (0: none yet) */
     VpRun *run;
@@ -182,16 +183,22 @@ static void vp_map_release(VpMap *m)
    whole system down (Atmosphere fatal 2162-0002 in nvservices). A plain
    range costs nothing until pages are mapped; its unmapped pages fault the
    GPU instead of reading 0. So a range is sparse only while the driver
-   keeps SPARSE_MARGIN_KIB free after it, counting 3 MiB per GiB. From
+   keeps SPARSE_MARGIN_KIB free after it, counting 1 MiB per GiB. From
    RalphElMurr's MKW 1.0.0 port (kbdfh98uv/Ounce2NX-MKW PR #1, MIT). */
-#define SPARSE_KIB_PER_MIB 3u
-#define SPARSE_MARGIN_KIB (8u << 10)
+#define SPARSE_KIB_PER_MIB 1u /* measured in Mario Kart World: 16 MiB for 17 GiB and all else */
+#define SPARSE_MARGIN_KIB (4u << 10)
 
 /* Pools larger than this get a plain range of their own, whose pages are
    mapped only once an address in it is needed (o2n_nvn_vpool_pitch): Mario
    Kart World makes virtual pools of 1.4 to 6 GiB with textures only, and a
    second sparse range for each took the GPU driver's memory. */
 #define VP_LAZY_PITCH (16ull << 20)
+/* Physical pools larger than this that the GPU reaches only through virtual
+   pools are committed where something made over them later uses them, also
+   when a texture is there already (its image range is sparse: what is not
+   mapped reads 0). Mario Kart World maps 770 MiB of such pools under
+   texture arrays at a course's start; Worldigital's runtime leaves them. */
+#define VP_BIG_TILES (32ull << 20)
 
 static bool sparse_affordable(uint32_t slot, uint64_t span, const char *what, uint32_t kind)
 {
@@ -705,7 +712,14 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
                only through virtual pools (a CPU touch commits them, the data
                stays): they are mapped when the first texture or buffer over
                them is made. */
-            bool defer = g_nvn_gb_test != 2 && !__atomic_load_n(&v->vraw, __ATOMIC_ACQUIRE) &&
+            bool big = vp->lazy && !__atomic_load_n(&v->vpitch, __ATOMIC_ACQUIRE) &&
+                       !vp->xplain && (p->flags & NVN_POOL_GPU_NO_ACCESS) &&
+                       p->size >= VP_BIG_TILES;
+            for (int x = 1; x < XR_N; x++) {
+                big = big && !vp->xgpu[x]; /* not under depth textures (shadow maps) */
+            }
+            bool defer = g_nvn_gb_test != 2 &&
+                         (big || !__atomic_load_n(&v->vraw, __ATOMIC_ACQUIRE)) &&
                          (p->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_NO_ACCESS)) &&
                          o2n_nvn_uncommitted((uint64_t)(uintptr_t)(p->cpu + r.poff), r.size) != 0;
             uint32_t rc = defer ? run_pending(v, vp, &r) : run_map(slot, v, vp, &r);
@@ -893,6 +907,7 @@ static bool xrange(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, int x)
         }
         sparse = false;
     }
+    vp->xplain |= !sparse;
     vp->xgpu[x] = iova;
     for (uint32_t i = 0; i < vp->n; i++) {
         if (!vp->run[i].pending && R_FAILED(xmap_run(slot, h, vp, &vp->run[i], x))) {

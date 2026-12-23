@@ -235,6 +235,7 @@ int main() {
 #include <stddef.h>
 #include <stdint.h>
 #include "o2n/nvn_vmap.h"
+static void o2n_nvn_vpool_pitch(uint32_t slot) { (void)slot; }
 typedef uint32_t Result;
 typedef uint64_t iova_t;
 typedef uint32_t NvKind;
@@ -412,12 +413,12 @@ static uint32_t o2n_nv_status(uint32_t sizes[4], uint32_t *err) {
 }
 ''' + between(vpool, "#define SPARSE_KIB_PER_MIB", "/* --- deko3d's address space") + r'''
 int main(void) {
-    /* 24 MiB left: 1 GiB costs 3 MiB, with 8 MiB kept. */
+    /* 24 MiB left: 1 GiB costs 1 MiB, with 4 MiB kept. */
     free_bytes = 24u << 20;
     assert(sparse_affordable(1, 1ull << 30, "own", 0));
-    assert(sparse_affordable(1, 5ull << 30, "own", 0));     /* 15 + 8 <= 24 */
-    assert(!sparse_affordable(1, 6ull << 30, "image", 1));  /* 18 + 8 > 24 */
-    free_bytes = 8u << 20;
+    assert(sparse_affordable(1, 20ull << 30, "own", 0));    /* 20 + 4 <= 24 */
+    assert(!sparse_affordable(1, 21ull << 30, "image", 1)); /* 21 + 4 > 24 */
+    free_bytes = 4u << 20;
     assert(!sparse_affordable(1, 1ull << 20, "own", 0));
     status_rc = 1; /* not known: sparse, as before */
     assert(sparse_affordable(1, 64ull << 30, "own", 0));

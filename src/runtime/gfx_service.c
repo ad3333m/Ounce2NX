@@ -383,12 +383,12 @@ uint32_t o2n_gfx_service_handle(void)
    handles then fail with 0x1000 and the GPU driver's own process can stop,
    which takes the whole system down. Taken from the runtime's heap
    (O2N_LAUNCHER_HEAP); o2n_nv_status reads what is left. */
-/* 80 MiB: Mario Kart World's sparse virtual pools need page tables over
-   about 17 GiB of GPU addresses, 3 MiB per GiB (nvn_vpool.c; their own
-   ranges are plain, VP_LAZY_PITCH). With 24 MiB its 5.7 GiB pools
+/* 32 MiB: Mario Kart World used 16 MiB with sparse image ranges over about
+   17 GiB of GPU addresses (nvn_vpool.c; the pools' own ranges are plain,
+   VP_LAZY_PITCH). With 24 MiB and both ranges sparse its 5.7 GiB pools
    1749 and 1754 got plain ranges (9 MiB left; kbdfh98uv/Ounce2NX-MKW PR #1
    saw loading stop on one with 48 MiB). */
-#define O2N_NV_TRANSFERMEM (80u << 20)
+#define O2N_NV_TRANSFERMEM (32u << 20)
 #define LIBNX_NV_TRANSFERMEM (8u << 20)
 u32 __nx_nv_transfermem_size = O2N_NV_TRANSFERMEM;
 

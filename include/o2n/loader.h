@@ -26,7 +26,7 @@
 
 /* The runtime's newlib heap. It also holds the GPU driver's transfer
    memory (O2N_NV_TRANSFERMEM, src/runtime/gfx_service.c). */
-#define O2N_LAUNCHER_HEAP (136ULL << 20) /* 80 MiB of it nvdrv's (gfx_service.c) */
+#define O2N_LAUNCHER_HEAP (88ULL << 20) /* 32 MiB of it nvdrv's (gfx_service.c) */
 #define O2N_HEAP_ALIGN 0x200000ULL
 
 /* Real handle to our own process; cached after the first call. */

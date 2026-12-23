@@ -5143,6 +5143,7 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
     if (h->state == 1 && !(data && (h->flags & NVN_POOL_SHADER_CODE))) {
         if (h->vp && off < h->size) {
             (void)o2n_nvn_vpool_ensure(slot, off, size); /* runs waiting for their first use */
+            o2n_nvn_vpool_pitch(slot);
         }
         return off < h->size ? h->gpu + off : 0;
     }

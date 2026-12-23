@@ -461,6 +461,8 @@ typedef struct {
     struct NvnXImg *ximg; /* then image mappings of the runtime's own (first texture) */
     uint8_t vraw;       /* virtual pools: an address into it was handed out, so every
                            later run is mapped at once (nvn_vpool.c) */
+    uint8_t vpitch;     /* virtual pools: runs are mapped in the pool's own range too, so
+                           gpu + offset may go out (o2n_nvn_vpool_pitch) */
     bool warned; /* a "no room" error was logged for this pool */
     bool cmdmem; /* the game gave part of it as command memory (game threads set it) */
     /* Virtual pools (nvn_vpool.c): the GPU range and its mapped runs, or,
@@ -1294,6 +1296,7 @@ typedef struct {
 
 /* The GPU range of virtual pool slot (pool_block for a virtual pool). */
 uint32_t o2n_nvn_vpool_reserve(uint32_t slot);
+void o2n_nvn_vpool_pitch(uint32_t slot);
 /* nvnMemoryPoolMapVirtual: n requests, in order. */
 uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n);
 /* Pool slot is finalized: its own mappings and its pages in other pools are

@@ -710,7 +710,8 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
         __atomic_store_n(&h->vraw, 1, __ATOMIC_RELEASE);
     }
     if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 &&
-        !__atomic_load_n(&h->vpend, __ATOMIC_ACQUIRE)) {
+        !__atomic_load_n(&h->vpend, __ATOMIC_ACQUIRE) &&
+        (!(h->flags & NVN_POOL_VIRTUAL) || __atomic_load_n(&h->vpitch, __ATOMIC_ACQUIRE))) {
         return h->gpu + (uint64_t)off;
     }
     /* A shader code pool's partial blocks (its data's, made by textures
@@ -3573,6 +3574,7 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     h->cut_lo = h->cut_hi = 0;
     h->vpend = 0;
     h->vraw = 0;
+    h->vpitch = 0;
     h->lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
     h->vwin[0] = h->vwin[1] = h->vbig = 0;
     h->serial++;

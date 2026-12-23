@@ -77,6 +77,7 @@ typedef struct {
     O2nVmapRun r;
     NvMap map;       /* over the physical pages of the run */
     bool xmap[XR_N]; /* also mapped in that range of the pool */
+    bool pmap;       /* mapped in the pool's own (pitch) range (NvnPoolHost.vpitch) */
     /* Not mapped yet: its physical pages are not all committed (lazy memory
        or given back, o2n/giveback.h) and the CPU may not touch them, so it
        is mapped, a window at a time, when a texture or buffer there needs
@@ -97,6 +98,13 @@ struct NvnVPool {
        rekind. */
     uint8_t *dkind;
 };
+
+/* Pools larger than this get a plain range of their own, whose pages are
+   mapped only once an address in it is needed (o2n_nvn_vpool_pitch): a
+   sparse range costs the GPU driver page tables for all of it. Mario Kart
+   World makes virtual pools of 1.4 to 6 GiB with textures only, and a second
+   sparse range for each ended the console's nvservices. */
+#define VP_LAZY_PITCH (16ull << 20)
 
 uint8_t g_nvn_vp_mode;
 uint8_t g_nvn_vp_rekind;
@@ -181,8 +189,9 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
     }
     vp->span = (h->size + O2N_VMAP_PAGE - 1) & ~(O2N_VMAP_PAGE - 1);
     iova_t iova = 0;
-    Result rc = nvAddressSpaceAlloc(as, true, vp->span, &iova);
-    vp->sparse = R_SUCCEEDED(rc);
+    bool lazy = vp->span > VP_LAZY_PITCH;
+    Result rc = nvAddressSpaceAlloc(as, !lazy, vp->span, &iova);
+    vp->sparse = !lazy && R_SUCCEEDED(rc);
     if (R_FAILED(rc)) {
         Result rc2 = nvAddressSpaceAlloc(as, false, vp->span, &iova);
         if (R_FAILED(rc2)) {
@@ -200,12 +209,13 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
     h->vp = vp;
     h->mb = NULL;
     h->gpu = iova;
+    __atomic_store_n(&h->vpitch, !lazy, __ATOMIC_RELEASE);
     o2n_nvn_gpu_span_add(slot, iova, h->size, 0);
     __atomic_store_n(&h->state, 1, __ATOMIC_RELEASE);
     O2N_INFO("NVN: virtual memory pool %u: GPU range 0x%lx..0x%lx (%s); MapVirtual maps pages "
              "into it",
              slot, (unsigned long)iova, (unsigned long)(iova + vp->span),
-             vp->sparse ? "sparse" : "plain");
+             vp->sparse ? "sparse" : lazy ? "plain, pages mapped at first use" : "plain");
     return 0;
 }
 
@@ -251,7 +261,9 @@ static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
         return;
     }
     if (g_as) {
-        unmap_at(v->gpu + e->r.voff);
+        if (e->pmap) {
+            unmap_at(v->gpu + e->r.voff);
+        }
         for (int x = 0; x < XR_N; x++) {
             if (e->xmap[x]) {
                 unmap_at(vp->xgpu[x] + e->r.voff);
@@ -276,6 +288,45 @@ static void xmap_run(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, VpRun 
     if (!e->xmap[x]) {
         O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes into its %s range failed: 0x%x",
                 vslot, (unsigned long)e->r.size, k_xr_name[x], res);
+    }
+}
+
+/* Maps run e into the pool's own range, as pitch. */
+static bool pmap_run(uint32_t vslot, NvnPoolHost *v, VpRun *e)
+{
+    Result res = nvAddressSpaceMapFixed(g_as, nvMapGetHandle(&e->map),
+                                        !o2n_nvn_pool_gpu_uncached(v->flags), NvKind_Pitch,
+                                        v->gpu + e->r.voff);
+    e->pmap = R_SUCCEEDED(res);
+    if (!e->pmap) {
+        O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes of pool %u at GPU 0x%lx failed: "
+                "0x%x",
+                vslot, (unsigned long)e->r.size, e->r.pslot, (unsigned long)(v->gpu + e->r.voff),
+                res);
+    }
+    return e->pmap;
+}
+
+/* An address in the pool's own range goes out: its runs are mapped there
+   from here on, the ones it has first. Service thread. */
+void o2n_nvn_vpool_pitch(uint32_t slot)
+{
+    NvnPoolHost *v = &g_nvn.pools[slot - 1];
+    struct NvnVPool *vp = v->vp;
+    if (!vp || __atomic_load_n(&v->vpitch, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    for (uint32_t i = 0; i < vp->n; i++) {
+        if (!vp->run[i].pending && !vp->run[i].pmap) {
+            (void)pmap_run(slot, v, &vp->run[i]);
+        }
+    }
+    __atomic_store_n(&v->vpitch, 1, __ATOMIC_RELEASE);
+    static uint32_t logged;
+    if (logged++ < 8) {
+        O2N_INFO("NVN: virtual memory pool %u: an address in its own range is needed; its %u "
+                 "run(s) are mapped there too",
+                 slot, vp->n);
     }
 }
 
@@ -345,12 +396,7 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
                 vslot, (unsigned long)r->size, r->pslot, res);
         return k_fail;
     }
-    res = nvAddressSpaceMapFixed(as, nvMapGetHandle(&e->map), !o2n_nvn_pool_gpu_uncached(v->flags),
-                                 NvKind_Pitch, v->gpu + r->voff);
-    if (R_FAILED(res)) {
-        O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes of pool %u at GPU 0x%lx failed: "
-                "0x%x",
-                vslot, (unsigned long)r->size, r->pslot, (unsigned long)(v->gpu + r->voff), res);
+    if (__atomic_load_n(&v->vpitch, __ATOMIC_ACQUIRE) && !pmap_run(vslot, v, e)) {
         nvMapClose(&e->map);
         return k_fail;
     }
@@ -822,6 +868,7 @@ static uint64_t tex_gpu(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, uint
 {
     *failed = false;
     if (kind == KIND_PITCH) {
+        o2n_nvn_vpool_pitch(slot);
         return h->gpu + off;
     }
     uint64_t lo = off, hi = off + (size ? size : 1);
@@ -856,6 +903,7 @@ static uint64_t tex_gpu(uint32_t slot, NvnPoolHost *h, struct NvnVPool *vp, uint
     ONCE("NVN: a block-linear texture in virtual memory pool %u has no generic pages: it points at "
          "the pool's pitch pages, where its data shows reordered",
          slot);
+    o2n_nvn_vpool_pitch(slot);
     return h->gpu + off;
 }
 

@@ -32,6 +32,37 @@ def run_case(directory, name, compiler, default, standard, *flags):
 
 
 class SparseLayout(unittest.TestCase):
+    def test_copy_tile_rows(self):
+        """Mario Kart World's ground: 8192x8192 in 512x512 tiles, 12 levels,
+        layers of 0x1560000 bytes (levels 0-2 are 0x1500000, 3-4 0x50000)."""
+        guest = r"""
+#include <assert.h>
+#include "o2n/nvn_vmap.h"
+int main(void)
+{
+    O2nNvnSparseTileLayout t = {.levels = 5, .width = 512, .height = 512, .depth = 1};
+    const uint64_t L = 0x1560000;
+    uint64_t o, s;
+#define ROW(lv, x, y, w, h, r) o2n_sparse_tile_row(&t, 8192, 8192, lv, L, x, y, w, h, r, &o, &s)
+    assert(ROW(0, 0, 0, 8192, 8192, 15) && o == 0xF00000 && s == 0x100000);
+    assert(!ROW(0, 0, 0, 8192, 8192, 16));
+    assert(ROW(0, 512, 1024, 512, 512, 0) && o == 0x210000 && s == 0x10000);
+    assert(!ROW(0, 512, 1024, 512, 512, 1));
+    assert(ROW(0, 500, 500, 24, 24, 1) && o == 0x100000 && s == 0x20000);
+    assert(ROW(3, 0, 0, 1024, 1024, 0) && o == 0x1500000 && s == 0x20000);
+    assert(ROW(4, 0, 0, 512, 512, 0) && o == 0x1540000 && s == 0x10000);
+    assert(ROW(5, 0, 0, 256, 256, 0) && o == 0x1550000 && s == 0x10000);
+    assert(!ROW(5, 0, 0, 256, 256, 1) && !ROW(0, 0, 0, 0, 4, 0));
+    return 0;
+}
+"""
+        common = (ROOT / "src/common/nvn_vmap.c").read_text()
+        rows = common[common.index("bool o2n_sparse_tile_row("):]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "t.c").write_text(guest.replace("int main", rows + "\nint main"))
+            run_case(d, "t.c", "CC", "cc", "c11")
+
     def test_guest_queries(self):
         common = (ROOT / "src/common/nvn_vmap.c").read_text()
         state = (ROOT / "src/common/nvn_state.c").read_text()

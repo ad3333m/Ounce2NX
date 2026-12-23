@@ -6090,6 +6090,12 @@ static uint32_t tex_init(NvnCall *c)
         h->gpu = ph->gpu + ioff;
         h->bytes = c->a[1];
         h->ibytes = isize;
+        if (t->flags & NVN_TEX_SPARSE) {
+            uint32_t tw, th;
+            (void)o2n_nvn_sparse_tiles(t->flags, t->target, t->format, t->width, t->height,
+                                       t->levels, t->samples, t->has_layout ? t->layout : NULL,
+                                       &h->tiles, &tw, &th);
+        }
         c->a[2] = h->gpu;
         return 0;
     }
@@ -10095,6 +10101,44 @@ static bool copy_fit(const RecTarget *s, DkImageRect *sr, const RecTarget *d, Dk
     sr->width = dr->width = w;
     sr->height = dr->height = h;
     return w && h;
+}
+
+/* Pages of a virtual pool that wait for their first use and lie under a
+   copy's destination (r in texels, its z with the view's slice) are mapped
+   now: Mario Kart World streams its ground into sparse textures whose tiles
+   it mapped before (o2n_nvn_vpool_ensure_pages). */
+static void copy_pages(const RecTarget *t, const DkImageView *v, DkImageRect r)
+{
+    const NvnTexHost *h = nvn_tex_host(t->tex);
+    if (!h || !h->pool || !h->ibytes || h->cut ||
+        !__atomic_load_n(&g_nvn.pools[h->pool - 1].vpend, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    const uint32_t layers = h->layers ? h->layers : 1;
+    const uint64_t lsize = h->ibytes / layers;
+    if (!h->tiles.width) {
+        (void)o2n_nvn_vpool_ensure_pages(h->pool, (uint64_t)h->poff, h->ibytes);
+        return;
+    }
+    for (uint32_t z = 0, l = v->layerOffset + r.z; z < (r.depth ? r.depth : 1) && l < layers;
+         z++, l++) {
+        uint64_t off, size;
+        for (uint32_t row = 0;
+             o2n_sparse_tile_row(&h->tiles, h->width, h->height, v->mipLevelOffset, lsize, r.x, r.y,
+                                 r.width, r.height, row, &off, &size);
+             row++) {
+            (void)o2n_nvn_vpool_ensure_pages(h->pool, (uint64_t)h->poff + l * lsize + off, size);
+            static uint32_t logged;
+            if (logged < 12) {
+                logged++;
+                O2N_INFO("NVN: a copy into sparse texture %u (level %u, layer %u, %u,%u %ux%u): "
+                         "pages 0x%lx + 0x%lx of virtual pool %u have memory now",
+                         t->tex, v->mipLevelOffset, l, r.x, r.y, r.width, r.height,
+                         (unsigned long)((uint64_t)h->poff + l * lsize + off), (unsigned long)size,
+                         h->pool);
+            }
+        }
+    }
 }
 
 /* The block size a copy target's region counts in: its view's format if the
@@ -16153,6 +16197,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                          r->image > 0 ? (uint32_t)r->image : 0};
         DkImageRect dr = rect(&r->r);
         dr.z += view_slice(&r->dst);
+        copy_pages(&r->dst, &v, dr);
         dkCmdBufCopyBufferToImage(cb, &src, &v, &dr, copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
         if (r->check_k) {
             copy_check_replay(cb, r);
@@ -16219,6 +16264,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         sr.z += view_slice(&r->src);
         dr.z += view_slice(&r->dst);
+        copy_pages(&r->dst, &dv, dr);
         uint32_t sbw, sbh, dbw, dbh;
         copy_block(&r->src, &sbw, &sbh);
         copy_block(&r->dst, &dbw, &dbh);

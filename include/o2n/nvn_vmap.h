@@ -39,6 +39,14 @@ bool o2n_nvn_sparse_tiles(uint32_t flags, uint32_t target, uint32_t format, int3
                           int32_t height, int32_t levels, int32_t samples, const uint8_t *layout,
                           O2nNvnSparseTileLayout *out, uint32_t *tile_w, uint32_t *tile_h);
 
+/* Bytes [*off, *off + *size) of one layer that hold tile row `row` (0 on) of
+   texels x..x+w, y..y+h of a level of a sparse texture with tile layout t,
+   in a layer of layer_size bytes. A level in the mip tail has one row, the
+   whole tail. False: no such row. */
+bool o2n_sparse_tile_row(const O2nNvnSparseTileLayout *t, uint32_t width, uint32_t height,
+                         uint32_t level, uint64_t layer_size, uint32_t x, uint32_t y, uint32_t w,
+                         uint32_t h, uint32_t row, uint64_t *off, uint64_t *size);
+
 /* One run of mapped pages of a virtual pool. */
 typedef struct {
     uint64_t voff, size; /* in the virtual pool */

@@ -283,3 +283,35 @@ uint32_t o2n_nvn_dk_kind(uint32_t nvn_format, uint32_t tex_flags, uint32_t targe
         return KIND_GENERIC_16BX2;
     }
 }
+
+bool o2n_sparse_tile_row(const O2nNvnSparseTileLayout *t, uint32_t width, uint32_t height,
+                         uint32_t level, uint64_t layer_size, uint32_t x, uint32_t y, uint32_t w,
+                         uint32_t h, uint32_t row, uint64_t *off, uint64_t *size)
+{
+    const uint32_t tw = (uint32_t)t->width, th = (uint32_t)t->height;
+    uint64_t base = 0;
+    uint32_t cols = 0, rows = 0;
+    if (!w || !h || (t->levels > 0 && (!tw || !th))) {
+        return false;
+    }
+    for (uint32_t i = 0; i <= level && i < (uint32_t)t->levels; i++) {
+        base += (uint64_t)cols * rows * O2N_VMAP_PAGE;
+        cols = ((width >> i ? width >> i : 1) + tw - 1) / tw;
+        rows = ((height >> i ? height >> i : 1) + th - 1) / th;
+    }
+    if (level >= (uint32_t)t->levels) {
+        base += (uint64_t)cols * rows * O2N_VMAP_PAGE;
+        *off = base;
+        *size = base < layer_size ? layer_size - base : 0;
+        return row == 0 && *size;
+    }
+    const uint32_t x0 = x / tw, ty = y / th + row;
+    uint32_t x1 = (x + w - 1) / tw;
+    x1 = x1 < cols ? x1 : cols - 1;
+    if (x0 > x1 || ty >= rows || ty > (y + h - 1) / th) {
+        return false;
+    }
+    *off = base + ((uint64_t)ty * cols + x0) * O2N_VMAP_PAGE;
+    *size = (uint64_t)(x1 - x0 + 1) * O2N_VMAP_PAGE;
+    return true;
+}

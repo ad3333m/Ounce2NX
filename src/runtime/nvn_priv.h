@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/nvn_vmap.h"
 #include "o2n/gfx.h"
 #include "o2n/gsfold.h"
 #include "o2n/held.h"
@@ -658,6 +659,7 @@ typedef struct {
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
        when the slot has been given to another texture since. */
     uint32_t gen;
+    O2nNvnSparseTileLayout tiles; /* a sparse texture's (width 0: not one) */
 } NvnTexHost;
 
 typedef struct {
@@ -1360,6 +1362,8 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
 /* Maps the runs of virtual pool slot under [off, off + size) that wait for
    their first use (service thread). */
 uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
+/* The same for just the 64 KiB pages of the range, not whole windows. */
+uint32_t o2n_nvn_vpool_ensure_pages(uint32_t slot, uint64_t off, uint64_t size);
 /* Bytes of [addr, addr + size) of a pool's memory not committed now: lazy
    memory never mapped, or given back (o2n/giveback.h). */
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);

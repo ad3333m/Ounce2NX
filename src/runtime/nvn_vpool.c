@@ -806,8 +806,19 @@ void o2n_nvn_vpool_destroy(uint32_t slot)
    (that part stays pending; logged by run_map). */
 #define VP_WINDOW (2ull << 20)
 static uint32_t ensure_runs(uint32_t slot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t off,
-                            uint64_t size);
+                            uint64_t size, uint64_t unit);
+static uint32_t ensure(uint32_t slot, uint64_t off, uint64_t size, uint64_t unit);
 uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size)
+{
+    return ensure(slot, off, size, VP_WINDOW);
+}
+
+uint32_t o2n_nvn_vpool_ensure_pages(uint32_t slot, uint64_t off, uint64_t size)
+{
+    return ensure(slot, off, size, O2N_VMAP_PAGE);
+}
+
+static uint32_t ensure(uint32_t slot, uint64_t off, uint64_t size, uint64_t unit)
 {
     NvnPoolHost *v = &g_nvn.pools[slot - 1];
     struct NvnVPool *vp = v->vp;
@@ -824,18 +835,18 @@ uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size)
        thread would take the fast path into a run still pending). */
     __atomic_add_fetch(&v->vpend, 1, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
-    uint32_t rc = ensure_runs(slot, v, vp, off, size);
+    uint32_t rc = ensure_runs(slot, v, vp, off, size, unit);
     __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&v->vpend, 1, __ATOMIC_RELEASE);
     return rc;
 }
 
 static uint32_t ensure_runs(uint32_t slot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t off,
-                            uint64_t size)
+                            uint64_t size, uint64_t unit)
 {
     uint64_t end = size > vp->span - off ? vp->span : off + (size ? size : 1);
-    uint64_t lo = off & ~(VP_WINDOW - 1);
-    uint64_t hi = (end + VP_WINDOW - 1) & ~(VP_WINDOW - 1);
+    uint64_t lo = off & ~(unit - 1);
+    uint64_t hi = (end + unit - 1) & ~(unit - 1);
     hi = hi < vp->span ? hi : vp->span;
     for (uint32_t i = 0; i < vp->n;) {
         if (!vp->run[i].pending || !o2n_vmap_overlaps(&vp->run[i].r, lo, hi)) {

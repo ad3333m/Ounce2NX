@@ -641,6 +641,7 @@ typedef struct {
        texture from smaller ones, level for level): descriptors start below
        them. */
     uint8_t skip;
+    uint8_t filled; /* 1 + the lowest level the game wrote itself (nvn.c tex_fill); 0: none */
     /* Finalized by the game; img stays for commands it recorded before
        (o2n/texkeep.h, nvn_dk.c NC_TEX_FINI). */
     uint8_t fini;

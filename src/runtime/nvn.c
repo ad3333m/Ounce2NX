@@ -4585,11 +4585,14 @@ static void bl_check(const NvnTex *t, const BlTex *bp, const void *got, const ui
     }
 }
 
+static void tex_fill(const NvnTex *t, const NvnView *v);
+
 static void nvnTextureWriteTexels(const NvnTex *t, const NvnView *v, const NvnCopyRegion *r,
                                   const void *src)
 {
     const uint64_t t0 = armGetSystemTick(), lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
     pkg_tex_write(t, "nvnTextureWriteTexels");
+    tex_fill(t, v);
     size_t row, bytes;
     uint8_t *dst = texel_base(t, r, &row, &bytes);
     if (!dst) {
@@ -4912,22 +4915,9 @@ static O2nSpin g_desc_lock = O2N_SPIN_INIT;
    on start there (desc_make); the ones the game registered before are
    written again, each where a pool still holds this texture's at the id
    the table names (the table is by id, whatever the pool). */
-static void tex_skip(const NvnTex *t, uint32_t n)
+static void tex_skip_set(const NvnTex *t, NvnTexHost *h, uint32_t was, uint32_t n)
 {
-    NvnTexHost *h = nvn_tex_host(t->slot);
-    n = n > t->cut ? n - t->cut : 0; /* levels texture_size left out hold none anyway */
-    uint32_t was = h ? __atomic_load_n(&h->skip, __ATOMIC_ACQUIRE) : 0;
-    if (!h || n <= was) {
-        return;
-    }
     __atomic_store_n(&h->skip, (uint8_t)n, __ATOMIC_RELEASE);
-    static uint32_t told;
-    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4) {
-        O2N_INFO("NVN: texture %u (%dx%d format 0x%x, %d levels) is filled from smaller "
-                 "block-compressed textures, level for level; each level is put where it "
-                 "fits and the texture is drawn from level %u on",
-                 t->slot, t->width, t->height, t->format, t->levels, n);
-    }
     for (uint32_t i = 0; i < 8; i++) {
         const NvnDescPool *tp = __atomic_load_n(&g_tex_pools[i], __ATOMIC_ACQUIRE);
         for (int id = 0; tp && tp->magic == NVN_DPOOL_MAGIC && id < tp->n; id++) {
@@ -4965,6 +4955,56 @@ static void tex_skip(const NvnTex *t, uint32_t n)
             }
         }
     }
+}
+
+static void tex_skip(const NvnTex *t, uint32_t n)
+{
+    NvnTexHost *h = nvn_tex_host(t->slot);
+    n = n > t->cut ? n - t->cut : 0; /* levels texture_size left out hold none anyway */
+    uint32_t was = h ? __atomic_load_n(&h->skip, __ATOMIC_ACQUIRE) : 0;
+    uint32_t filled = h ? __atomic_load_n(&h->filled, __ATOMIC_ACQUIRE) : 0;
+    n = filled && n >= filled ? filled - 1 : n; /* the game wrote that level itself */
+    if (!h || n <= was) {
+        return;
+    }
+    static uint32_t told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 32) {
+        O2N_INFO("NVN: texture %u (%dx%d format 0x%x, %d levels) is filled from smaller "
+                 "block-compressed textures, level for level; each level is put where it "
+                 "fits and the texture is drawn from level %u on",
+                 t->slot, t->width, t->height, t->format, t->levels, n);
+    }
+    tex_skip_set(t, h, was, n);
+}
+
+/* The game writes a level itself (a copy of the level's own size, from a
+   buffer or by the CPU): Mario Kart World first fills a texture from a small
+   placeholder (tex_skip) and streams the real levels in later. A level that
+   tex_skip left out is drawn again from then on, for good. */
+static void tex_fill(const NvnTex *t, const NvnView *v)
+{
+    NvnTexHost *h = t && t->magic == NVN_TEX_MAGIC ? nvn_tex_host(t->slot) : NULL;
+    uint32_t l = v && (v->set & NVN_VIEW_LEVELS) ? v->base_level : 0;
+    if (!h || l < t->cut) {
+        return; /* a level texture_size left out: the write is skipped */
+    }
+    l -= t->cut;
+    uint32_t filled = __atomic_load_n(&h->filled, __ATOMIC_ACQUIRE);
+    if (!filled || l + 1 < filled) {
+        __atomic_store_n(&h->filled, (uint8_t)(l + 1), __ATOMIC_RELEASE);
+    }
+    uint32_t was = __atomic_load_n(&h->skip, __ATOMIC_ACQUIRE);
+    if (l >= was) {
+        return;
+    }
+    static uint32_t told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 64) {
+        O2N_INFO("NVN: texture %u (%dx%d format 0x%x, %d levels) was drawn from level %u on; "
+                 "the game wrote level %u (layer %u) itself, so it is drawn from there on",
+                 t->slot, t->width, t->height, t->format, t->levels, was, l,
+                 v && (v->set & NVN_VIEW_LAYERS) ? v->min_layer : 0);
+    }
+    tex_skip_set(t, h, was, l);
 }
 
 static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const NvnView *v,
@@ -7639,6 +7679,7 @@ static void nvnCommandBufferCopyBufferToTexture(O2nNvnCmd *c, uint64_t src, cons
     const uint64_t game = src, n = t2b_bytes(t, rg, c->copy_row, c->copy_image);
     src = game_buf_addr(game, n, "CopyBufferToTexture source", &noted);
     pkg_tex_write(t, "a GPU buffer-to-texture copy");
+    tex_fill(t, v);
     RecCopyB2T *r = PUT(c, OP_COPY_B2T, RecCopyB2T);
     if (!r) {
         return;
@@ -7708,6 +7749,9 @@ static void t2t_put(O2nNvnCmd *c, const NvnTex *s, const NvnView *sv, const NvnC
         return;
     }
     pkg_tex_write(d, "a GPU texture-to-texture copy");
+    if (dreg.width == dr->width && sr->width == dr->width && sr->height == dr->height) {
+        tex_fill(d, dv); /* not one t2t_level moved to another level */
+    }
     RecCopyT2T *r = PUT(c, OP_COPY_T2T, RecCopyT2T);
     if (!r) {
         return;

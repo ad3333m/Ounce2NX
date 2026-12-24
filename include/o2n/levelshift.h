@@ -13,8 +13,9 @@
  * L + n, n being how often the source was halved. The copy goes there. The
  * destination's first n levels get no data, so its descriptors start below
  * them. The copy of a level the source does not have is left out (the
- * game copies as many levels as the destination has). A level with no
- * place in the destination stays as the game asked.
+ * game copies as many levels as the destination has), and so is one past
+ * the destination's last level: as asked it would overwrite a corner of a
+ * level the shift filled. A first level with no place stays as asked.
  *
  * Portable: tested on the host.
  */
@@ -48,6 +49,7 @@ static inline int o2n_level_shift(uint32_t sw, uint32_t sh, uint32_t slevels, ui
             *n = k;
             return level >= slevels      ? O2N_LS_DROP
                    : level + k < dlevels ? O2N_LS_SHIFT
+                   : level               ? O2N_LS_DROP
                                          : O2N_LS_ASIS;
         }
     }

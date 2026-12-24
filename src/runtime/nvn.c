@@ -1848,14 +1848,24 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
     return true;
 }
 
+/* A streamed ground tile's picture: square, 64 << n texels and a border of 2
+   on each side (Mario Kart World: 68x68 and 260x260).
+   ponytail: told by its size. Its memory's flags do not do: the game makes
+   lighting and screen textures over CPU-cached memory too, and exchanging
+   what the GPU left there made everything far too bright (dbaef65). */
+static bool raw_tile_size(int32_t w, int32_t h)
+{
+    const int32_t in = w - 4;
+    return w == h && in >= 64 && !(in & (in - 1));
+}
+
 /* Whether data in the texture's storage at nvnTextureInitialize is file data
    the CPU put there (raw_init): packaged and block-compressed textures
-   (pkg_watched), and uncompressed ones in CPU-cached memory. Mario Kart World
-   streams its ground into such memory and makes each tile's textures over it,
-   without a flush: its height pictures (R16), normals and blend weights are
-   not compressed. Left in the Switch 2's order the vertex shader read each
-   tile's heights 8 texels off, so tiles stood higher or lower than the next,
-   with gaps between them. */
+   (pkg_watched), and the uncompressed pictures of ground tiles in CPU-cached
+   memory. Mario Kart World streams those there and makes the textures over
+   them without a flush: heights (R16), normals and blend weights. Left in the
+   Switch 2's order the vertex shader read each tile's heights 8 texels off,
+   so tiles stood higher or lower than the next, with gaps between them. */
 static bool raw_at_init(const NvnTex *t)
 {
     if (pkg_watched(t)) {
@@ -1864,7 +1874,7 @@ static bool raw_at_init(const NvnTex *t)
     const NvnPool *p = t->pool;
     const O2nNvnFormat *f = o2n_nvn_format(t->format);
     return p && p->magic == NVN_POOL_MAGIC && (p->flags & NVN_POOL_CPU_CACHED) &&
-           !(p->flags & (NVN_POOL_COMPRESSIBLE | NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL)) && f &&
+           raw_tile_size(t->width, t->height) && !(p->flags & (NVN_POOL_COMPRESSIBLE | NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL)) && f &&
            !(f->flags & O2N_FMT_DEPTH) && t->samples <= 1 &&
            !(t->flags & (NVN_TEX_VIDEO_DECODE | NVN_TEX_SPARSE));
 }
@@ -1888,7 +1898,9 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         return;
     }
     uint64_t kn = n - skip;
-    if (!raw_sig(s + skip, kn)) { /* samples all of it: heights may start with zeros */
+    /* A tile's heights may start with zeros: samples from all of it. */
+    if (!(pkg_watched(t) ? pkg_sig(s + skip, kn < PKG_SAMPLE ? kn : PKG_SAMPLE)
+                         : raw_sig(s + skip, kn))) {
         return; /* empty: the game fills it later, a flush converts it */
     }
     uint64_t cpu = (uint64_t)(uintptr_t)s, room = p->size - (uint64_t)t->off;
@@ -4273,8 +4285,8 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     if (raw_add(&rec, at_init, skip) && at_init) {
         raw_init(&rec, skip);
         if (!pkg_watched(&rec)) {
-            ONCE("NVN: uncompressed textures in CPU-cached memory are converted from the "
-                 "Switch 2's tiling at init too");
+            ONCE("NVN: uncompressed pictures of ground tiles are converted from the Switch 2's "
+                 "tiling at init too");
         }
     }
     if (pkg_watched(&rec)) {

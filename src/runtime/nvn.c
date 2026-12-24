@@ -8198,6 +8198,36 @@ static void copy_check_note(RecCopyB2T *r, uint64_t game, uint64_t src, uint64_t
     r->check_hash = nvn_copy_hash((const uint8_t *)(uintptr_t)cpu, k);
 }
 
+/* Diagnostic: what the fine levels (0 to 2) of the big sparse sheets are
+   copied from, and who asks (Mario Kart World's ground: only the first tile
+   of each is ever written, with the size of level 3). s: the source texture,
+   NULL for a buffer. fp: the entry's __builtin_frame_address(0). */
+static void sheet_copy_note(const char *what, const NvnTex *d, const NvnView *dv,
+                            const NvnCopyRegion *dr, const NvnTex *s, const NvnView *sv,
+                            const NvnCopyRegion *sr, int64_t row, const void *fp)
+{
+    static uint32_t told;
+    if (!d || !dr || d->width < 8192 || !(d->flags & NVN_TEX_SPARSE) ||
+        __atomic_load_n(&told, __ATOMIC_RELAXED) >= 60) {
+        return;
+    }
+    const uint32_t dl = dv && (dv->set & NVN_VIEW_LEVELS) ? dv->base_level : 0;
+    __atomic_add_fetch(&told, 1, __ATOMIC_RELAXED);
+    uint64_t ra[5] = {0};
+    game_callers(fp, ra, 5);
+    O2N_INFO("NVN: sheet copy (%s): tex %u level %u, view set 0x%x format 0x%x, %d,%d,%d %dx%dx%d "
+             "<- tex %u %dx%dx%d format 0x%x %d level(s) flags 0x%x, view set 0x%x level %u format "
+             "0x%x, %d,%d,%d %dx%d, row %ld; callers 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx",
+             what, d->slot, dl, dv ? dv->set : 0, dv ? dv->format : 0, dr->x, dr->y, dr->z,
+             dr->width, dr->height, dr->depth, s ? s->slot : 0, s ? s->width : 0,
+             s ? s->height : 0, s ? s->depth : 0, s ? s->format : 0, s ? s->levels : 0,
+             s ? s->flags : 0, sv ? sv->set : 0,
+             sv && (sv->set & NVN_VIEW_LEVELS) ? sv->base_level : 0, sv ? sv->format : 0,
+             sr ? sr->x : 0, sr ? sr->y : 0, sr ? sr->z : 0, sr ? sr->width : 0,
+             sr ? sr->height : 0, (long)row, (unsigned long)ra[0], (unsigned long)ra[1],
+             (unsigned long)ra[2], (unsigned long)ra[3], (unsigned long)ra[4]);
+}
+
 static void nvnCommandBufferCopyBufferToTexture(O2nNvnCmd *c, uint64_t src, const NvnTex *t,
                                                 const NvnView *v, const NvnCopyRegion *rg,
                                                 int flags)
@@ -8205,6 +8235,8 @@ static void nvnCommandBufferCopyBufferToTexture(O2nNvnCmd *c, uint64_t src, cons
     static bool noted;
     const uint64_t game = src, n = t2b_bytes(t, rg, c->copy_row, c->copy_image);
     src = game_buf_addr(game, n, "CopyBufferToTexture source", &noted);
+    sheet_copy_note("buffer", t, v, rg, NULL, NULL, NULL, c->copy_row,
+                    __builtin_frame_address(0));
     pkg_tex_write(t, "a GPU buffer-to-texture copy");
     tex_fill(t, v);
     RecCopyB2T *r = PUT(c, OP_COPY_B2T, RecCopyB2T);
@@ -8296,6 +8328,7 @@ static void nvnCommandBufferCopyTextureToTexture(O2nNvnCmd *c, const NvnTex *s,
                                                  const NvnTex *d, const NvnView *dv,
                                                  const NvnCopyRegion *dr, int flags)
 {
+    sheet_copy_note("texture", d, dv, dr, s, sv, sr, 0, __builtin_frame_address(0));
     t2t_put(c, s, sv, sr, d, dv, dr, flags, REC_T2T_COPY);
 }
 

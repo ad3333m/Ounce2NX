@@ -207,6 +207,8 @@ void o2n_nvn_pkg_status(bool final, int (*copy)(void *dst, const void *src, size
    made there (textures by size, buffers); then the rest of lazy memory.
    Supervisor thread: at each status tick and once at the stop. */
 void o2n_nvn_mem_status(bool final);
+/* Writes the shader list files' new lines (nvn_dk.c g_nl). Supervisor thread. */
+void o2n_nvn_lists_pump(void);
 /* For a memory reclaim: fn(ctx, addr, size) for the CPU memory of every NVN
    memory pool. Any thread; reads the pool table without the service (pool
    set-up and teardown are rare, and a reclaim checks every page with the

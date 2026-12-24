@@ -1228,7 +1228,42 @@ static uint32_t g_gfx_scratch_max;
 #define MISSING_SET 16384
 static uint64_t g_missing_set[MISSING_SET];
 static uint32_t g_missing_n;
-static FILE *g_missing_file;
+
+/* The lines of the shader list files (shaders-missing.txt, shaders-loaded.txt,
+   shader-images.txt, WARM_NAME). The service thread only adds them to memory;
+   the supervisor writes them next to the log (o2n_nvn_lists_pump). A write
+   on the service thread held a present for 100 to 300 ms whenever the SD card
+   was busy. The lock is never held over a file call. */
+enum { NL_MISSING, NL_LOADED, NL_IMAGES, NL_WARM, NL_FILES };
+#define NL_BYTES (16u << 10)
+static struct {
+    Mutex lock; /* zero is unlocked (libnx) */
+    uint32_t used[NL_FILES], lost;
+    char buf[NL_FILES][NL_BYTES];
+} g_nl;
+
+__attribute__((format(printf, 2, 3))) static void nl_add(uint32_t k, const char *fmt, ...)
+{
+    if (k != NL_WARM && o2n_log_get_level() == O2N_LOG_OFF) {
+        return; /* log_level off: no log files */
+    }
+    char line[96];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n <= 0 || (size_t)n >= sizeof(line)) {
+        return;
+    }
+    mutexLock(&g_nl.lock);
+    if (g_nl.used[k] + (uint32_t)n <= NL_BYTES) {
+        memcpy(g_nl.buf[k] + g_nl.used[k], line, (size_t)n);
+        g_nl.used[k] += (uint32_t)n;
+    } else {
+        g_nl.lost++; /* the supervisor is behind; a later run lists it */
+    }
+    mutexUnlock(&g_nl.lock);
+}
 
 static void note_missing(uint64_t key)
 {
@@ -1244,19 +1279,7 @@ static void note_missing(uint64_t key)
     }
     g_missing_set[i] = key;
     g_missing_n++;
-    if (!g_missing_file) {
-        if (o2n_log_get_level() == O2N_LOG_OFF) {
-            return; /* log_level off: no log files */
-        }
-        g_missing_file = log_fopen("shaders-missing.txt", "w");
-        if (!g_missing_file) {
-            return;
-        }
-    }
-    fprintf(g_missing_file, "%016lx\n", (unsigned long)key);
-    if ((g_missing_n & 31) == 1) {
-        fflush(g_missing_file);
-    }
+    nl_add(NL_MISSING, "%016lx\n", (unsigned long)key);
 }
 
 /* Every distinct key loaded goes to logs/shaders-loaded.txt with the file it
@@ -1265,7 +1288,6 @@ static void note_missing(uint64_t key)
 #define LOADED_SET 32768
 static uint64_t g_loaded_set[LOADED_SET];
 static uint32_t g_loaded_n;
-static FILE *g_loaded_file;
 
 /* --- shader prefetch -------------------------------------------------------------
    A shader is read from the pack when a draw first binds it, on the service
@@ -1341,7 +1363,6 @@ static struct {
 
 static uint64_t *g_warm;
 static uint32_t g_warm_n, g_warm_added;
-static FILE *g_warm_file;
 
 /* When each key was first registered (for the gap to its first load). */
 static struct {
@@ -1408,17 +1429,48 @@ static void warm_add(uint64_t key)
     if (warm_has(key) || g_warm_n + g_warm_added >= WARM_MAX) {
         return;
     }
-    if (!g_warm_file) {
-        char path[O2N_PATH_MAX];
-        if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, WARM_NAME) >= (int)sizeof(path) ||
-            !(g_warm_file = fopen(path, "a"))) {
-            g_warm_added = WARM_MAX; /* not again */
-            return;
+    g_warm_added++;
+    nl_add(NL_WARM, "%016lx\n", (unsigned long)key);
+}
+
+/* Supervisor thread, at each log write and once at the stop. */
+void o2n_nvn_lists_pump(void)
+{
+    static const char *const name[NL_FILES] = {"shaders-missing.txt", "shaders-loaded.txt",
+                                               "shader-images.txt", WARM_NAME};
+    static FILE *file[NL_FILES];
+    static bool off[NL_FILES];
+    static uint32_t lost_told;
+    static char out[NL_BYTES];
+    for (uint32_t k = 0; k < NL_FILES; k++) {
+        mutexLock(&g_nl.lock);
+        const uint32_t n = g_nl.used[k], lost = g_nl.lost;
+        memcpy(out, g_nl.buf[k], n);
+        g_nl.used[k] = 0;
+        mutexUnlock(&g_nl.lock);
+        if (lost != lost_told) {
+            lost_told = lost;
+            O2N_INFO("NVN: %u line(s) of the shader lists left out so far (written too late)",
+                     lost);
         }
-    }
-    fprintf(g_warm_file, "%016lx\n", (unsigned long)key);
-    if ((++g_warm_added & 15) == 1) {
-        fflush(g_warm_file);
+        if (!n || off[k]) {
+            continue;
+        }
+        if (!file[k]) {
+            char path[O2N_PATH_MAX];
+            if (k != NL_WARM) {
+                file[k] = log_fopen(name[k], "w");
+            } else if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, name[k]) <
+                       (int)sizeof(path)) {
+                file[k] = fopen(path, "a");
+            }
+            if (!file[k]) {
+                off[k] = true; /* not again */
+                continue;
+            }
+        }
+        fwrite(out, 1, n, file[k]);
+        fflush(file[k]);
     }
 }
 
@@ -1690,28 +1742,16 @@ static void note_loaded(uint64_t key, const PackPart *part)
     g_loaded_n++;
     const int64_t gap = seen_gap(key);
     warm_add(key);
-    if (!g_loaded_file) {
-        if (o2n_log_get_level() == O2N_LOG_OFF) {
-            return;
-        }
-        g_loaded_file = log_fopen("shaders-loaded.txt", "w");
-        if (!g_loaded_file) {
-            return;
-        }
-    }
     /* Then the uptime of the load and the ms since the game registered
        the key (-1: never), so a run's loads can be replayed offline
        against a read-ahead. */
     uint32_t n = (uint32_t)(part - g_packs);
     const unsigned long up = (unsigned long)(armTicksToNs(armGetSystemTick()) / 1000000ull);
     if (g_fix_open && n == 0) {
-        fprintf(g_loaded_file, "%016lx fix %lu %ld\n", (unsigned long)key, up, (long)gap);
+        nl_add(NL_LOADED, "%016lx fix %lu %ld\n", (unsigned long)key, up, (long)gap);
     } else {
-        fprintf(g_loaded_file, "%016lx %u %lu %ld\n", (unsigned long)key,
-                n - (g_fix_open ? 1u : 0u), up, (long)gap);
-    }
-    if ((g_loaded_n & 63) == 1) {
-        fflush(g_loaded_file);
+        nl_add(NL_LOADED, "%016lx %u %lu %ld\n", (unsigned long)key,
+               n - (g_fix_open ? 1u : 0u), up, (long)gap);
     }
 }
 
@@ -1732,29 +1772,16 @@ static uint64_t tic_addr(const uint32_t *w);
 static void tic_log(uint32_t qi, uint32_t id, const uint32_t *w, const char *why);
 
 #define IMG_NOTES_MAX 4096u
-static FILE *g_img_file;
 static uint32_t g_img_notes;
 
-/* The open list, NULL when there is none or it is full (counted). */
-static FILE *img_log(void)
+/* Whether the list takes another line (counted). */
+static bool img_log(void)
 {
     if (g_img_notes >= IMG_NOTES_MAX) {
-        return NULL;
-    }
-    if (!g_img_file) {
-        g_img_file = o2n_log_get_level() == O2N_LOG_OFF
-                         ? NULL
-                         : log_fopen("shader-images.txt", "w");
-        if (!g_img_file) {
-            g_img_notes = IMG_NOTES_MAX;
-            return NULL;
-        }
+        return false;
     }
     g_img_notes++;
-    if (g_img_notes == 1 || g_img_notes == IMG_NOTES_MAX) {
-        fflush(g_img_file);
-    }
-    return g_img_file;
+    return true;
 }
 
 static void note_image(NvnShader *s, uint32_t k, uint64_t handle)
@@ -1769,10 +1796,9 @@ static void note_image(NvnShader *s, uint32_t k, uint64_t handle)
         return;
     }
     s->img_fmt[k] = (uint16_t)fmt;
-    FILE *f = img_log();
-    if (f) {
-        fprintf(f, "%016lx %u 0x%x %u\n", (unsigned long)s->key, s->img[k].slot & 7u, fmt,
-                t->buffer ? 1u : 0u);
+    if (img_log()) {
+        nl_add(NL_IMAGES, "%016lx %u 0x%x %u\n", (unsigned long)s->key, s->img[k].slot & 7u,
+               fmt, t->buffer ? 1u : 0u);
     }
 }
 
@@ -1893,22 +1919,8 @@ static void note_pitch(const NvnReplayState *rs, NvnShader *s, uint32_t binding,
         return;
     }
     s->pitch_noted |= bit;
-    FILE *f = img_log();
-    if (f) {
-        fprintf(f, "%016lx t%u pitch\n", (unsigned long)s->key, binding);
-    }
-}
-
-static void flush_missing(void)
-{
-    if (g_missing_file) {
-        fflush(g_missing_file);
-    }
-    if (g_loaded_file) {
-        fflush(g_loaded_file);
-    }
-    if (g_img_file) {
-        fflush(g_img_file);
+    if (img_log()) {
+        nl_add(NL_IMAGES, "%016lx t%u pitch\n", (unsigned long)s->key, binding);
     }
 }
 
@@ -17947,9 +17959,6 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     if (!g_ovl.first_present) {
         g_ovl.first_present = now;
     }
-    if ((w->presents & 63) == 0) {
-        flush_missing();
-    }
     if (w->presents <= 3 || (w->presents & (w->presents - 1)) == 0) {
         O2N_INFO("NVN: present %lu (texture slot %u, %s); %u deko3d errors so far, uptime %lu "
                  "ms",
@@ -18785,6 +18794,9 @@ static struct {
            from a frame's end to the next one's first submit (edge_n frames). */
         uint64_t gap_n, gap_split, gap_submit, edge_n, gap_edge;
         uint64_t gap_split_un; /* the part of gap_split in frames not shown */
+        /* Frames of 34 ms or more (the hist's slow side): how many, how many
+           of them slept for fps_limit, and what they spent (us, fp_window_log's k_slow). */
+        uint64_t slow_n, slow_slept, slow_us[10];
     } w;
 } g_fp;
 
@@ -20557,6 +20569,25 @@ static void fp_window_log(void)
              (unsigned long)(avg / 10), (unsigned long)(avg % 10), (unsigned long)h[0],
              (unsigned long)h[1], (unsigned long)h[2], (unsigned long)h[3], (unsigned long)h[4],
              (unsigned long)h[5], (unsigned long)h[6]);
+    if (g_fp.w.slow_n) {
+        static const char *const k_slow[10] = {
+            "between presents", "fps_limit sleep",     "GPU busy",
+            "service thread",   "shader loads",        "GPU blocks",
+            "game in service calls", "RomFS reads",    "chunks brought back",
+            "reclaim pauses"};
+        char t[400];
+        size_t at = 0;
+        for (uint32_t i = 0; i < 10 && at + 1 < sizeof(t); i++) {
+            const uint64_t v = g_fp.w.slow_us[i] / g_fp.w.slow_n / 100u;
+            const int c = o2n_snprintf(t + at, sizeof(t) - at, "%s%s %lu.%lu", i ? ", " : "",
+                                       k_slow[i], (unsigned long)(v / 10),
+                                       (unsigned long)(v % 10));
+            at += c > 0 ? (size_t)c : 0;
+        }
+        O2N_INFO_LONG("frame pacing: the %lu frames of 34 ms or more (%lu slept for fps_limit), "
+                      "ms a frame of them: %s",
+                      (unsigned long)g_fp.w.slow_n, (unsigned long)g_fp.w.slow_slept, t);
+    }
     if (g_vpw.frames) {
         O2N_INFO("frame pacing: scene size (each frame's viewport with the most draws on render "
                  "targets with colour and depth, at least 320 wide) in %u frames: smallest %ux%u, largest %ux%u, last %ux%u",
@@ -21380,6 +21411,24 @@ static void fp_read(uint64_t r)
         k++;
     }
     g_fp.w.hist[k]++;
+    if (ms >= 34) {
+        /* In fp_window_log's order (k_slow). */
+        const uint64_t us[10] = {armTicksToNs(cpu) / 1000u,
+                                 armTicksToNs(d_limit) / 1000u,
+                                 late ? 0 : fp_gpu_us(busy),
+                                 svc / 1000u,
+                                 armTicksToNs(d_ld) / 1000u,
+                                 armTicksToNs(d_blk) / 1000u,
+                                 armTicksToNs(d_wait1) / 1000u,
+                                 armTicksToNs(d_romfs) / 1000u,
+                                 d_zns / 1000u,
+                                 d_pause / 1000u};
+        g_fp.w.slow_n++;
+        g_fp.w.slow_slept += d_limit != 0;
+        for (uint32_t i = 0; i < 10; i++) {
+            g_fp.w.slow_us[i] += us[i];
+        }
+    }
     if (late || !timed) {
         g_fp.w.late++;
         g_fp.gap_r = 0;

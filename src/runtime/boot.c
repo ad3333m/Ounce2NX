@@ -1256,6 +1256,7 @@ static void supervise(Handle game_thread)
             }
         }
         g_o2n_step = "log write";
+        o2n_nvn_lists_pump();
         o2n_logfile_pump();
         g_o2n_step = "waiting";
     }
@@ -1313,6 +1314,7 @@ static void supervise(Handle game_thread)
     o2n_zram_log_status(true);
     o2n_nvn_mem_status(true);
     o2n_nvn_pkg_status(true, o2n_commit_safe_reads() ? o2n_safe_copy : NULL);
+    o2n_nvn_lists_pump();
     o2n_logfile_pump();
 
     char summary[300], mem[64] = "";

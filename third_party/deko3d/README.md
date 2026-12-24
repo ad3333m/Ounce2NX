@@ -1,31 +1,20 @@
-# deko3d command buffer, zcull size, 2D blit width, fence semaphore, 3D target slice, render condition and raw 3D methods
+# deko3d
 
-`source/dk_cmdbuf.cpp` and `source/maxwell/gpu_3d_zcull.cpp` of deko3d 0.5.0
-(upstream tag `v0.5.0`, commit `5cc144d`) and the private headers they
-include, unmodified, plus `o2n-deko3d.patch` and `o2n-deko3d-zcull.patch`,
-which the build applies. Upstream:
-<https://github.com/devkitPro/deko3d>. License: zlib, see `LICENSE`. The
-runtime links the rest of deko3d from devkitPro's `deko3d` package (0.5.0),
-which `scripts/bootstrap.sh` checks for.
+Parts of [deko3d](https://github.com/devkitPro/deko3d) 0.5.0 that Ounce2NX
+builds with changes. The rest of deko3d comes from devkitPro's `deko3d`
+package. The files in `source/` are unmodified; the build applies the
+patches.
 
-## The fix
+| File | What it changes |
+|---|---|
+| `o2n-deko3d.patch` | Clearing a command buffer keeps all of its memory for reuse. In 0.5.0 part of it was lost at each clear |
+| `o2n-deko3d-zcull.patch` | Depth targets of 8192x8192 work. Adds drawing into a chosen slice of a 3D texture, conditional rendering, and writing a single 3D engine method |
+| `o2n_dk_blit.cpp` | Filtered blits no longer mix in pixels from past the right edge of the source image |
+| `o2n_dk_fence.cpp` | Reads the GPU semaphore behind a fence |
 
-A command buffer keeps its control commands (fence waits and signals, the
-GPU command list entries, and every compute dispatch's shader, buffers and
-texture handles) in 1 KiB chunks from the device's allocator. The chunks in
-use form a list, newest first. `CmdBuf::clear()` is meant to move that list
-onto the buffer's free list, but 0.5.0 linked only the newest chunk there and
-overwrote its link to the older ones. Every chunk but the newest was lost at
-each clear, and a clear never frees memory, so a buffer that used more than
-one chunk between clears leaked the rest.
+The two `.cpp` files are Ounce2NX's own.
 
-The runtime clears its queue's command buffer at every submit of the game's,
-which with compute dispatches uses several chunks. One title's 80 MiB
-runtime heap filled in minutes, after which every deko3d allocation failed
-and the picture froze. With the fix the heap stayed at 47.9 MiB over about
-13800 frames of the same title. `o2n-deko3d.patch` walks to the end of the
-used list and links the free list there. Upstream's `master` still has the
-0.5.0 code.
+## License
 
 ## The zcull fix
 

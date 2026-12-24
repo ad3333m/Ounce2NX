@@ -44,7 +44,6 @@ Your own paths, never committed. Copy `games/local.ini.template` to
 | `movie_pack` | the game's movie pack |
 | `dlc` | a folder with the game's DLC, when they are not in `dlc/` of the dump folder |
 | `dlc_off` | the IDs of the DLC not to copy, separated by spaces |
-| `handheld_clocks`, `movie_size`, `movie_fps` | from older desktop apps, no longer read |
 
 The dump must be the update the profile is made for. Its modules are
 compared with the profile's `module_id` lines, and another update is
@@ -64,7 +63,6 @@ These go into the title (NSP). After a change, build and install it again.
 | `author`, `display_version` | shown in the title's details |
 | `game_version` | the game's own name of that update (`1.1.1`), shown in the desktop app |
 | `experimental = 1` | a profile still being made: the desktop app lists it only when asked |
-| `overclocking = required` | the game needs the console overclocked to play well; the desktop app lists it apart (default `not_required`) |
 | `save_size`, `save_journal_size` | save data sizes in bytes |
 
 ## Game keys
@@ -89,7 +87,8 @@ the GPU and timing keys:
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
-| `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's frames not shown run the game's logic only instead) |
+| `caller_priority = current` | after a wait for the graphics thread, a game thread keeps the priority it has then instead of getting back the one the game gave it. Only for a game that runs worse without this line |
+| `gpu_compute_wait = draws` | draws, event signals and fences wait for earlier compute work that no barrier of the game waited for (black or stale screen blocks); `on` also makes dispatches wait, which can cost a lot |
 
 ## Patches
 
@@ -148,46 +147,6 @@ scene_fxaa = @aa:fxaa on
 
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
-
-## Thread priorities after a graphics wait
-
-Over a long session, a game's background threads could end up with a higher
-priority than the game gave them, as high as the threads that draw each
-frame. They then took CPU time from that work, and frames got slower. So
-after a thread waits for the runtime's graphics helper, the runtime now
-gives it back the priority the game gave it. While a background thread uses
-the helper, it runs just above the game's main thread, so the main thread
-never waits behind it.
-
-If a game runs worse with this, this line in its profile brings back the
-old behaviour:
-
-```
-caller_priority = current
-```
-
-## Compute work no barrier waited for
-
-NVN asks a game for a barrier between a dispatch and the draw or dispatch
-that reads what it wrote. Some Switch 2 games leave it out and still look
-right on a Switch 2. deko3d lets that work overlap, so the later draw can
-run while the dispatch is still writing, and read what it has not written
-yet. Zelda: Ocarina of Time draws its final picture right after the
-dispatch that makes it, and without a wait the picture has stale or black
-screen blocks with a staircase edge. If a game's picture shows blocks like
-that, this line makes draws, event signals and fences wait for the compute
-work before them that no barrier of the game's waited for:
-
-```
-gpu_compute_wait = draws
-```
-
-`on` also makes dispatches wait for the dispatches before them. That can
-cost a lot: in Zelda it added about 80 waits a frame, and frames that had
-stayed under 100 ms of GPU time took about 110, so try `draws` first.
-`alternate` switches between `on` and `off` with every frame pacing summary
-in the log, which shows how many waits were added. Without the line, or
-with `off`, only the game's own barriers are sent, as before.
 
 ## Several updates
 

@@ -1036,11 +1036,6 @@ static int nvnTextureGetDepthStencilMode(const NvnTex *t)
     return t->dsmode;
 }
 
-static uint64_t nvnTextureGetTextureAddress(const NvnTex *t)
-{
-    return t->magic == NVN_TEX_MAGIC ? t->gpu : 0;
-}
-
 static uint64_t nvnTextureGetDebugID(const NvnTex *t)
 {
     return (uint64_t)(uintptr_t)t;
@@ -1656,7 +1651,6 @@ const O2nNvnEntry o2n_nvn_state_entries[] = {
     E(nvnTextureGetStride),
     E(nvnTextureGetSwizzle),
     E(nvnTextureGetDepthStencilMode),
-    E(nvnTextureGetTextureAddress),
     E(nvnTextureGetDebugID),
     E(nvnTextureCompare),
     E(nvnTextureViewGetLevels),

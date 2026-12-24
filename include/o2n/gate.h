@@ -107,6 +107,7 @@ typedef struct {
     uint64_t lazy_heap;   /* heap size the reported memory totals allow */
     uint64_t lazy_used7;  /* UsedMemorySize when lazy memory started, + headroom */
     uint64_t lazy_used22; /* UsedNonSystemMemorySize likewise */
+    uint64_t own_budget;  /* memory_game_budget_mib in bytes (o2n/membudget.h); 0: none */
     /* Memory the runtime holds for itself inside the process that the game
        must not count as its own (the video recording buffer): left out of
        UsedMemorySize and UsedNonSystemMemorySize. */
@@ -260,6 +261,8 @@ typedef struct {
     uint64_t oom_failed;   /* maps that still failed after those waits */
     uint32_t first_rc;     /* result of the first failed map */
     uint32_t pending;      /* a map failed and no map has succeeded since */
+    uint64_t asked;        /* times the game asked for its used memory */
+    uint64_t told;         /* answers the budget lowered (o2n/membudget.h) */
 } O2nGatePhys;
 extern O2nGatePhys g_o2n_gate_phys;
 /* A status line about them (supervisor), when something changed since the

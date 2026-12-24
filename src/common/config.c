@@ -1159,6 +1159,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "memory_game_budget_mib") == 0) {
+            if (parse_u64(val, &u) && (u == 0 || (u >= 512 && u <= 16384))) {
+                gi->memory_budget_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "zram_hot_backoff") == 0) {
             int on = lookup(val, k_onoff, 2);
             gi->zram_hot_backoff = on == 1;

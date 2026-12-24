@@ -15,6 +15,7 @@
 #include "o2n/config.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
+#include "o2n/membudget.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gfx.h"
@@ -795,6 +796,14 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
         uint64_t raw = raw_info(id), mapped = o2n_commit_bytes(&g_o2n_commit);
         v = (raw > mapped ? raw - mapped : 0) + HEAP_HEADROOM +
             __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE);
+        const uint64_t was = v;
+        v = o2n_budget_used((id == 7 ? g->lazy_used7 : g->lazy_used22) + g->lazy_heap, v,
+                            __atomic_load_n(&g_o2n_gate_phys.mapped, __ATOMIC_RELAXED),
+                            g->own_budget);
+        __atomic_add_fetch(&g_o2n_gate_phys.asked, 1, __ATOMIC_RELAXED);
+        if (v != was) {
+            __atomic_add_fetch(&g_o2n_gate_phys.told, 1, __ATOMIC_RELAXED);
+        }
         break;
     }
     default:
@@ -1587,6 +1596,11 @@ void o2n_gate_phys_status(bool final)
              failed ? ", see the first ones above" : "",
              (unsigned long)__atomic_load_n(&p->oom_waited, __ATOMIC_RELAXED),
              (unsigned long)free_mib);
+    O2N_INFO("game memory: the game asked for its used memory %lu times; told of less free "
+             "memory %lu times (memory_game_budget_mib %lu)",
+             (unsigned long)__atomic_load_n(&p->asked, __ATOMIC_RELAXED),
+             (unsigned long)__atomic_load_n(&p->told, __ATOMIC_RELAXED),
+             (unsigned long)(g_o2n_gate.own_budget >> 20));
 }
 
 /* The game sizes its heap from some pair of memory-size IDs. The first use

@@ -462,6 +462,11 @@ typedef struct {
        chunk (o2n/zheat.h), instead of letting every hot chunk go again
        together each ZRAM_HOT_LAPS laps. A bad value sets mem_bad_line. */
     bool zram_hot_backoff;
+    /* memory_game_budget_mib = <MiB>, 0 or 512..16384 (0: none): the free
+       memory the game is told of is at most this less what it maps itself
+       (o2n/membudget.h), so that it drops what it no longer uses before the
+       real memory is gone. A bad value sets mem_bad_line. */
+    uint32_t memory_budget_mib;
     /* shader_prefetch_mib (0..64, default 0): how much the shader prefetch
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */

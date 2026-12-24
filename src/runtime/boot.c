@@ -2972,6 +2972,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                zram.c may_take, which checks the GPU's blocks after the
                fence. */
             o2n_nvn_gpu_pools_on(gi->zram_pools && gi->lazy_alias);
+            g_o2n_gate.own_budget = (uint64_t)gi->memory_budget_mib << 20;
+            if (gi->memory_budget_mib) {
+                O2N_INFO("%s: memory_game_budget_mib %u", O2N_GAME_INFO_NAME,
+                         gi->memory_budget_mib);
+            }
             o2n_zram_set_hot_backoff(gi->zram_hot_backoff);
             if (cfg->ram_compression && o2n_zram_start()) {
                 if (o2n_zram_hot_backoff()) {

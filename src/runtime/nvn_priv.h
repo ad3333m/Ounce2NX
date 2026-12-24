@@ -220,6 +220,7 @@ enum {
     ST_RESOLVE_DEPTH,
     ST_PROVOKING, /* mode: 0 first vertex, 1 last (NVN2) */
     ST_RENDER_COND, /* NVN mode (0 draw while equal, 1 while not), address low, high */
+    ST_COMPUTE_OVERLAP, /* mode (NVN2 nvnCommandBufferSetComputeOverlapMode) */
 };
 
 typedef struct {
@@ -968,13 +969,17 @@ typedef struct {
     bool main;        /* the queue with the pack's graphics scratch (nvn_dk.c) */
     uint32_t in_error; /* the deko3d queue was in its error state at a submit
                           (nvnQueueGetError reads it on a game thread) */
-    /* A diagnostic (nvn_dk.c compute_order): compute work was sent on this queue
-       since its last barrier that waits for it, and the bits of the game
-       barriers since that work. Service thread. */
+    /* nvn_dk.c compute_order (a diagnostic) and compute_wait
+       (gpu_compute_wait): compute work was sent on this queue since its last
+       barrier that waits for it, and the bits of the game barriers since
+       that work. Service thread. */
     bool cs_open;
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
+    /* The game's last nvnCommandBufferSetComputeOverlapMode value on this
+       queue (ST_COMPUTE_OVERLAP; 0 before any). Service thread. */
+    uint32_t cs_overlap;
     /* nvn_dk.c gpu_serialize: the list being made waits for an event (bit
        0), the last list sent did (bit 1). Another queue's later list may
        signal it, so the service thread does not wait for this queue. */

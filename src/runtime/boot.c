@@ -1726,6 +1726,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_tiled_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->tiled_cache_bad_line);
     }
+    if (gi->compute_wait_bad_line) {
+        FAIL("%s line %u: gpu_compute_wait must be off, on, alternate or draws",
+             O2N_GAME_INFO_NAME, gi->compute_wait_bad_line);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -2628,6 +2632,19 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME,
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "" : ", in turns (alternate)",
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "on" : "alternate");
+    }
+    o2n_nvn_set_compute_wait(gi->compute_wait);
+    if (gi->compute_wait != O2N_COMPUTE_WAIT_OFF) {
+        O2N_INFO("%s: %s after compute work no game barrier waited for wait for it%s "
+                 "(gpu_compute_wait %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS
+                     ? "draws, signals and fences"
+                     : "draws, dispatches, signals and fences",
+                 gi->compute_wait == O2N_COMPUTE_WAIT_ALTERNATE ? ", in turns (alternate)" : "",
+                 gi->compute_wait == O2N_COMPUTE_WAIT_ON      ? "on"
+                 : gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS ? "draws"
+                                                              : "alternate");
     }
     o2n_nvn_set_cached_pools(gi->cached_pools);
     o2n_nvn_set_uncached_pools(gi->uncached_pools);

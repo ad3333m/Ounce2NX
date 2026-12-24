@@ -166,6 +166,29 @@ old behaviour:
 caller_priority = current
 ```
 
+## Compute work no barrier waited for
+
+NVN asks a game for a barrier between a dispatch and the draw or dispatch
+that reads what it wrote. Some Switch 2 games leave it out and still look
+right on a Switch 2. deko3d lets that work overlap, so the later draw can
+run while the dispatch is still writing, and read what it has not written
+yet. Zelda: Ocarina of Time draws its final picture right after the
+dispatch that makes it, and without a wait the picture has stale or black
+screen blocks with a staircase edge. If a game's picture shows blocks like
+that, this line makes draws, event signals and fences wait for the compute
+work before them that no barrier of the game's waited for:
+
+```
+gpu_compute_wait = draws
+```
+
+`on` also makes dispatches wait for the dispatches before them. That can
+cost a lot: in Zelda it added about 80 waits a frame, and frames that had
+stayed under 100 ms of GPU time took about 110, so try `draws` first.
+`alternate` switches between `on` and `off` with every frame pacing summary
+in the log, which shows how many waits were added. Without the line, or
+with `off`, only the game's own barriers are sent, as before.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

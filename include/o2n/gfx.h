@@ -335,6 +335,9 @@ void o2n_nvn_set_clear_skip(uint32_t mode);
 
 /* gpu_tiled_cache (o2n/config.h, O2N_TILED_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_tiled_cache(uint32_t mode);
+/* gpu_compute_wait (o2n/config.h, O2N_COMPUTE_WAIT_*). Boot, before the
+   game. */
+void o2n_nvn_set_compute_wait(uint32_t mode);
 /* gpu_cached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */
 void o2n_nvn_set_cached_pools(uint32_t mode);
 /* gpu_uncached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */

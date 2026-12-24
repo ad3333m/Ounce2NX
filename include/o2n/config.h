@@ -350,6 +350,12 @@ enum {
     O2N_NVN_ASK_ALTERNATE = 3
 };
 enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
+enum {
+    O2N_COMPUTE_WAIT_OFF = 0,
+    O2N_COMPUTE_WAIT_ON = 1,
+    O2N_COMPUTE_WAIT_ALTERNATE = 2,
+    O2N_COMPUTE_WAIT_DRAWS = 3
+};
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
 enum { O2N_TARGET_BARRIER_ON = 0, O2N_TARGET_BARRIER_OFF = 1, O2N_TARGET_BARRIER_ALTERNATE = 2 };
 enum { O2N_SYNC_AHEAD_OFF = 0, O2N_SYNC_AHEAD_ON = 1, O2N_SYNC_AHEAD_ALTERNATE = 2 };
@@ -665,6 +671,23 @@ typedef struct {
        boot refuses. */
     uint32_t tiled_cache;
     uint32_t tiled_cache_bad_line;
+    /* gpu_compute_wait = off | on | alternate | draws (O2N_COMPUTE_WAIT_*):
+       whether a draw, dispatch, event signal or fence that follows compute
+       work on its queue, with no game barrier that waited for that work,
+       waits for it first (a primitives barrier, the texture and shader
+       caches invalidated). off, the default, sends only the game's
+       barriers, and deko3d lets those dispatches and draws overlap. On a
+       Switch 2 such a game looks right: Zelda: Ocarina of Time draws its
+       final picture right after the dispatch that writes it, with no
+       barrier, and here without the wait the picture has stale screen
+       blocks. draws waits only before draws, event signals and fences, and
+       dispatches still overlap (on added about 80 waits a frame between
+       Zelda's dispatches, and frames that had stayed under 100 ms of GPU
+       time took about 110). alternate switches with every frame pacing
+       summary, like gpu_barrier_l2. An invalid line sets
+       compute_wait_bad_line; the boot refuses. */
+    uint32_t compute_wait;
+    uint32_t compute_wait_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU
        (O2N_CACHED_POOLS_*). The Switch 2's nvnMemoryPoolFlushMappedRange

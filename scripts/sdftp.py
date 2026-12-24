@@ -947,6 +947,18 @@ def read_clear_skip(path):
     return v
 
 
+def read_compute_wait(path):
+    """The profile's 'gpu_compute_wait = off|on|alternate|draws' value, or None."""
+    lines = read_key_lines(path, "gpu_compute_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "alternate", "draws"):
+        die("%s: gpu_compute_wait must be off, on, alternate or draws" % at)
+    return v
+
+
 def read_tiled_cache(path):
     """The profile's 'gpu_tiled_cache = off|on|alternate' value, or None."""
     lines = read_key_lines(path, "gpu_tiled_cache")
@@ -2067,6 +2079,12 @@ def ini_text(profile, exefs=None):
         info += "# Whether the game's tiled cache actions reach the GPU (docs/profile.md).\n"
         info += "gpu_tiled_cache = %s\n" % tc
         print("game.ini: gpu_tiled_cache = %s" % tc)
+    cw = read_compute_wait(profile)
+    if cw:
+        info += ("# Whether draws and dispatches wait for compute work no barrier of the\n"
+                 "# game's waited for (docs/profile.md).\n")
+        info += "gpu_compute_wait = %s\n" % cw
+        print("game.ini: gpu_compute_wait = %s" % cw)
     cp = read_cached_pools(profile)
     if cp:
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"

@@ -1206,6 +1206,9 @@ static uint64_t ms_between(u64 a, u64 b)
     return armTicksToNs(b - a) / 1000000ull;
 }
 
+#define SCAN_POOR (8ull << 20)
+#define SCAN_REST_NS 2000000000ull
+
 static uint64_t pass(uint64_t want, bool background, bool light, bool failed, const char *who)
 {
     if (!g_ready || !g_o2n_commit.enabled || !want ||
@@ -1219,10 +1222,20 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, co
     mark(&g_mark_pass, "first pass starts");
     g_o2n_reclaim_step = "scanning";
     uint64_t got = 0;
-    if (background) {
-        prescan_low(want + want / 4);
+    /* RAM compression's probation asks for a pass every 250 ms, but a whole
+       heap scan that just found little finds little again (Mario Kart World:
+       1-2 MiB for 66 ms of CPU, four times a second): a background pass then
+       goes straight to the compression for SCAN_REST_NS. */
+    static u64 scan_poor_at; /* when a scan last found under SCAN_POOR; 0 = it found more */
+    if (background && scan_poor_at && armTicksToNs(p0 - scan_poor_at) < SCAN_REST_NS) {
+        g_nruns = 0;
     } else {
-        prescan(want + want / 4);
+        if (background) {
+            prescan_low(want + want / 4);
+        } else {
+            prescan(want + want / 4);
+        }
+        scan_poor_at = g_run_bytes < SCAN_POOR ? armGetSystemTick() : 0;
     }
     const u64 p_scan = armGetSystemTick();
     light = light && background;

@@ -1622,9 +1622,10 @@ typedef struct {
    it exchanges the data back and notes that as converted (32-byte pieces of
    the picture trade places). Mario Kart World converts 28000 textures by its
    title screen and 61000 in a session, and makes textures again over data
-   that stays loaded: 16384 slots lost them. 56 bytes a slot (3.5 MiB). Under
+   that stays loaded: 16384 slots lost them, and 65536 were 87% full after 11 minutes and lost
+   15. 56 bytes a slot (7 MiB). Under
    g_raw_lock. */
-#define RAW_INIT_MAX 65536u
+#define RAW_INIT_MAX 131072u
 #define RAW_INIT_WAYS 128u
 typedef struct {
     uint64_t cpu;        /* the storage's start; 0: a free slot */

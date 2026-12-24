@@ -20220,6 +20220,7 @@ static const char *const k_nc_names[NC_OPS] = {
     [NC_SHADER_SEEN] = "shader seen", [NC_SHADER_POOL] = "shader pool",
     [NC_CS_TEST] = "compute test",
     [NC_GPU_BENCH] = "GPU bench",     [NC_SYNC_FINI] = "sync finalize",
+    [NC_SYNC_SIGNAL] = "sync signal", [NC_VMAP] = "virtual map",
 };
 _Static_assert(NC_GPU_BENCH < NC_OPS, "service call counters");
 

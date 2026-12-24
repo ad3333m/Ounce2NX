@@ -1563,7 +1563,8 @@ static RawInit g_raw_init[RAW_INIT_MAX];
 static uint32_t g_raw_init_stamp;
 static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_flushed,
     g_raw_init_rewritten, g_raw_init_overlaps, g_raw_init_grown, g_raw_taken,
-    g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_again_rewritten,
+    g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_tiles_logged,
+    g_raw_init_again_rewritten,
     g_raw_init_lost, g_raw_init_old;
 /* A found entry this many notes old or older is counted (g_raw_init_old):
    a table of 16384 slots would most likely have lost it. */
@@ -1850,9 +1851,11 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
 
 /* A streamed ground tile's picture: square, 64 << n texels and a border of 2
    on each side (Mario Kart World: 68x68 and 260x260).
-   ponytail: told by its size. Its memory's flags do not do: the game makes
-   lighting and screen textures over CPU-cached memory too, and exchanging
-   what the GPU left there made everything far too bright (dbaef65). */
+   ponytail: told by its size. Its memory's flags do not do: the self-test's
+   own 16x16 reference textures lie in CPU-cached memory too. dbaef65
+   exchanged them, so the tests of virtual pools and image mappings failed,
+   both were turned off for the whole run, and shadow maps became white
+   placeholders: everything far too bright. */
 static bool raw_tile_size(int32_t w, int32_t h)
 {
     const int32_t in = w - 4;
@@ -1898,9 +1901,14 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         return;
     }
     uint64_t kn = n - skip;
-    /* A tile's heights may start with zeros: samples from all of it. */
-    if (!(pkg_watched(t) ? pkg_sig(s + skip, kn < PKG_SAMPLE ? kn : PKG_SAMPLE)
-                         : raw_sig(s + skip, kn))) {
+    /* A tile's heights may be zero wherever samples fall: all of it is looked
+       at, up to the first data. */
+    uint64_t look = pkg_watched(t) && kn > PKG_SAMPLE ? PKG_SAMPLE : kn;
+    bool data = false;
+    for (uint64_t i = 0; i < look && !data; i += PKG_SAMPLE) {
+        data = pkg_sig(s + skip + i, look - i) != 0;
+    }
+    if (!data) {
         return; /* empty: the game fills it later, a flush converts it */
     }
     uint64_t cpu = (uint64_t)(uintptr_t)s, room = p->size - (uint64_t)t->off;
@@ -1968,7 +1976,8 @@ static void raw_init(const NvnTex *t, uint64_t skip)
        RAW_LOG_MORE textures found converted before. */
     bool log = again ? g_raw_init_again <= RAW_LOG_MORE
                      : g_raw_init_done <= RAW_LOG_FIRST ||
-                           (n >= 0x80000 && ++g_raw_init_big_logged <= RAW_LOG_MORE);
+                           (n >= 0x80000 && ++g_raw_init_big_logged <= RAW_LOG_MORE) ||
+                           (!pkg_watched(t) && ++g_raw_init_tiles_logged <= RAW_LOG_MORE);
     o2n_spin_unlock(&g_raw_lock);
     if (log) {
         O2N_INFO("NVN: texture %u (format 0x%x, %dx%d, %d levels): Switch 2 tiled data in its "

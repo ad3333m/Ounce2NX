@@ -47,7 +47,7 @@
  		if (isRenderTarget)
  			m_tileMode |= TM::Is3D{type==DkImageType_3D};
  		m_layerStride = image->m_layerSize;
-@@ -476,6 +483,18 @@
+@@ -476,6 +483,29 @@
  		obj->m_alignment = 512;
  }
  
@@ -61,6 +61,17 @@
 +	obj->m_alignment = 0x10000;
 +	obj->m_layerSize = (obj->calcLevelOffset(obj->m_mipLevels) + 0xffff) & ~0xffffull;
 +	obj->m_storageSize = obj->m_hasLayers ? obj->m_layerSize * obj->m_dimensions[2] : obj->m_layerSize;
++}
++
++// Ounce2NX: a sparse image without layers ends with its last mip: the
++// padding of its size to 64 KiB holds no texels. True if there was some.
++extern "C" bool o2n_dk_sparse_trim(DkImageLayout* obj)
++{
++	if (!(obj->m_flags & O2N_DK_SPARSE) || obj->m_hasLayers) return false;
++	uint64_t size = (obj->calcLevelOffset(obj->m_mipLevels) + 0x1ff) & ~0x1ffull;
++	if (size >= obj->m_storageSize) return false;
++	obj->m_storageSize = size;
++	return true;
 +}
 +
  uint64_t dkImageLayoutGetSize(DkImageLayout const* obj)

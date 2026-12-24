@@ -12,6 +12,8 @@
 extern "C" {
 #endif
 void o2n_dk_sparse_layout(DkImageLayout *layout, uint32_t tile_width, uint32_t tiled_levels);
+/* Drops the padding of a layerless sparse image's size; false if it has none. */
+bool o2n_dk_sparse_trim(DkImageLayout *layout);
 #ifdef __cplusplus
 }
 #endif

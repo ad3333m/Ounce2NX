@@ -655,7 +655,11 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
             i++;
             continue;
         }
-        bool was_reused = o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size);
+        /* Once the game has made any pool over what it left, every run may be
+           one it comes back to: its first return would read zero too (Mario
+           Kart World's menu pictures, ASTC, drawn solid magenta). */
+        bool was_reused =
+            o2n_nvn_kept_hit() || o2n_gb_kept_reused(k, &g_o2n_gb, e.addr, e.size);
         if (was_reused && !reused) {
             g_stat.kept_reused_left++;
             i++;

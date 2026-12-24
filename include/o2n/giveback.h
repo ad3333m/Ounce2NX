@@ -233,6 +233,7 @@ bool o2n_nvn_kept_trylock(void);
 void o2n_nvn_kept_unlock(void);
 /* A reclaim gave back n bytes of it (counted for the status line). */
 void o2n_nvn_kept_given(uint64_t n);
+bool o2n_nvn_kept_hit(void);
 
 /* The runtime's give-back over the alias region (src/runtime/nvn_dk.c): the
    SVC gate tells it of the game's own successful MapPhysicalMemory and

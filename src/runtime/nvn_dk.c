@@ -3364,6 +3364,12 @@ void o2n_nvn_kept_unlock(void)
     o2n_spin_unlock(&g_keep_lock);
 }
 
+/* Whether the game ever made a pool over data a finalized pool left. */
+bool o2n_nvn_kept_hit(void)
+{
+    return __atomic_load_n(&g_keep_hits, __ATOMIC_RELAXED) != 0;
+}
+
 void o2n_nvn_kept_given(uint64_t n)
 {
     __atomic_add_fetch(&g_keep_given, n, __ATOMIC_RELAXED);
@@ -16325,6 +16331,19 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         sr.z += view_slice(&r->src);
         dr.z += view_slice(&r->dst);
         copy_pages(&r->dst, &dv, dr);
+        /* Diagnostic: the pieces of the big one-layer sparse sheets (Mario
+           Kart World's ground heights), one line for each copy. */
+        const NvnTexHost *gd = nvn_tex_host(r->dst.tex), *gs = nvn_tex_host(r->src.tex);
+        static uint32_t ground;
+        if (gd && gs && gd->tiles.width && gd->layers <= 1 && gd->width >= 4096 &&
+            ground < 3000) {
+            ground++;
+            O2N_INFO("NVN: ground copy %u: tex %u (0x%lx, format 0x%x) level %u %u,%u -> tex %u "
+                     "(pool %u) level %u %u,%u %ux%u",
+                     ground, r->src.tex, (unsigned long)gs->gpu, gs->format, sv.mipLevelOffset,
+                     sr.x, sr.y, r->dst.tex, gd->pool, dv.mipLevelOffset, dr.x, dr.y, dr.width,
+                     dr.height);
+        }
         uint32_t sbw, sbh, dbw, dbh;
         copy_block(&r->src, &sbw, &sbh);
         copy_block(&r->dst, &dbw, &dbh);

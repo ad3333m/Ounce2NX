@@ -974,7 +974,10 @@ static void log_header(const O2nConfig *cfg, const char *game)
              (unsigned long)o2n_heap_base());
     log_memory("at start");
     log_limits("at start");
-    raise_limits();
+    /* Not raise_limits(): the installed Mario Kart title's npdm predates 0.1.7
+       and does not permit svc 0x37 and 0x7E, and a call would end the process.
+       Put it back once the title is installed again with this npdm. */
+    (void)raise_limits;
 }
 
 /* Run watchdog, from the game thread's start. Log lines reach the card only
@@ -1998,9 +2001,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "most %u lines)",
              O2N_GAME_INFO_NAME, gi->frame_generation_ui_draw_bad_line, O2N_FG_UI_DRAWS);
     }
-    if (gi->frame_generation_ui && !gi->frame_generation_ui_shader_count) {
-        FAIL("%s: frame_generation_ui is on, but no frame_generation_ui_shader line says which "
-             "pass finishes the scene",
+    if (gi->frame_generation_ui && !gi->frame_generation_ui_shader_count &&
+        !gi->frame_generation_ui_draw_count) {
+        FAIL("%s: frame_generation_ui is on, but no frame_generation_ui_shader or "
+             "frame_generation_ui_draw line says which pass finishes the scene",
              O2N_GAME_INFO_NAME);
     }
     if (gi->fourth_core_bad_line) {
@@ -3170,11 +3174,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
     }
     if (gi->frame_generation_ui) {
+        o2n_nvn_set_frame_generation_ui_draws(gi->frame_generation_ui_draw,
+                                              gi->frame_generation_ui_draw_count);
         o2n_nvn_set_frame_generation_ui(fg_on, gi->frame_generation_ui == 2u,
                                         gi->frame_generation_ui_shader,
                                         gi->frame_generation_ui_shader_count);
-        o2n_nvn_set_frame_generation_ui_draws(gi->frame_generation_ui_draw,
-                                              gi->frame_generation_ui_draw_count);
         if (fg_on && gi->frame_generation_ui_draw_count) {
             O2N_INFO_LONG("%s: frame_generation_ui: the picture is copied just after a draw "
                           "of %u pixel shader(s) (frame_generation_ui_draw) on a target the "

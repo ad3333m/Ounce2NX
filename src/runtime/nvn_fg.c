@@ -368,7 +368,8 @@ void o2n_nvn_set_frame_generation_ui(bool on, bool alternate, const uint64_t *ke
     if (g_ui.nkeys) {
         memcpy(g_ui.keys, keys, g_ui.nkeys * sizeof(g_ui.keys[0]));
     }
-    g_ui.set = on && g_ui.nkeys && g_fg.mode != O2N_FG_OFF;
+    /* The draws are set before (boot.c): either kind can take the copy. */
+    g_ui.set = on && (g_ui.nkeys || g_ui.ndkeys) && g_fg.mode != O2N_FG_OFF;
     g_ui.alt = g_ui.set && alternate;
     g_ui.on = g_ui.set;
 }
@@ -1340,13 +1341,17 @@ void o2n_fg_ui_clean(DkCmdBuf cb, const NvnTexHost *t, bool draw)
            copy already, only of the same picture with nothing else drawn
            onto it since (o2n_fg_ui_over): a full-screen layer the game puts
            over its scene before the UI joins the scene, while a copy after
-           any other draw could hold UI. */
+           any other draw could hold UI. With no frame_generation_ui_shader
+           (a game whose scene ends in a draw) the first such draw at the
+           generator's size makes the copies. */
         const O2nNvnFormat *df = t && t->ok && !t->buffer && t->target == NVN_TARGET_2D &&
                                          t->samples <= 1u && !t->cut
                                      ? o2n_nvn_format(t->format)
                                      : NULL;
-        if (!g_ui.hfmt || !df || df->image != g_ui.hfmt || t->width != g_ui.hw ||
-            t->height != g_ui.hh || (g_ui.fresh && (t != g_ui.src || g_ui.over))) {
+        const bool first = !g_ui.hfmt && !g_ui.nkeys;
+        if (!df || (!g_ui.hfmt && !first) || (!first && df->image != g_ui.hfmt) ||
+            t->width != (first ? g_fg.w : g_ui.hw) || t->height != (first ? g_fg.h : g_ui.hh) ||
+            (g_ui.fresh && (t != g_ui.src || g_ui.over))) {
             return;
         }
     }

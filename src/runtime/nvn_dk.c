@@ -10173,8 +10173,9 @@ static void copy_pages(const RecTarget *t, const DkImageView *v, DkImageRect r)
              row++) {
             (void)o2n_nvn_vpool_ensure_pages(h->pool, (uint64_t)h->poff + l * lsize + off, size);
             static uint32_t logged;
-            if (logged < 12) {
-                logged++;
+            const bool sheet = h->width >= 8192 && v->mipLevelOffset < (uint32_t)h->tiles.levels;
+            if (logged < (sheet ? 6000u : 12u)) {
+                logged += sheet || logged < 12;
                 O2N_INFO("NVN: a copy into sparse texture %u (level %u, layer %u, %u,%u %ux%u): "
                          "pages 0x%lx + 0x%lx of virtual pool %u have memory now",
                          t->tex, v->mipLevelOffset, l, r.x, r.y, r.width, r.height,
@@ -24357,11 +24358,12 @@ void o2n_nvn_mem_status(bool final)
         const NvnPoolHost *h = &g_nvn.pools[s - 1];
         if (h->used && (h->flags & NVN_POOL_VIRTUAL) && (h->vwin[0] | h->vwin[1])) {
             O2N_INFO("memory: virtual pool %u (%lu MiB): %u of its first 128 windows of 2 MiB "
-                     "used (%016lx %016lx), at most %lu KiB asked for at once",
+                     "used (%016lx %016lx), at most %lu KiB asked for at once; %u mapped runs "
+                     "wait for a first copy (read zero)",
                      s, MIB(h->size),
                      (unsigned)(__builtin_popcountll(h->vwin[0]) + __builtin_popcountll(h->vwin[1])),
                      (unsigned long)h->vwin[0], (unsigned long)h->vwin[1],
-                     (unsigned long)(h->vbig >> 10));
+                     (unsigned long)(h->vbig >> 10), __atomic_load_n(&h->vpend, __ATOMIC_RELAXED));
         }
     }
     for (uint32_t i = 0; i < ntop; i++) {

@@ -575,10 +575,10 @@ static void cut(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, uint64_t lo
 static void note_request(uint32_t vslot, const NvnVmapReq *q)
 {
     uint64_t k = ++g_requests;
-    /* Diagnostic: every request of the ground sheets' pools (85 and 341 MiB). */
+    /* Diagnostic: every request of the ground sheets' pools (over 1 GiB). */
     static uint32_t ground;
     const uint64_t mib = g_nvn.pools[vslot - 1].size >> 20;
-    const bool sheet = mib >= 80 && mib <= 400 && ground < 3000;
+    const bool sheet = mib >= 1024 && ground < 6000;
     ground += sheet;
     if (!sheet && k > 16 && (k & (k - 1))) {
         return;

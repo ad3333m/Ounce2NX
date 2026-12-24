@@ -10614,9 +10614,9 @@ static void cap_format(char *d, size_t dsz, uint32_t op, const void *pl, uint32_
     }
     case OP_DRAW_IDX: {
         const RecDrawIdx *r = pl;
-        o2n_snprintf(d, dsz, "prim %u type %u count %u instances %u base vertex %d ib 0x%lx",
+        o2n_snprintf(d, dsz, "prim %u type %u count %u instances %u base vertex %d ib 0x%lx base instance %u",
                      r->prim, r->type, r->count, r->instances, r->base_vertex,
-                     (unsigned long)r->ib);
+                     (unsigned long)r->ib, r->base_instance);
         break;
     }
     default:
@@ -10877,7 +10877,7 @@ void o2n_nvn_rx_first_image(void)
 #define DD_IDX_MAX (64u << 10)
 
 enum { DD_TAG_REC = 1, DD_TAG_MEM = 2, DD_TAG_PRESENT = 3, DD_TAG_TEX = 4 };
-#define DD_TEX_MAX 512u
+#define DD_TEX_MAX 1024u
 #define DD_TEX_BYTES (8u << 20)
 #define DD_TEX_TOTAL (48ull << 20) /* all of a dump's texels: the card write stalls the game */
 #define DD_TEX_SMALL (1u << 20)    /* read back before the bigger ones */
@@ -10910,6 +10910,7 @@ typedef struct {
     uint32_t slot, w, h, fmt;
     uint64_t gpu;
     uint64_t last; /* g_dd.tex_seq at its last use */
+    bool vtx; /* some draw read it in its vertex stage */
 } DdTex;
 
 /* While a triggered dump waits: the last DD_RING writes and program binds
@@ -11055,7 +11056,7 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
 
 /* A texture a dumped draw read or drew into, for the read-back at the end:
    the list keeps the DD_TEX_MAX used last. */
-static void dd_tex_add(uint32_t slot)
+static void dd_tex_add(uint32_t slot, bool vtx)
 {
     const NvnTexHost *h = slot ? nvn_tex_host(slot) : NULL;
     if (!h || !h->ok || h->buffer) {
@@ -11067,13 +11068,14 @@ static void dd_tex_add(uint32_t slot)
         DdTex *t = &g_dd.tex[i];
         if (t->slot == slot && t->w == h->width && t->h == h->height && t->fmt == h->format) {
             t->last = seq;
+            t->vtx |= vtx;
             return;
         }
         if (t->last < g_dd.tex[oldest].last) {
             oldest = i;
         }
     }
-    DdTex e = {slot, h->width, h->height, h->format, h->gpu, seq};
+    DdTex e = {slot, h->width, h->height, h->format, h->gpu, seq, vtx};
     if (g_dd.ntex < DD_TEX_MAX) {
         g_dd.tex[g_dd.ntex++] = e;
     } else {
@@ -11092,17 +11094,20 @@ static void dd_texels(void)
             dkQueueWaitIdle(g_nvn.queues[i].q); /* the dumped frames' work is done */
         }
     }
-    /* The small ones first (an effect's noise or mask texture: a few big
+    /* The vertex stage's first, then the small ones (an effect's noise or mask texture: a few big
        frame targets could use the DD_TEX_TOTAL bytes up before them), then
        the one used last first: the bytes run out on the textures used
        first. */
     static uint16_t order[DD_TEX_MAX];
-    static bool big[DD_TEX_MAX];
+    static uint8_t big[DD_TEX_MAX]; /* 0 vertex stage, 1 small, 2 big */
     for (uint32_t i = 0; i < g_dd.ntex; i++) {
         const DdTex *t = &g_dd.tex[i];
         const O2nNvnFormat *f = o2n_nvn_format(t->fmt);
         uint32_t bw = 1, bh = 1, bpb = f ? o2n_dk_format_block(f->image, &bw, &bh) : 0;
-        big[i] = (uint64_t)((t->w + bw - 1) / bw) * bpb * ((t->h + bh - 1) / bh) > DD_TEX_SMALL;
+        big[i] = (uint64_t)((t->w + bw - 1) / bw) * bpb * ((t->h + bh - 1) / bh) > DD_TEX_SMALL
+                     ? 2
+                 : t->vtx ? 0
+                          : 1;
         uint32_t j = i;
         for (; j && (big[order[j - 1]] > big[i] ||
                      (big[order[j - 1]] == big[i] && g_dd.tex[order[j - 1]].last < t->last));
@@ -11698,24 +11703,29 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
             }
         }
     }
-    /* What it reads in its fragment stage and draws into: read back at the end. */
-    const NvnProgHost *fp = nvn_prog_host(q->rs.gprog[DkStage_Fragment]);
-    for (uint32_t i = 0; fp && fp->state == 1 && i < fp->n; i++) {
-        const NvnShader *sh = fp->sh[i];
-        for (uint32_t k = 0; sh && sh->dk_stage == DkStage_Fragment && k < sh->ntex; k++) {
-            uint32_t sl = sh->tex[k].slot;
-            uint64_t hd = q->rs.tex[NVN_STAGE_FRAGMENT][sl & 31];
-            const NvnRegEntry *e = (sl & O2N_PACK_TEX_FROM_IMAGE) || !hd
-                                       ? NULL
-                                       : nvn_reg_find(false, (uint32_t)(hd & 0xFFFFFu));
-            if (e) {
-                dd_tex_add(e->slot);
+    /* What it reads in its vertex stage (the ground's height pictures) and its
+       fragment stage, and draws into: read back at the end. */
+    for (uint32_t v = 0; v < 2; v++) {
+        const bool vtx = v == 0;
+        const uint32_t st = vtx ? DkStage_Vertex : DkStage_Fragment;
+        const NvnProgHost *fp = nvn_prog_host(q->rs.gprog[st]);
+        for (uint32_t i = 0; fp && fp->state == 1 && i < fp->n; i++) {
+            const NvnShader *sh = fp->sh[i];
+            for (uint32_t k = 0; sh && sh->dk_stage == st && k < sh->ntex; k++) {
+                uint32_t sl = sh->tex[k].slot;
+                uint64_t hd = q->rs.tex[vtx ? NVN_STAGE_VERTEX : NVN_STAGE_FRAGMENT][sl & 31];
+                const NvnRegEntry *e = (sl & O2N_PACK_TEX_FROM_IMAGE) || !hd
+                                           ? NULL
+                                           : nvn_reg_find(false, (uint32_t)(hd & 0xFFFFFu));
+                if (e) {
+                    dd_tex_add(e->slot, vtx);
+                }
             }
         }
     }
     if (q->rs.have_rt) {
         for (uint32_t i = 0; i < q->rs.last_rt.ncolor; i++) {
-            dd_tex_add(q->rs.last_rt.color[i].tex);
+            dd_tex_add(q->rs.last_rt.color[i].tex, false);
         }
     }
     g_dd.draws++;

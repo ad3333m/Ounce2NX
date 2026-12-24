@@ -1704,6 +1704,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_async_submit must be on or off", O2N_GAME_INFO_NAME,
              gi->async_submit_bad_line);
     }
+    if (gi->draw_count_bad_line) {
+        FAIL("%s line %u: gpu_draw_count must be on or off", O2N_GAME_INFO_NAME,
+             gi->draw_count_bad_line);
+    }
     if (gi->frame_ahead_bad_line) {
         FAIL("%s line %u: gpu_frame_ahead must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->frame_ahead_bad_line);
@@ -2572,6 +2576,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "the game's memory callback%s (nvn_command_ask %s)",
                  O2N_GAME_INFO_NAME, g_o2n_nvn_cmd_spill_alt ? ", in turns" : "",
                  g_o2n_nvn_cmd_spill_alt ? "alternate" : "spill");
+    }
+    o2n_nvn_set_draw_count(!gi->draw_count_off);
+    if (gi->draw_count_off) {
+        O2N_INFO("%s: the draw count of a MultiDraw*IndirectCount is always read on the CPU "
+                 "(gpu_draw_count off)",
+                 O2N_GAME_INFO_NAME);
     }
     o2n_nvn_set_async_submit(!gi->async_submit_off);
     if (gi->async_submit_off) {

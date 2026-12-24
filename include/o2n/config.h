@@ -616,6 +616,13 @@ typedef struct {
        async_submit_bad_line; the boot refuses. */
     uint32_t async_submit_off;
     uint32_t async_submit_bad_line;
+    /* gpu_draw_count = on | off: whether the GPU reads the draw count of an
+       indexed MultiDraw*IndirectCount (on, the default, 0; the draws it
+       cannot do so take the other way), or the queue is waited for and the
+       CPU reads it (off, 1). An invalid line sets draw_count_bad_line; the
+       boot refuses. */
+    uint32_t draw_count_off;
+    uint32_t draw_count_bad_line;
     /* gpu_sync_ahead = off | on | alternate: whether a sync wait the present
        gate's thread makes in a frame that is not shown, for a fence a shown
        frame queued, is answered once the service thread has run that

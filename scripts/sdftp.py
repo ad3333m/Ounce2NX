@@ -1057,6 +1057,7 @@ def read_marks(path):
 # the last line's value, one of these.
 CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "own")),
                ("gpu_async_submit", ("on", "off")),
+               ("gpu_draw_count", ("on", "off")),
                ("gpu_l2_wait", ("off", "barriers", "lists")),
                ("gpu_list_split", ("on", "off")),
                ("gpu_kick_split", ("on", "off")),

@@ -311,6 +311,10 @@ void o2n_nvn_set_bind_cache(uint32_t mode);
 void o2n_nvn_set_gs_fold(uint32_t mode);
 
 
+/* gpu_draw_count (o2n/config.h): the GPU reads draw counts, or the CPU.
+   Boot, before the game. */
+void o2n_nvn_set_draw_count(bool gpu);
+
 /* gpu_async_submit (o2n/config.h): queued queue work on or off. Boot, before
    the game, with the service thread up. */
 void o2n_nvn_set_async_submit(bool on);

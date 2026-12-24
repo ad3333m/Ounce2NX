@@ -141,6 +141,14 @@ render condition is, because that file is already built into the runtime;
 neither has to do with zcull. `make` applies the patch again and rebuilds
 `o2n_dk_zcull.o` whenever the patch changes.
 
+## A draw count the GPU reads
+
+`o2nCmdBufDrawIndexedCount`, in `o2n-deko3d-zcull.patch` too, sends a command
+block (`include/o2n/drawcount.h`, with our own GPU macro) and then the count
+word and the draw records as command list entries of their own, as 0.5.0 does
+for an indirect draw's arguments. The runtime uses it for indexed
+`MultiDraw*IndirectCount` (`gpu_draw_count`).
+
 ## Sparse image layout
 
 Ported from kbdfh98uv/Ounce2NX-MKW (MIT, commit `21460eb`). The runtime

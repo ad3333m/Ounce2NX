@@ -7,7 +7,7 @@
  
  using namespace dk::detail;
  using namespace maxwell;
-@@ -24,4 +25,51 @@
+@@ -24,4 +25,66 @@
  	out.layerSize = (out.width * out.height + zcullInfo.pixel_squares_by_aliquots - 1) / zcullInfo.pixel_squares_by_aliquots;
  	out.imageSize = out.layerSize * out.depth;
  	out.totalSize = zcullInfo.region_header_size + out.imageSize * zcullInfo.region_byte_multiplier + zcullInfo.subregion_header_size;
@@ -58,4 +58,19 @@
 +	CmdBufWriter w{obj};
 +	w.reserve(2);
 +	w << MakeIncreasingCmd(Subchannel3D, uint16_t(method), value);
++}
++
++// Ounce2NX: an indexed draw whose draw count the GPU reads (block:
++// include/o2n/drawcount.h). The count word and the records go in as command
++// list entries of their own, as dkCmdBufDrawIndexedIndirect's arguments do;
++// NoPrefetch keeps the GPU from reading them before it is done with block.
++extern "C" void o2nCmdBufDrawIndexedCount(DkCmdBuf obj, const uint32_t* block, uint32_t words,
++	DkGpuAddr count, DkGpuAddr records, uint32_t recordWords)
++{
++	CmdBufWriter w{obj};
++	w.reserve(words);
++	w.addRawData(block, words*4);
++	w.split(CtrlCmdGpfifoEntry::NoPrefetch);
++	w.addRaw(count, 1, CtrlCmdGpfifoEntry::AutoKick);
++	w.addRaw(records, recordWords, CtrlCmdGpfifoEntry::AutoKick);
  }

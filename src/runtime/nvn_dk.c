@@ -44,6 +44,7 @@
 #include "o2n/blockkeep.h"
 #include "o2n/bisect.h"
 #include "o2n/dither.h"
+#include "o2n/drawcount.h"
 #include "o2n/gfx.h"
 #include "o2n/loader.h"
 #include "o2n/ipc.h"
@@ -13685,11 +13686,67 @@ static uint32_t multi_draw_args(uint64_t *base, uint32_t n, uint32_t stride, uin
     return fit < n ? (uint32_t)fit : n;
 }
 
+/* gpu_draw_count (o2n/config.h): the GPU reads the draw count. */
+static bool g_draw_count_gpu = true;
+/* third_party/deko3d (o2n-deko3d-zcull.patch). */
+void o2nCmdBufDrawIndexedCount(DkCmdBuf obj, const uint32_t *block, uint32_t words,
+                               DkGpuAddr count, DkGpuAddr records, uint32_t record_words);
+
+void o2n_nvn_set_draw_count(bool gpu)
+{
+    g_draw_count_gpu = gpu;
+}
+
+/* nvnCommandBufferMultiDrawElementsIndirectCount with the count and the
+   records read by the GPU as it gets to the draw (o2n/drawcount.h), so
+   nothing waits here. False: the CPU path draws it.
+   Order: the full barrier (SetReference) holds the queue's command
+   processor until its earlier work is done, and only then are the two
+   buffers read (as an indirect draw's arguments). Another queue's compute
+   work comes first by the game's own event wait, a GPU semaphore ahead of
+   the draw in this list (event_op), and that queue may write the buffers
+   again only after the event the game signals behind the draw. The bank 0
+   base instance is not set, as on the CPU path and for every indirect draw. */
+static bool draw_count_gpu(NvnQueueHost *q, const RecMultiDraw *r)
+{
+    const uint32_t n = r->max;
+    DkMemBlock mb;
+    uint32_t off;
+    uint64_t base = r->indirect;
+    if (r->type == ~0u || (r->stride && r->stride != 20) || !n || n > O2N_DRAW_COUNT_MAX ||
+        ((r->count | base) & 3) || !gpu_block(r->count, 4, &mb, &off) ||
+        multi_draw_args(&base, n, 20, 20) != n || !gpu_block(base, n * 20ull, &mb, &off)) {
+        ONCE("NVN: MultiDraw*IndirectCount: a draw the GPU cannot count (index type %d, stride "
+             "%u, at most %u draws, count at 0x%lx, arguments at 0x%lx)",
+             (int)r->type, r->stride, n, (unsigned long)r->count, (unsigned long)r->indirect);
+        return false;
+    }
+    if (!draw_ready(q, r->prim)) {
+        return true; /* the CPU path draws nothing then either */
+    }
+    if (q->rs.fold_n) {
+        return false; /* once per viewport: the CPU path */
+    }
+    ONCE("NVN: MultiDraw*IndirectCount: the GPU reads the draw count (at most %u draws; "
+         "gpu_draw_count on)",
+         n);
+    mk_indirect(q, base);
+    dkCmdBufBindIdxBuffer(q->cb, (DkIdxFormat)r->type, r->ib);
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    uint32_t w[O2N_DRAW_COUNT_BLOCK_WORDS];
+    o2n_draw_count_block(w, r->prim, n);
+    o2nCmdBufDrawIndexedCount(q->cb, w, O2N_DRAW_COUNT_BLOCK_WORDS, r->count, base, n * 5);
+    return true;
+}
+
 /* nvnCommandBufferMultiDraw*IndirectCount: deko3d draws a known number of
    indirect draws only, so the count is read on the CPU: the commands so far
    are submitted and waited for. A stall; logged once. */
 static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
 {
+    if (g_draw_count_gpu && draw_count_gpu(q, r)) {
+        return;
+    }
     ONCE("NVN: MultiDraw*IndirectCount: the draw count is read on the CPU (the queue waits for "
          "the GPU each time)");
     ring_submit(q);

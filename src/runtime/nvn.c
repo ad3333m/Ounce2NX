@@ -152,6 +152,25 @@ bool o2n_nvn_layout(const NvnTex *t, DkImageLayout *out)
     return layout_make(t, 0, out);
 }
 
+/* A sparse texture's size is padded to whole 64 KiB tiles. A game sizes the
+   pool of one it only fills and reads (not in a virtual pool) by its data:
+   Mario Kart World's pieces of the ground's height maps, 0x156000 bytes for a
+   padded 0x160000. Without an image they read white, the greatest height;
+   not converted from the Switch 2 tiling, their heights are scrambled. Only
+   the empty padding lies past such a pool: *l loses it. */
+bool o2n_nvn_layout_fit(const NvnTex *t, uint32_t pool_flags, uint64_t pool_size, DkImageLayout *l)
+{
+    if (!(t->flags & NVN_TEX_SPARSE) || (pool_flags & NVN_POOL_VIRTUAL) || t->off < 0 ||
+        (uint64_t)t->off + dkImageLayoutGetSize(l) <= pool_size || !o2n_dk_sparse_trim(l)) {
+        return false;
+    }
+    ONCE("NVN: a sparse texture (%dx%d, format 0x%x, flags 0x%x, layout %d) fits its pool of "
+              "0x%lx bytes without its last tile's padding (0x%lx bytes)",
+              t->width, t->height, t->format, t->flags, t->has_layout ? 1 : 0,
+              (unsigned long)pool_size, (unsigned long)dkImageLayoutGetSize(l));
+    return true;
+}
+
 bool o2n_nvn_layout_cut(const NvnTex *t, DkImageLayout *out)
 {
     return layout_make(t, t->cut, out);
@@ -2558,9 +2577,16 @@ static uint32_t nocpu_convert(const NvnTex *t, uint64_t skip, uint64_t size)
     uint32_t bw = 1, bh = 1;
     o2n_nvn_block_size(t->format, &bw, &bh);
     size &= ~127ull;
+    /* A packaged sparse texture in an ordinary pool holds data, whatever its
+       COMPRESSIBLE flag says (it may only match the texture it is copied to). */
+    uint32_t tflags = t->flags;
+    if ((tflags & NVN_TEX_SPARSE) && t->has_layout &&
+        !(p->flags & (NVN_POOL_COMPRESSIBLE | NVN_POOL_PHYSICAL))) {
+        tflags &= ~NVN_TEX_COMPRESSIBLE;
+    }
     if (!h || !p->mem || !(p->flags & NVN_POOL_CPU_NO_ACCESS) || (p->flags & NVN_POOL_VIRTUAL) ||
         t->target == NVN_TARGET_BUFFER || (!t->has_layout && bw == 1 && bh == 1) ||
-        (t->flags & (NVN_TEX_LINEAR | NVN_TEX_LINEAR_RENDER_TARGET | NVN_TEX_COMPRESSIBLE |
+        (tflags & (NVN_TEX_LINEAR | NVN_TEX_LINEAR_RENDER_TARGET | NVN_TEX_COMPRESSIBLE |
                      NVN_TEX_DISPLAY)) ||
         t->off < 0 || (t->off & 127) || size < 128 || (uint64_t)t->off > p->size ||
         size > p->size - (uint64_t)t->off || skip >= size) {
@@ -4177,6 +4203,7 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     if (nocpu || (live && large)) {
         DkImageLayout l;
         if (o2n_nvn_layout(&rec, &l)) {
+            (void)o2n_nvn_layout_fit(&rec, rec.pool->flags, rec.pool->size, &l);
             rec.cut = (uint8_t)tex_cut(&rec, &l, &skip);
             if (nocpu) {
                 pend = nocpu_convert(&rec, skip, dkImageLayoutGetSize(&l));

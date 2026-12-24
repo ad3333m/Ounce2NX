@@ -44,7 +44,6 @@
 #include "o2n/blockkeep.h"
 #include "o2n/bisect.h"
 #include "o2n/dither.h"
-#include "o2n/deko_sparse.h"
 #include "o2n/drawcount.h"
 #include "o2n/gfx.h"
 #include "o2n/loader.h"
@@ -6023,17 +6022,8 @@ static uint32_t tex_init(NvnCall *c)
         return 0;
     }
     uint32_t align = dkImageLayoutGetAlignment(&l);
-    /* A sparse texture's size is padded to whole 64 KiB tiles. A game sizes
-       the pool of one it only fills and reads (not in a virtual pool) by its
-       data: Mario Kart World's pieces of the ground's height maps, 0x156000
-       bytes for a padded 0x160000. Without an image they read white, the
-       greatest height. Only the empty padding lies past such a pool. */
-    if ((t->flags & NVN_TEX_SPARSE) && !(ph->flags & NVN_POOL_VIRTUAL) && !t->cut && t->off >= 0 &&
-        (uint64_t)t->off + c->a[1] > ph->size && o2n_dk_sparse_trim(&l)) {
+    if (!t->cut && o2n_nvn_layout_fit(t, ph->flags, ph->size, &l)) {
         c->a[1] = isize = dkImageLayoutGetSize(&l);
-        ONCE("NVN: a sparse texture (%dx%d, format 0x%x) fits its pool of 0x%lx bytes without "
-             "its last tile's padding (0x%lx bytes)",
-             t->width, t->height, t->format, (unsigned long)ph->size, (unsigned long)isize);
     }
     if (t->off < 0 || (uint64_t)t->off + c->a[1] > ph->size) {
         ONCE("NVN: texture at pool offset 0x%lx (size 0x%lx) does not fit its pool of 0x%lx "

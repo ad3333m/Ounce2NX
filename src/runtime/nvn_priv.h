@@ -1480,6 +1480,8 @@ bool o2n_nvn_layout(const NvnTex *t, DkImageLayout *out);
 /* The image of a texture with levels left out (NvnTex cut): its chain from
    level cut on, laid out as those levels lie in the whole chain. */
 bool o2n_nvn_layout_cut(const NvnTex *t, DkImageLayout *out);
+bool o2n_nvn_layout_fit(const NvnTex *t, uint32_t pool_flags, uint64_t pool_size,
+                        DkImageLayout *l);
 /* The Texture size setting (o2n_nvn_set_texture_size): 0 for full detail. */
 uint32_t o2n_nvn_texture_size(void);
 /* The boot self-test of textures with levels left out (nvn_selftest.c

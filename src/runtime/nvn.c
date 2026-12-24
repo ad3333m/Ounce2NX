@@ -1645,6 +1645,8 @@ static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_
    nothing had converted; candidates that ended with their pool; ground tiles'
    pictures with no data at their init, and ones found changed later. */
 static uint64_t g_raw_taken_idle, g_raw_pool_gone, g_raw_tile_empty, g_raw_tile_late;
+/* Tiles in the X1's order already at their init. */
+static uint64_t g_raw_tile_right;
 /* A found entry this many notes old or older is counted (g_raw_init_old):
    a table of 16384 slots would most likely have lost it. */
 #define RAW_INIT_OLD 16384u
@@ -1967,6 +1969,30 @@ static bool raw_at_init(const NvnTex *t)
            !(t->flags & (NVN_TEX_VIDEO_DECODE | NVN_TEX_SPARSE));
 }
 
+/* The order a ground tile's picture is in, by its contents: 1 the Switch 2's,
+   -1 the X1's, 0 cannot tell (flat). In the X1's order the row under a 32-byte
+   chunk's second row is 64 bytes on, in the Switch 2's 32 bytes on; the one
+   that differs less from it is the picture's next row.
+   ponytail: a guess from the picture. In a capture of 83 pictures the other
+   order differed 1.04 to 100 times as much for the 81 right ones, and 0.27
+   and 0.66 times for the two wrong ones; between 5/6 and 6/5: cannot tell. */
+static int raw_tile_order(const uint8_t *s, uint64_t n)
+{
+    uint64_t x1 = 0, s2 = 0;
+    for (uint64_t i = 0; i + 128 <= n; i += 128) {
+        for (uint32_t k = 0; k < 16; k++) {
+            uint8_t v = s[i + 16 + k];
+            uint8_t a = (uint8_t)(v - s[i + 64 + k]), b = (uint8_t)(v - s[i + 32 + k]);
+            x1 += a < 128 ? a : 256u - a;
+            s2 += b < 128 ? b : 256u - b;
+        }
+    }
+    if (x1 + s2 < 2048) {
+        return 0;
+    }
+    return s2 * 6 < x1 * 5 ? 1 : x1 * 6 < s2 * 5 ? -1 : 0;
+}
+
 /* Counts ground tiles' pictures written again after their init, which
    nothing converts (no flush): the last RAW_TILE_LAST of them, each looked at
    as its place in the ring is taken. Lock held. */
@@ -2060,7 +2086,13 @@ static void raw_init(const NvnTex *t, uint64_t skip)
     if (again) {
         g_raw_init_again++;
     } else {
-        swapped = raw_swap(s + from, n - from);
+        /* A tile's data in the X1's order already (converted before, then
+           copied here by the game, or its table entry lost): left. */
+        if (!pkg_watched(t) && raw_tile_order(s + from, n - from) < 0) {
+            g_raw_tile_right++;
+        } else {
+            swapped = raw_swap(s + from, n - from);
+        }
         dcache_flush(s + from, n - from);
         g_raw_init_done++;
         g_raw_init_bytes += n - from;
@@ -2305,6 +2337,7 @@ static void raw_summary(bool final)
              ioverlaps = g_raw_init_overlaps, igrown = g_raw_init_grown, taken = g_raw_taken,
              noted = g_raw_init_noted_flush, lost = g_raw_init_lost, old = g_raw_init_old;
     uint64_t idle = g_raw_taken_idle, pgone = g_raw_pool_gone, late = g_raw_tile_late,
+             right = g_raw_tile_right,
              empty = __atomic_load_n(&g_raw_tile_empty, __ATOMIC_RELAXED);
     uint32_t left = g_raw_n;
     show = show || (!final && idone + iagain != g_raw_init_logged);
@@ -2334,6 +2367,8 @@ static void raw_summary(bool final)
                  "empty at their init, %lu written again after it (not converted)",
                  (unsigned long)idle, (unsigned long)pgone, (unsigned long)empty,
                  (unsigned long)late);
+        O2N_INFO("NVN: ground tiles' pictures: %lu in order already at their init",
+                 (unsigned long)right);
     }
 }
 

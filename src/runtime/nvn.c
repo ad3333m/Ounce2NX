@@ -1566,6 +1566,10 @@ static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_
     g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_tiles_logged,
     g_raw_init_again_rewritten,
     g_raw_init_lost, g_raw_init_old;
+/* Under g_raw_lock, for the log: inits that took the place of a candidate
+   nothing had converted; candidates that ended with their pool; ground tiles'
+   pictures with no data at their init, and ones found changed later. */
+static uint64_t g_raw_taken_idle, g_raw_pool_gone, g_raw_tile_empty, g_raw_tile_late;
 /* A found entry this many notes old or older is counted (g_raw_init_old):
    a table of 16384 slots would most likely have lost it. */
 #define RAW_INIT_OLD 16384u
@@ -1819,11 +1823,17 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
            other data there since, or the second reaches further: then the
            second takes its place, and raw_init converts what the first did
            not cover (only if raw_init runs for it: else a later flush would
-           convert the first one's part again). */
+           convert the first one's part again). One that nothing converted
+           (empty at its init, or no asset, and never flushed; its texture
+           may be long gone) covers nothing: the second takes its place too,
+           else its data stays in the Switch 2's order. */
         if (g_raw[i].pool_slot == p->slot && g_raw[i].base == off) {
-            if (at_init && g_raw[i].at_init &&
-                (off + t->storage_size > g_raw[i].end || !raw_intact(p, &g_raw[i]))) {
+            bool idle = !g_raw[i].at_init && g_raw[i].lo == g_raw[i].hi;
+            if (at_init && (idle || (g_raw[i].at_init &&
+                                     (off + t->storage_size > g_raw[i].end ||
+                                      !raw_intact(p, &g_raw[i]))))) {
                 g_raw_taken++;
+                g_raw_taken_idle += idle;
                 raw_remove(i);
                 break;
             }
@@ -1882,6 +1892,35 @@ static bool raw_at_init(const NvnTex *t)
            !(t->flags & (NVN_TEX_VIDEO_DECODE | NVN_TEX_SPARSE));
 }
 
+/* Counts ground tiles' pictures written again after their init, which
+   nothing converts (no flush): the last RAW_TILE_LAST of them, each looked at
+   as its place in the ring is taken. Lock held. */
+#define RAW_TILE_LAST 256u
+static void raw_tile_note(const uint8_t *s, uint64_t n, const RawMark *m)
+{
+    static struct {
+        const uint8_t *s;
+        uint64_t n;
+        RawMark m;
+    } last[RAW_TILE_LAST];
+    static uint32_t at;
+    uint32_t i = 0;
+    while (i < RAW_TILE_LAST && last[i].s != s) {
+        i++;
+    }
+    if (i == RAW_TILE_LAST) {
+        i = at++ % RAW_TILE_LAST;
+        uint64_t a = (uint64_t)(uintptr_t)last[i].s;
+        g_raw_tile_late += a && last[i].m.at[0] != RAW_NO_PROBE &&
+                           o2n_commit_inside(&g_o2n_commit, a) &&
+                           o2n_commit_inside(&g_o2n_commit, a + last[i].n - 1) &&
+                           !raw_holds(last[i].s, last[i].n, &last[i].m, true);
+    }
+    last[i].s = s;
+    last[i].n = n;
+    last[i].m = *m;
+}
+
 /* An asset texture just made a candidate (raw_add) whose storage holds data
    at nvnTextureInitialize: converted there, except for what an earlier init
    at the same address converted and still holds (the list's signature over
@@ -1909,6 +1948,9 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         data = pkg_sig(s + skip + i, look - i) != 0;
     }
     if (!data) {
+        if (!pkg_watched(t)) {
+            __atomic_fetch_add(&g_raw_tile_empty, 1, __ATOMIC_RELAXED);
+        }
         return; /* empty: the game fills it later, a flush converts it */
     }
     uint64_t cpu = (uint64_t)(uintptr_t)s, room = p->size - (uint64_t)t->off;
@@ -1950,6 +1992,9 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         g_raw_init_grown += covered != 0;
     }
     raw_mark(s + skip, kn, &mark);
+    if (!pkg_watched(t)) {
+        raw_tile_note(s + skip, kn, &mark);
+    }
     if (!again) {
         raw_init_note(cpu, n, skip, &mark, false);
     }
@@ -2015,6 +2060,25 @@ static void raw_drop(const NvnTex *t, bool gpu_write)
             g_raw_gone += gpu_write;
             raw_remove(i);
             break;
+        }
+    }
+    o2n_spin_unlock(&g_raw_lock);
+}
+
+/* nvnMemoryPoolFinalize: the pool's candidates end. Its slot is used again,
+   and one left here would stand for the next pool's textures. */
+static void raw_pool_gone(uint32_t pool_slot)
+{
+    if (!__atomic_load_n(&g_raw_in_pool[raw_pool_ix(pool_slot)], __ATOMIC_RELAXED)) {
+        return;
+    }
+    o2n_spin_lock(&g_raw_lock);
+    for (uint32_t i = 0; i < g_raw_n;) {
+        if (g_raw[i].pool_slot == pool_slot) {
+            g_raw_pool_gone++;
+            raw_remove(i);
+        } else {
+            i++;
         }
     }
     o2n_spin_unlock(&g_raw_lock);
@@ -2165,6 +2229,8 @@ static void raw_summary(bool final)
              iflushed = g_raw_init_flushed, irewritten = g_raw_init_rewritten,
              ioverlaps = g_raw_init_overlaps, igrown = g_raw_init_grown, taken = g_raw_taken,
              noted = g_raw_init_noted_flush, lost = g_raw_init_lost, old = g_raw_init_old;
+    uint64_t idle = g_raw_taken_idle, pgone = g_raw_pool_gone, late = g_raw_tile_late,
+             empty = __atomic_load_n(&g_raw_tile_empty, __ATOMIC_RELAXED);
     uint32_t left = g_raw_n;
     show = show || (!final && idone + iagain != g_raw_init_logged);
     g_raw_logged = done;
@@ -2188,6 +2254,11 @@ static void raw_summary(bool final)
                  "if still loaded, is drawn scrambled when made again); %lu found that a table "
                  "of %u would have lost",
                  (unsigned long)lost, (unsigned long)old, RAW_INIT_OLD);
+        O2N_INFO("NVN: tiled CPU data list: %lu inits took the place of a candidate nothing had "
+                 "converted, %lu candidates ended with their pool; ground tiles' pictures: %lu "
+                 "empty at their init, %lu written again after it (not converted)",
+                 (unsigned long)idle, (unsigned long)pgone, (unsigned long)empty,
+                 (unsigned long)late);
     }
 }
 
@@ -3736,6 +3807,7 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
     /* Pending pages the service thread did not end (no call): no sweep reads
        the pool's pages once the game may free its memory. */
     nocpu_pend_pool_gone(p->slot);
+    raw_pool_gone(p->slot);
     o2n_free_keep_note(&g_o2n_free_keep, (uint64_t)(uintptr_t)h->cpu, h->size);
     __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
     p->magic = 0;

@@ -696,8 +696,9 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->perf_profile = (uint32_t)u;
             cfg->perf_profile_set = true;
         } else if (strcmp(key, "language") == 0) {
-            /* console, or a language code. */
-            if (strcmp(val, "console") == 0) {
+            /* console, or a language code. Older settings files say auto for
+               console; told to a game as a code, it came up in Japanese. */
+            if (strcmp(val, "console") == 0 || strcmp(val, "auto") == 0) {
                 cfg->language[0] = 0;
                 cfg->language_set = true;
             } else if (language_valid(val)) {

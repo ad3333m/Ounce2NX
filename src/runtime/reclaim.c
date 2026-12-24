@@ -1213,6 +1213,37 @@ static uint64_t ms_between(u64 a, u64 b)
 #define SCAN_POOR (8ull << 20)
 #define SCAN_REST_NS 2000000000ull
 
+/* The data finalized pools left goes last of all once the game makes pools
+   over it again: only a pass for a failed map that found less than
+   KEPT_LAST_BELOW everywhere else takes any, and no more than KEPT_LAST_MOST. */
+#define KEPT_LAST_BELOW (1ull << 20)
+#define KEPT_LAST_MOST (16ull << 20)
+
+/* Gives back that data (kind as batch's kept) until *got reaches want.
+   Returns false if the pass must stop. */
+static bool kept_pass(uint64_t want, uint64_t *got, uint64_t pause_ns, uint64_t gap_ns, int kind)
+{
+    uint32_t next = 0, locked = 0;
+    int more = 1;
+    while (more && *got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
+        uint64_t got0 = *got;
+        bool ok = batch(&next, want, got, pause_ns, kind, &more);
+        if (*got != got0) {
+            o2n_commit_oom_freed(&g_o2n_commit);
+        }
+        if (!ok) {
+            return false;
+        }
+        if (more == 2 && ++locked > 8) {
+            break;
+        }
+        if (more) {
+            svcSleepThread(gap_ns);
+        }
+    }
+    return true;
+}
+
 static uint64_t pass(uint64_t want, bool background, bool light, bool failed, const char *who)
 {
     if (!g_ready || !g_o2n_commit.enabled || !want ||
@@ -1281,34 +1312,14 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, co
     const uint64_t got_zero = got;
     /* Then the data finalized pools left (o2n/giveback.h O2nGbKeep): only
        when memory must be found (a thread waiting, a failed map, the
-       runtime's own map, or a background pass under O2N_RPACE_LOW). A game
-       may make a pool over that data again and use it, so it goes last:
-       first the runs it never made a pool over again, then, only for a map
-       that failed, the others. No pause when nothing is noted. */
-    for (int kind = 1; kind <= (failed ? 2 : 1); kind++) {
-        if ((background && !g_pace.ignore_hold) || !g_own_on || stopped ||
-            !__atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
-            break;
-        }
-        uint32_t knext = 0, locked = 0;
-        more = 1;
-        while (more && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-            uint64_t got0 = got;
-            bool ok = batch(&knext, want, &got, pause_ns, kind, &more);
-            if (got != got0) {
-                o2n_commit_oom_freed(&g_o2n_commit);
-            }
-            if (!ok) {
-                stopped = true;
-                break;
-            }
-            if (more == 2 && ++locked > 8) {
-                break;
-            }
-            if (more) {
-                svcSleepThread(gap_ns);
-            }
-        }
+       runtime's own map, or a background pass under O2N_RPACE_LOW), and only
+       the runs the game never made a pool over again. Once it made one over
+       any of it, kept_batch would pause the game to pass every run over, so
+       no batch runs here; see the end of the pass. */
+    const bool kept_ok = (!background || g_pace.ignore_hold) && g_own_on;
+    if (kept_ok && !stopped && !o2n_nvn_kept_hit() &&
+        __atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
+        stopped = !kept_pass(want, &got, pause_ns, gap_ns, 1);
     }
     const u64 p_keep = armGetSystemTick();
     const uint64_t got_keep = got;
@@ -1323,6 +1334,16 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, co
         if (oom_hurry(background)) {
             g_stat.yielded++;
         }
+    }
+    const u64 p_zram = armGetSystemTick();
+    const uint64_t got_zram = got;
+    /* Last, for a map that failed: the data of finalized pools the game may
+       come back to (it reads zero there then: ASTC draws magenta). RAM
+       compression loses nothing, so it went first. */
+    if (failed && kept_ok && !stopped && got < KEPT_LAST_BELOW && got < want &&
+        __atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
+        const uint64_t most = want < KEPT_LAST_MOST ? want : KEPT_LAST_MOST;
+        stopped = !kept_pass(most, &got, pause_ns, gap_ns, 2);
     }
     if (got) {
         o2n_commit_oom_freed(&g_o2n_commit); /* RAM compression's part (its squeezes signal too) */
@@ -1340,14 +1361,17 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, co
         slow_told++;
         O2N_INFO_LONG("memory reclaim: an urgent pass %s took %lu ms: scan %lu ms (%lu chunks, %lu "
                       "memory queries, %u runs of zero pages), zero pages %lu ms (%lu MiB), "
-                      "finalized pools' data %lu ms (%lu MiB), RAM compression %lu ms (%lu MiB)%s",
+                      "finalized pools' data %lu ms (%lu MiB), RAM compression %lu ms (%lu MiB), "
+                      "data the game may come back to %lu ms (%lu MiB)%s",
                       who, (unsigned long)ms_between(p0, p_end),
                       (unsigned long)ms_between(p0, p_scan), (unsigned long)chunks,
                       (unsigned long)queries, nruns, (unsigned long)ms_between(p_scan, p_zero),
                       (unsigned long)(got_zero >> 20), (unsigned long)ms_between(p_zero, p_keep),
                       (unsigned long)((got_keep - got_zero) >> 20),
-                      (unsigned long)ms_between(p_keep, p_end),
-                      (unsigned long)((got - got_keep) >> 20),
+                      (unsigned long)ms_between(p_keep, p_zram),
+                      (unsigned long)((got_zram - got_keep) >> 20),
+                      (unsigned long)ms_between(p_zram, p_end),
+                      (unsigned long)((got - got_zram) >> 20),
                       stopped ? "; stopped early" : "");
     }
     return got;

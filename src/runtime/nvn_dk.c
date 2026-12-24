@@ -2952,6 +2952,28 @@ static void c0_base_instance(DkCmdBuf cb, NvnReplayState *rs, uint32_t base_inst
     }
 }
 
+/* third_party/deko3d (o2n-deko3d-zcull.patch). */
+void o2nCmdBufDrawIndexedCount(DkCmdBuf obj, const uint32_t *block, uint32_t words,
+                               DkGpuAddr count, DkGpuAddr records, uint32_t record_words);
+
+/* Before an indirect draw: the same word from its arguments (at addr, words
+   long, the base instance last), which only the GPU knows. The arguments go
+   into the bank as the data of a constant update, a command list entry read
+   when the draw reads its own; the words before 0x644 they fill are read by
+   no shader. */
+static void c0_base_instance_gpu(DkCmdBuf cb, NvnReplayState *rs, DkGpuAddr addr, uint32_t words)
+{
+    if (!rs->c0_gpu) {
+        return;
+    }
+    uint32_t w[O2N_BASE_INSTANCE_BLOCK_WORDS];
+    o2n_base_instance_block(w, rs->c0_gpu + DkStage_Vertex * C0_GFX_SIZE, C0_GFX_SIZE,
+                            C0_BASE_INSTANCE, words);
+    o2nCmdBufDrawIndexedCount(cb, w, O2N_BASE_INSTANCE_BLOCK_WORDS, addr, addr + 4, words - 1);
+    rs->c0_base_instance = ~0u; /* not known here: the next direct draw sends its own */
+    ONCE("NVN: indirect draws: the GPU copies each draw's base instance to constant bank 0");
+}
+
 /* Before a compute dispatch of shader cs: the workgroup counts its bank 0
    carries (groups NULL: an indirect dispatch; a fresh ring slot then takes
    the GPU's copy of its counts, c0_cs_copy_groups). True when the compute
@@ -13709,9 +13731,6 @@ static uint32_t multi_draw_args(uint64_t *base, uint32_t n, uint32_t stride, uin
 
 /* gpu_draw_count (o2n/config.h): the GPU reads the draw count. */
 static bool g_draw_count_gpu = true;
-/* third_party/deko3d (o2n-deko3d-zcull.patch). */
-void o2nCmdBufDrawIndexedCount(DkCmdBuf obj, const uint32_t *block, uint32_t words,
-                               DkGpuAddr count, DkGpuAddr records, uint32_t record_words);
 
 void o2n_nvn_set_draw_count(bool gpu)
 {
@@ -13726,8 +13745,8 @@ void o2n_nvn_set_draw_count(bool gpu)
    buffers read (as an indirect draw's arguments). Another queue's compute
    work comes first by the game's own event wait, a GPU semaphore ahead of
    the draw in this list (event_op), and that queue may write the buffers
-   again only after the event the game signals behind the draw. The bank 0
-   base instance is not set, as on the CPU path and for every indirect draw. */
+   again only after the event the game signals behind the draw. The macro
+   also writes each draw's base instance to constant bank 0. */
 static bool draw_count_gpu(NvnQueueHost *q, const RecMultiDraw *r)
 {
     const uint32_t n = r->max;
@@ -13745,8 +13764,8 @@ static bool draw_count_gpu(NvnQueueHost *q, const RecMultiDraw *r)
     if (!draw_ready(q, r->prim)) {
         return true; /* the CPU path draws nothing then either */
     }
-    if (q->rs.fold_n) {
-        return false; /* once per viewport: the CPU path */
+    if (q->rs.fold_n || !q->rs.c0_gpu) {
+        return false; /* once per viewport, or no bank 0 block: the CPU path */
     }
     ONCE("NVN: MultiDraw*IndirectCount: the GPU reads the draw count (at most %u draws; "
          "gpu_draw_count on)",
@@ -13755,8 +13774,9 @@ static bool draw_count_gpu(NvnQueueHost *q, const RecMultiDraw *r)
     dkCmdBufBindIdxBuffer(q->cb, (DkIdxFormat)r->type, r->ib);
     dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
     uint32_t w[O2N_DRAW_COUNT_BLOCK_WORDS];
-    o2n_draw_count_block(w, r->prim, n);
+    o2n_draw_count_block(w, r->prim, n, q->rs.c0_gpu + DkStage_Vertex * C0_GFX_SIZE, C0_GFX_SIZE);
     o2nCmdBufDrawIndexedCount(q->cb, w, O2N_DRAW_COUNT_BLOCK_WORDS, r->count, base, n * 5);
+    q->rs.c0_base_instance = 0; /* the macro's last write */
     return true;
 }
 
@@ -13824,6 +13844,7 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
         }
         uint64_t a = base + (uint64_t)i * stride;
         mk_indirect(q, a);
+        c0_base_instance_gpu(cb, &q->rs, a, idx ? 5 : 4);
         if (idx) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
         }
@@ -16123,6 +16144,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         rs->rt_written = 1;
         if (draw_ready(q, r->prim)) {
             mk_indirect(q, r->indirect);
+            c0_base_instance_gpu(cb, rs, r->indirect, 4);
             for (uint32_t c = 0, nc = FOLD_COPIES(rs); c < nc; c++) {
                 fold_copy(q, c);
                 dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
@@ -16135,6 +16157,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         rs->rt_written = 1;
         if (draw_ready(q, r->prim)) {
             mk_indirect(q, r->indirect);
+            c0_base_instance_gpu(cb, rs, r->indirect, 5);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             for (uint32_t c = 0, nc = FOLD_COPIES(rs); c < nc; c++) {
                 fold_copy(q, c);

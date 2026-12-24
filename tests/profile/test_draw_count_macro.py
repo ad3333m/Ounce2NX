@@ -21,7 +21,7 @@ def block(prim, records):
 int main(int c, char **v) {
     uint32_t w[O2N_DRAW_COUNT_BLOCK_WORDS];
     (void)c;
-    o2n_draw_count_block(w, (uint32_t)atoi(v[1]), (uint32_t)atoi(v[2]));
+    o2n_draw_count_block(w, (uint32_t)atoi(v[1]), (uint32_t)atoi(v[2]), 0x512345600ull, 0x700);
     for (uint32_t i = 0; i < O2N_DRAW_COUNT_BLOCK_WORDS; i++) printf("%u ", w[i]);
 }
 """
@@ -101,10 +101,10 @@ def draws(sent):
         if m == CB_OFF:
             off = v
         elif m == CB_OFF + 1:
-            cb[off // 4] = v
+            cb[(off - 0x640) // 4] = v
             off += 4
         elif m == CB_OFF + 2:
-            cb[off // 4] = v
+            cb[(off - 0x640) // 4] = v
             off += 4
         else:
             st[m] = v
@@ -127,7 +127,7 @@ class DrawCountMacro(unittest.TestCase):
         code, tail = w[2:2 + n], w[2 + n:]
         self.assertEqual(w[:2], [0xA0000045 | n + 1 << 16, 0x100])
         self.assertEqual(tail, [0xA0020047, 0x7F, 0x100, 0x20020D16, prim, prim | 1 << 26,
-                                0x80000E06, 0xB4020EFE, 1024])
+                                0x200308E0, 0x700, 5, 0x12345600, 0xB4020EFE, 1024])
         regs = {0xD16: tail[4], 0xD17: tail[5]}
         for _ in range(2000):
             recs = [[rnd.randrange(1, 3000), rnd.choice((0, 1, 1, 2, 3)), rnd.randrange(900),
@@ -147,6 +147,45 @@ class DrawCountMacro(unittest.TestCase):
             self.assertEqual(got, want)
             self.assertEqual(end[:2], (0, 0))
             self.assertEqual([x for x in end[2:] if x], [])
+
+    def test_base_instance_block(self):
+        """An indirect draw's arguments behind the block: the base instance lands on 0x644."""
+        code = """#include <stdio.h>
+#include "o2n/drawcount.h"
+int main(void) {
+    for (uint32_t n = 4; n < 6; n++) {
+        uint32_t w[O2N_BASE_INSTANCE_BLOCK_WORDS];
+        o2n_base_instance_block(w, 0x512345600ull, 0x700, 0x644, n);
+        for (uint32_t i = 0; i < O2N_BASE_INSTANCE_BLOCK_WORDS; i++) printf("%u ", w[i]);
+        puts("");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp) / "b.c", Path(tmp) / "b"
+            src.write_text(code)
+            subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            f"-I{ROOT / 'include'}", str(src), "-o", str(exe)], check=True)
+            out = subprocess.run([str(exe)], check=True, capture_output=True).stdout.split(b"\n")
+        for n, line in ((4, out[0]), (5, out[1])):
+            words, regs, cb, i = [int(x) for x in line.split()] + list(range(100, 100 + n)), {}, {}, 0
+            while i < len(words):
+                h = words[i]
+                mode, num, m = h >> 29, h >> 16 & 0x1FFF, h & 0x1FFF
+                i += 1
+                if mode == 4:
+                    continue
+                for k in range(num):
+                    if m == CB_OFF + 1:
+                        cb[regs[CB_OFF]] = words[i]
+                        regs[CB_OFF] += 4
+                    else:
+                        regs[m + k] = words[i]
+                    i += 1
+            self.assertEqual(i, len(words))
+            self.assertEqual([regs[k] for k in (0x8E0, 0x8E1, 0x8E2)], [0x700, 5, 0x12345600])
+            self.assertEqual(cb[0x644], 100 + n - 1)
+            self.assertEqual(max(cb), 0x644)
 
 
 if __name__ == "__main__":

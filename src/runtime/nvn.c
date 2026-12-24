@@ -1541,14 +1541,21 @@ typedef struct {
 
 /* Storage converted whole, at init (raw_init) or by the game's flushes
    (raw_flush), by CPU address: a table of RAW_INIT_MAX slots, each address in
-   a window of RAW_INIT_WAYS slots from its hash; a full window replaces its
-   entry noted first. 56 bytes a slot. Under g_raw_lock. */
-#define RAW_INIT_MAX 16384u
-#define RAW_INIT_WAYS 8u
+   one of the RAW_INIT_WAYS slots its hash names (raw_init_slot); when all are
+   taken, the one noted or found the longest ago goes. A search ends at the
+   first free slot (entries are never removed). An entry lost while its
+   storage is still converted is a wrong picture for good: the next init over
+   it exchanges the data back and notes that as converted (32-byte pieces of
+   the picture trade places). Mario Kart World converts 28000 textures by its
+   title screen and 61000 in a session, and makes textures again over data
+   that stays loaded: 16384 slots lost them. 56 bytes a slot (3.5 MiB). Under
+   g_raw_lock. */
+#define RAW_INIT_MAX 65536u
+#define RAW_INIT_WAYS 128u
 typedef struct {
     uint64_t cpu;        /* the storage's start; 0: a free slot */
     uint32_t size, skip; /* bytes; skip: levels left out at its start (tex_cut) */
-    uint32_t stamp;      /* when it was noted */
+    uint32_t stamp;      /* when it was noted or last found */
     bool flush;          /* converted by flushes (raw_flush), not at init */
     RawMark mark;        /* of the storage from skip on */
 } RawInit;
@@ -1556,7 +1563,11 @@ static RawInit g_raw_init[RAW_INIT_MAX];
 static uint32_t g_raw_init_stamp;
 static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_flushed,
     g_raw_init_rewritten, g_raw_init_overlaps, g_raw_init_grown, g_raw_taken,
-    g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_again_rewritten;
+    g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_again_rewritten,
+    g_raw_init_lost, g_raw_init_old;
+/* A found entry this many notes old or older is counted (g_raw_init_old):
+   a table of 16384 slots would most likely have lost it. */
+#define RAW_INIT_OLD 16384u
 
 static RawTex g_raw[RAW_MAX];
 static uint32_t g_raw_n;
@@ -1723,37 +1734,37 @@ static bool raw_holds(const uint8_t *p, uint64_t n, const RawMark *m, bool mappe
     return true;
 }
 
-/* The first slot of an address's window in g_raw_init. */
-static uint32_t raw_init_hash(uint64_t cpu)
+/* Slot k of an address in g_raw_init: an odd step of its own, so addresses
+   whose first slots are close do not share the others. */
+static uint32_t raw_init_slot(uint64_t cpu, uint32_t k)
 {
-    return (uint32_t)(((cpu >> 7) * 0x9E3779B97F4A7C15ull) >> 40) & (RAW_INIT_MAX - 1);
+    uint64_t h = (cpu >> 7) * 0x9E3779B97F4A7C15ull;
+    return ((uint32_t)(h >> 40) + k * ((uint32_t)(h >> 20) | 1)) & (RAW_INIT_MAX - 1);
 }
 
 /* Notes storage converted whole (from skip on, its mark taken after the
    exchange): a slot of the same storage is taken again, else a free one, else
-   the one noted first in the window. Lock held. */
+   the one of the window noted or found the longest ago. Lock held. */
 static void raw_init_note(uint64_t cpu, uint64_t size, uint64_t skip, const RawMark *m,
                           bool flush)
 {
     if (!cpu || size > UINT32_MAX || skip >= size) {
         return;
     }
-    uint32_t h0 = raw_init_hash(cpu), pick = RAW_INIT_MAX, oldest = RAW_INIT_MAX;
+    uint32_t pick = RAW_INIT_MAX, oldest = RAW_INIT_MAX;
     for (uint32_t k = 0; k < RAW_INIT_WAYS && pick == RAW_INIT_MAX; k++) {
-        uint32_t i = (h0 + k) & (RAW_INIT_MAX - 1);
+        uint32_t i = raw_init_slot(cpu, k);
         const RawInit *r = &g_raw_init[i];
-        if (r->cpu == cpu && r->size == size && r->skip == skip) {
+        if (!r->cpu || (r->cpu == cpu && r->size == size && r->skip == skip)) {
             pick = i;
-        } else if (!r->cpu) {
-            oldest = oldest == RAW_INIT_MAX || g_raw_init[oldest].cpu ? i : oldest;
         } else if (oldest == RAW_INIT_MAX ||
-                   (g_raw_init[oldest].cpu &&
-                    g_raw_init_stamp - r->stamp > g_raw_init_stamp - g_raw_init[oldest].stamp)) {
+                   g_raw_init_stamp - r->stamp > g_raw_init_stamp - g_raw_init[oldest].stamp) {
             oldest = i;
         }
     }
     if (pick == RAW_INIT_MAX) {
         pick = oldest;
+        g_raw_init_lost++;
     }
     g_raw_init[pick] = (RawInit){.cpu = cpu,
                                  .size = (uint32_t)size,
@@ -1873,12 +1884,17 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         return;
     }
     bool by_flush = false; /* the entry that covered it: converted by flushes */
-    for (uint32_t k = 0, h0 = raw_init_hash(cpu); k < RAW_INIT_WAYS; k++) {
-        const RawInit *r = &g_raw_init[(h0 + k) & (RAW_INIT_MAX - 1)];
+    for (uint32_t k = 0; k < RAW_INIT_WAYS; k++) {
+        RawInit *r = &g_raw_init[raw_init_slot(cpu, k)];
+        if (!r->cpu) {
+            break;
+        }
         if (r->cpu == cpu && r->size > covered && r->size <= room && r->skip < r->size &&
             raw_holds(s + r->skip, r->size - r->skip, &r->mark, true)) {
             covered = r->size;
             by_flush = r->flush;
+            g_raw_init_old += g_raw_init_stamp - r->stamp >= RAW_INIT_OLD;
+            r->stamp = g_raw_init_stamp++; /* in use: not the next one replaced */
         }
     }
     uint64_t from = covered > skip ? covered : skip;
@@ -2106,7 +2122,7 @@ static void raw_summary(bool final)
     uint64_t idone = g_raw_init_done, ibytes = g_raw_init_bytes, iagain = g_raw_init_again,
              iflushed = g_raw_init_flushed, irewritten = g_raw_init_rewritten,
              ioverlaps = g_raw_init_overlaps, igrown = g_raw_init_grown, taken = g_raw_taken,
-             noted = g_raw_init_noted_flush;
+             noted = g_raw_init_noted_flush, lost = g_raw_init_lost, old = g_raw_init_old;
     uint32_t left = g_raw_n;
     show = show || (!final && idone + iagain != g_raw_init_logged);
     g_raw_logged = done;
@@ -2126,6 +2142,10 @@ static void raw_summary(bool final)
                  (unsigned long)idone, (unsigned long)(ibytes >> 20), (unsigned long)igrown,
                  (unsigned long)iagain, (unsigned long)taken, (unsigned long)ioverlaps,
                  (unsigned long)iflushed, (unsigned long)irewritten, (unsigned long)noted);
+        O2N_INFO("NVN: tiled CPU data table: %lu entries replaced by other storage (their data, "
+                 "if still loaded, is drawn scrambled when made again); %lu found that a table "
+                 "of %u would have lost",
+                 (unsigned long)lost, (unsigned long)old, RAW_INIT_OLD);
     }
 }
 

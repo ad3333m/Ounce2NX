@@ -37,6 +37,7 @@ class SparseLayout(unittest.TestCase):
         layers of 0x1560000 bytes (levels 0-2 are 0x1500000, 3-4 0x50000)."""
         guest = r"""
 #include <assert.h>
+#include <string.h>
 #include "o2n/nvn_vmap.h"
 int main(void)
 {
@@ -53,6 +54,15 @@ int main(void)
     assert(ROW(4, 0, 0, 512, 512, 0) && o == 0x1540000 && s == 0x10000);
     assert(ROW(5, 0, 0, 256, 256, 0) && o == 0x1550000 && s == 0x10000);
     assert(!ROW(5, 0, 0, 256, 256, 1) && !ROW(0, 0, 0, 0, 4, 0));
+    /* The last level shares the small levels' page (nvn_dk.c copy_pages). */
+    assert(ROW(11, 0, 0, 1, 1, 0) && o == 0x1550000 && s == 0x10000);
+    /* BakeEmpty_BakeBounceLit's block: 0, 0, 0, 1; nothing past n. */
+    uint8_t b[33];
+    static const uint8_t k[16] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, [14] = 0xff, 0xff};
+    uint64_t a[5] = {[4] = 7};
+    o2n_astc_black(a, 32);
+    memcpy(b, a, 32);
+    assert(!memcmp(b, k, 16) && !memcmp(b + 16, k, 16) && a[4] == 7);
     return 0;
 }
 """

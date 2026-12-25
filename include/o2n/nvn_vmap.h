@@ -17,6 +17,17 @@
    its GPU address space. */
 #define O2N_VMAP_PAGE 0x10000ull
 
+/* Fills n bytes (whole 16-byte blocks) with the ASTC void-extent block of
+   Mario Kart World's own BakeEmpty_BakeBounceLit: 0, 0, 0, 1. */
+static inline void o2n_astc_black(void *p, uint64_t n)
+{
+    uint64_t *w = (uint64_t *)p;
+    for (uint64_t i = 0; i + 16 <= n; i += 16, w += 2) {
+        w[0] = 0xfffffffffffffdfcull;
+        w[1] = 0xffff000000000000ull;
+    }
+}
+
 /* NVNtextureSparseTileLayout: four signed words (tiled levels, tile width,
    height and depth) and 16 reserved bytes. The tile exponents also give the
    Maxwell layout of the same texture (src/runtime/nvn.c layout_make), so

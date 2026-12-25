@@ -10900,6 +10900,19 @@ static bool copy_fit(const RecTarget *s, DkImageRect *sr, const RecTarget *d, Dk
     return w && h;
 }
 
+/* Mario Kart World's baked bounce light (BakeDirBounce): a sparse ASTC array
+   made right after the BC6 one of the same size (BakeStaticLocal). Its light
+   is added to the picture, and where a level has no data its zero blocks
+   decode as magenta: purple ground. The array before the BC6 one has the same
+   format, but its empty value is that same magenta. */
+static bool bounce_sheet(const NvnTexHost *h, uint32_t tex)
+{
+    const NvnTexHost *lit = tex > 1 ? nvn_tex_host(tex - 1) : NULL;
+    return h->tiles.width && h->format == 0x8e && h->width == 8192 && h->height == 8192 &&
+           h->layers >= 32 && lit && lit->used && lit->tiles.width && lit->format == 0x50 &&
+           lit->width == h->width && lit->height == h->height && lit->layers == h->layers;
+}
+
 /* Pages of a virtual pool that wait for their first use and lie under a
    copy's destination (r in texels, its z with the view's slice) are mapped
    now: Mario Kart World streams its ground into sparse textures whose tiles
@@ -10916,6 +10929,21 @@ static void copy_pages(const RecTarget *t, const DkImageView *v, DkImageRect r)
     if (!h->tiles.width) {
         (void)o2n_nvn_vpool_ensure_pages(h->pool, (uint64_t)h->poff, h->ibytes);
         return;
+    }
+    if (!g_nvn.pools[h->pool - 1].vblack && bounce_sheet(h, t->tex)) {
+        g_nvn.pools[h->pool - 1].vblack = true;
+        /* The small levels are what a layer still loading is drawn from. */
+        for (uint32_t l = 0; l < layers; l++) {
+            uint64_t off, size;
+            if (o2n_sparse_tile_row(&h->tiles, h->width, h->height, h->levels - 1u, lsize, 0, 0, 1,
+                                    1, 0, &off, &size)) {
+                (void)o2n_nvn_vpool_ensure_pages(h->pool, (uint64_t)h->poff + l * lsize + off,
+                                                 size);
+            }
+        }
+        O2N_INFO("NVN: texture %u (baked bounce light, %u layers): pages of virtual pool %u start "
+                 "black",
+                 t->tex, layers, h->pool);
     }
     for (uint32_t z = 0, l = v->layerOffset + r.z; z < (r.depth ? r.depth : 1) && l < layers;
          z++, l++) {

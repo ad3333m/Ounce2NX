@@ -472,6 +472,8 @@ typedef struct {
        given back with their data; 0, 0: none (service thread). */
     uint64_t cut_lo, cut_hi;
     uint32_t vpend;     /* virtual pools: runs mapped only at first use (nvn_vpool.c) */
+    bool vblack;        /* virtual pools: new pages start as black ASTC blocks, not zeros
+                           (zeros decode as magenta): nvn_dk.c copy_pages, bounce_sheet */
     bool noimage;       /* the whole-pool block has no deko3d image mappings */
     struct NvnXImg *ximg; /* then image mappings of the runtime's own (first texture) */
     uint8_t vraw;       /* virtual pools: an address into it was handed out, so every

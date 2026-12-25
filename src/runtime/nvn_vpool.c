@@ -877,6 +877,20 @@ static uint32_t ensure_runs(uint32_t slot, NvnPoolHost *v, struct NvnVPool *vp, 
             (void)run_pending(v, vp, &mid);
             return rc;
         }
+        if (v->vblack) {
+            /* Not over pages another run shows too: they may hold data. */
+            const VpMap *own = vp->run[vp->n - 1].map;
+            bool shared = own->refs > 1;
+            for (const VpMap *m = g_vp_maps; m && !shared; m = m->next) {
+                shared = m != own && m->pslot == mid.pslot && m->poff < mid.poff + mid.size &&
+                         mid.poff < m->poff + m->size;
+            }
+            if (!shared) {
+                uint8_t *cpu = g_nvn.pools[mid.pslot - 1].cpu + mid.poff;
+                o2n_astc_black(cpu, mid.size);
+                armDCacheFlush(cpu, mid.size);
+            }
+        }
     }
     return 0;
 }
